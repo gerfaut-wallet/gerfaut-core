@@ -64,10 +64,11 @@ pub const EMBEDDED_AVAILABLE: bool = cfg!(feature = "embedded-tor");
 /// open 127.0.0.1:9050 while no Tor runs, so a proxy held by anyone else,
 /// or by someone the core cannot name, is passed over. On Android every
 /// app holding the INTERNET permission can bind that port and answer the
-/// greeting, so nothing found there is trusted on its own: `Auto` goes
-/// straight to the built-in client, and the system proxy carries traffic
-/// only when the user chose it by name in the settings.
-pub const TRUST_LOOPBACK_SOCKS: bool = !cfg!(target_os = "android");
+/// greeting, and on iOS the core cannot name who holds a socket at all,
+/// so nothing found there is trusted on its own: `Auto` goes straight to
+/// the built-in client, and the system proxy carries traffic only when
+/// the user chose it by name in the settings.
+pub const TRUST_LOOPBACK_SOCKS: bool = !cfg!(any(target_os = "android", target_os = "ios"));
 
 /// How long the system proxy gets to answer the greeting. A proxy on
 /// loopback answers within a millisecond; the budget only bounds what
@@ -191,13 +192,14 @@ pub struct TorStatus {
     pub error: Option<String>,
     pub embedded_available: bool,
     /// Whether `Auto` may use a proxy found on loopback
-    /// ([`TRUST_LOOPBACK_SOCKS`]). False on Android, where the System
-    /// option is worth a word of caution: any app can answer there.
+    /// ([`TRUST_LOOPBACK_SOCKS`]). False on Android and iOS, where the
+    /// System option is worth a word of caution: any app can answer
+    /// there, or nobody can tell who does.
     pub system_socks_trusted: bool,
     /// Who holds the proxy that answered at [`Self::socks_proxy`] the
     /// last time it was probed, when it is on loopback. `None` until a
     /// proxy there answers, after one stops answering, for an address
-    /// away from loopback, and on Android. In `Auto`, `other_account` and
+    /// away from loopback, and on Android and iOS. In `Auto`, `other_account` and
     /// `unknown` mean that proxy was passed over for the built-in client;
     /// in `System`, `other_account` means another account carries the
     /// traffic.
@@ -405,8 +407,8 @@ async fn resolve_with(
         credentials: Some(access.credentials),
     };
     // What answers at the system address, and who holds it when that is
-    // on loopback. Asked only where loopback is trusted: on Android
-    // nobody is, and nothing there is looked into.
+    // on loopback. Asked only where loopback is trusted: on Android and
+    // iOS nobody is, and nothing there is looked into.
     let mut look = async || {
         let found = if !probe(system).await {
             SystemProxy::Silent
@@ -1044,7 +1046,8 @@ mod tests {
         assert!(!called.get());
     }
 
-    /// Android: loopback is every app's. `Auto` does not ask what is
+    /// Android and iOS: loopback is every app's, or nobody's that the
+    /// core can name. `Auto` does not ask what is
     /// listening there, and goes straight to the built-in client.
     #[tokio::test]
     async fn auto_on_a_shared_loopback_never_probes() {
@@ -1117,8 +1120,11 @@ mod tests {
     }
 
     #[test]
-    fn loopback_is_trusted_everywhere_but_android() {
-        assert_eq!(TRUST_LOOPBACK_SOCKS, !cfg!(target_os = "android"));
+    fn loopback_is_trusted_everywhere_but_android_and_ios() {
+        assert_eq!(
+            TRUST_LOOPBACK_SOCKS,
+            !cfg!(any(target_os = "android", target_os = "ios"))
+        );
     }
 
     #[tokio::test]
