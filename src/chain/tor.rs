@@ -824,6 +824,10 @@ mod tests {
             let (_, port) = v6.rsplit_once(':').unwrap();
             writings.push(format!("::1:{port}"));
         }
+        #[cfg_attr(
+            not(unix),
+            allow(unused_mut, reason = "only Unix adds the machine's own name")
+        )]
         let mut names = vec![
             "ip6-localhost".to_owned(),
             "localhost.localdomain".to_owned(),
