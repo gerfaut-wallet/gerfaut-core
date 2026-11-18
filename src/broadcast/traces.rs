@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 
 use bdk_wallet::bitcoin::key::TapTweak;
+use bdk_wallet::bitcoin::opcodes::all::{OP_PUSHNUM_1, OP_PUSHNUM_16, OP_PUSHNUM_NEG1};
 use bdk_wallet::bitcoin::script::Instruction;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::taproot::{ControlBlock, TapNodeHash};
@@ -98,13 +99,20 @@ fn taproot_script_path(witness: &Witness) -> Option<ScriptBuf> {
     Some(ScriptBuf::new_p2tr_tweaked(output_key))
 }
 
-/// The last push of a script made of pushes alone, as a signature
-/// script is.
+/// The last push of data of a script made of pushes alone, as a
+/// signature script is: a small number pushed by its own opcode, the
+/// branch a spend takes for one, is a push too, of no script.
 fn last_push(script: &Script) -> Option<&[u8]> {
     let mut last = None;
     for instruction in script.instructions() {
         match instruction.ok()? {
             Instruction::PushBytes(bytes) => last = Some(bytes.as_bytes()),
+            Instruction::Op(op)
+                if op == OP_PUSHNUM_NEG1
+                    || (OP_PUSHNUM_1.to_u8()..=OP_PUSHNUM_16.to_u8()).contains(&op.to_u8()) =>
+            {
+                last = None;
+            }
             Instruction::Op(_) => return None,
         }
     }
@@ -230,6 +238,25 @@ mod tests {
         witness.push(signature());
         witness.push(compressed.to_bytes());
         let spend = tx(vec![spending(witness, script_sig)], vec![]);
+        assert!(holding(&[&ours]).touched_by(&spend));
+    }
+
+    /// A legacy P2SH spend that picks a branch with a small number, as
+    /// an `or_i` does: the redeem script still comes last.
+    #[test]
+    fn a_p2sh_input_that_picks_a_branch_is_known_by_its_redeem_script() {
+        let redeem = two_of_two();
+        let ours = ScriptBuf::new_p2sh(&redeem.script_hash());
+        let script_sig = Builder::new()
+            .push_slice(
+                <&bdk_wallet::bitcoin::script::PushBytes>::try_from(&signature()[..]).unwrap(),
+            )
+            .push_int(1)
+            .push_slice(
+                <&bdk_wallet::bitcoin::script::PushBytes>::try_from(redeem.as_bytes()).unwrap(),
+            )
+            .into_script();
+        let spend = tx(vec![spending(Witness::new(), script_sig)], vec![]);
         assert!(holding(&[&ours]).touched_by(&spend));
     }
 

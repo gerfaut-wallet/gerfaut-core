@@ -473,7 +473,18 @@ async fn a_removed_wallet_leaves_nothing_in_the_vault() {
         .unwrap()
         .assume_checked()
         .script_pubkey();
-    let server = "removal-test.invalid";
+    // The server the wallets are read from, named by no other test.
+    let server = "https://esplora.removal-test.invalid/api";
+    manager
+        .set_backend(
+            Network::Signet,
+            crate::chain::BackendConfig::CustomEsplora {
+                url: server.to_owned(),
+                own_node: false,
+            },
+        )
+        .await
+        .unwrap();
     let (cold_addresses, gone, kept) = {
         let mut state = manager.state.lock().await;
         let engine = ensure_engine(&mut state, &cold.id).unwrap();
@@ -722,4 +733,43 @@ async fn a_wallet_whose_engine_does_not_load_still_leaves_nothing() {
     manager.remove_wallet(&cold.id).await.unwrap();
     assert!(manager.recent_broadcasts(Network::Signet).await.is_empty());
     assert_eq!(manager.list_wallets(None).await.len(), 1);
+}
+
+/// A payment to an address past what the engine looks ahead, within the
+/// gap limit, is the wallet's all the same: it goes with it.
+#[tokio::test]
+async fn a_payment_within_the_gap_limit_goes_with_its_wallet() {
+    use crate::broadcast::RecentBroadcast;
+    use crate::testkit::{nowhere, transaction};
+    use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, cold, _) = seeded(dir.path()).await;
+    manager.set_gap_limit(60).await.unwrap();
+    {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &cold.id).unwrap();
+        let far = engine
+            .peek_address(bdk_wallet::KeychainKind::External, 50)
+            .script_pubkey();
+        assert!(
+            !engine
+                .spk_index()
+                .inner()
+                .all_spks()
+                .values()
+                .any(|known| *known == far),
+            "the engine does not look that far ahead"
+        );
+        let paying = transaction(&[nowhere(1, 0)], &[(far.to_hex_string().as_str(), 1_000)]);
+        state.payload.remember_broadcast(RecentBroadcast {
+            txid: paying.compute_txid().to_string(),
+            network: Network::Signet,
+            hex: serialize_hex(&paying),
+            backend: String::new(),
+            at: 1,
+        });
+    }
+    manager.remove_wallet(&cold.id).await.unwrap();
+    assert!(manager.recent_broadcasts(Network::Signet).await.is_empty());
 }

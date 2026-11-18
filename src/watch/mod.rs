@@ -1931,6 +1931,8 @@ impl Hub {
                 }
                 Some(Command::Wallets(wallets, count)) => {
                     let had_none = self.watched.entries.is_empty();
+                    let before: Vec<String> =
+                        self.watched.wallets.iter().map(|(id, _)| id.clone()).collect();
                     self.watched = Watched::new(wallets, WatchLimits::of(&self.config.backend));
                     // A watch that had nothing to follow opened no session:
                     // its first one starts now, at once even in a backoff,
@@ -1957,7 +1959,8 @@ impl Hub {
                         self.watched.wallets.iter().map(|(id, _)| id).collect();
                     self.debounce.pending.retain(|id, _| kept.contains(id));
                     self.debounce.reported.retain(|id, _| kept.contains(id));
-                    self.forget_unlisted();
+                    let wallet_left = before.iter().any(|id| !kept.contains(id));
+                    self.forget_unlisted(wallet_left);
                     self.set_status(|_| {});
                     Wake::Wallets
                 }
@@ -1974,18 +1977,24 @@ impl Hub {
         }
     }
 
-    /// Drops what is known of the scripts that left the list, a wallet
-    /// removed for one, whether or not a session is open to hear it:
-    /// their statuses, their readings, what a server refused of them.
-    fn forget_unlisted(&mut self) {
+    /// Drops what is known of the scripts that left the list, whether or
+    /// not a session is open to hear it: their statuses and their
+    /// readings, as a session drops those of the scripts it stops
+    /// hearing. What a server refused of them goes only when a wallet
+    /// left the list, removed: a script the caps alone pushed out comes
+    /// back, and the server would only be asked for it again and refuse
+    /// it again.
+    fn forget_unlisted(&mut self, wallet_left: bool) {
         let watched = &self.watched;
         let listed = |scripthash: &str| watched.by_scripthash(scripthash).is_some();
         self.statuses.retain(|scripthash, _| listed(scripthash));
         self.fingerprints
             .retain(|hex, _| watched.by_hex(hex).is_some());
-        for refusals in self.refusals.values_mut() {
-            refusals.scripts.retain(|scripthash| listed(scripthash));
-            refusals.left_out.retain(|scripthash| listed(scripthash));
+        if wallet_left {
+            for refusals in self.refusals.values_mut() {
+                refusals.scripts.retain(|scripthash| listed(scripthash));
+                refusals.left_out.retain(|scripthash| listed(scripthash));
+            }
         }
         self.announced.keep_only(listed);
     }
