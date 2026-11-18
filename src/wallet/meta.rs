@@ -69,10 +69,12 @@ pub struct CachedTotals {
 }
 
 /// The glyph a wallet shows next to its name, chosen by the user. The
-/// names are Lucide's, the set is fixed so both apps draw the same
-/// icon for the same value. A vault written before icons existed reads
-/// as the generic wallet, and so does a name this build does not know:
-/// a backup from a newer build must still open here.
+/// first names are Lucide's; the others are drawn by the apps in the
+/// same grammar, each a signing device told by its shape alone. The set
+/// is fixed so both apps draw the same icon for the same value. A vault
+/// written before icons existed reads as the generic wallet, and so does
+/// a name this build does not know: a backup from a newer build must
+/// still open here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WalletIcon {
@@ -88,6 +90,56 @@ pub enum WalletIcon {
     Landmark,
     /// Savings.
     PiggyBank,
+    /// A slim stick with its cover swung open on a pivot.
+    SwivelKey,
+    /// A slim stick with a small screen.
+    SlimStick,
+    /// A small stick with a USB plug out of one end.
+    UsbStick,
+    /// A small device with a screen over two buttons.
+    TwoButtonDevice,
+    /// A small device that is mostly a square touchscreen.
+    SquareTouchscreen,
+    /// A small device with a screen and a scroll wheel.
+    WheelDevice,
+    /// A small device that is mostly its screen.
+    PocketScreen,
+    /// A long bar with a wide screen and one button.
+    WideScreenBar,
+    /// A thin slate whose screen wraps around one edge.
+    CurvedSlate,
+    /// A touchscreen slate in a thick frame.
+    FramedSlate,
+    /// A tall bar with a screen over a keypad.
+    KeypadBar,
+    /// A screen over a calculator keypad.
+    Calculator,
+    /// A wide device with a screen over a full keyboard.
+    KeyboardDevice,
+    /// A phone-like touchscreen with a home button.
+    TouchPhone,
+    /// A phone-like device showing a QR code.
+    AirGappedPhone,
+    /// A card-sized device with a screen and buttons.
+    ScreenCard,
+    /// A contactless card.
+    NfcCard,
+    /// A smart card with a contact chip.
+    ChipCard,
+    /// A set of cards, fanned out.
+    CardSet,
+    /// A small device with a card behind it.
+    DeviceWithCards,
+    /// A contactless disc joined to a small screen.
+    NfcPaddle,
+    /// A rounded pebble with a fingerprint sensor.
+    FingerprintPebble,
+    /// A small thick device with a screen and a camera.
+    CameraStick,
+    /// A self-built board with a screen, a joystick and buttons.
+    JoystickBoard,
+    /// A self-built touchscreen board with a scanner on top.
+    ScannerBoard,
     /// The generic wallet: the default, and what any unknown name
     /// becomes (serde wants that catch-all declared last).
     #[default]
