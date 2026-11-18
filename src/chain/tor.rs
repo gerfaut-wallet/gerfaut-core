@@ -37,6 +37,7 @@ mod owner;
 pub(crate) mod socks;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -307,7 +308,7 @@ pub async fn resolve(settings: &TorSettings, data_dir: &Path) -> CoreResult<TorR
         settings,
         TRUST_LOOPBACK_SOCKS,
         probe,
-        owner::of,
+        async |candidates: &[SocketAddr]| owner::of(candidates.to_vec()).await,
         |seen| note_system_owner(settings.system_socks(), seen),
         embedded,
     )
@@ -336,7 +337,7 @@ pub async fn resolve_running(settings: &TorSettings) -> CoreResult<TorRoute> {
         settings,
         TRUST_LOOPBACK_SOCKS,
         probe,
-        owner::of,
+        async |candidates: &[SocketAddr]| owner::of(candidates.to_vec()).await,
         |seen| note_system_owner(settings.system_socks(), seen),
         embedded,
     )
@@ -378,7 +379,8 @@ type NoEmbedded = fn() -> std::future::Ready<CoreResult<socks::Access>>;
 
 /// The policy on its own: `trust_loopback_socks` says whether `Auto` may
 /// take a proxy found on loopback for Tor, `probe` says whether a proxy
-/// answers at an address, `owner_of` who holds a loopback address, `note`
+/// answers at an address, `owner_of` who holds the loopback addresses a
+/// connection to it may land on ([`owner::loopback_addresses`]), `note`
 /// is told what was seen of the system proxy each time it is probed
 /// where loopback is trusted (who holds it when it answers on loopback,
 /// `None` otherwise), and `embedded` starts the built-in client and
@@ -387,7 +389,7 @@ async fn resolve_with(
     settings: &TorSettings,
     trust_loopback_socks: bool,
     probe: impl AsyncFn(&str) -> bool,
-    owner_of: impl AsyncFn(&str) -> LoopbackOwner,
+    owner_of: impl AsyncFn(&[SocketAddr]) -> LoopbackOwner,
     mut note: impl FnMut(Option<LoopbackOwner>),
     embedded: Option<impl AsyncFnOnce() -> CoreResult<socks::Access>>,
 ) -> CoreResult<TorRoute> {
@@ -408,10 +410,11 @@ async fn resolve_with(
     let mut look = async || {
         let found = if !probe(system).await {
             SystemProxy::Silent
-        } else if owner::loopback_addresses(system).is_none() {
-            SystemProxy::Elsewhere
         } else {
-            SystemProxy::Loopback(owner_of(system).await)
+            match owner::loopback_addresses(system).await {
+                None => SystemProxy::Elsewhere,
+                Some(candidates) => SystemProxy::Loopback(owner_of(&candidates).await),
+            }
         };
         note(match found {
             SystemProxy::Loopback(owner) => Some(owner),
@@ -543,7 +546,10 @@ fn system_socks_owner(address: &str) -> Option<LoopbackOwner> {
 /// range, and returns it trimmed. A typo fails here, at the settings
 /// screen, not at the next sync. A private key or a seed phrase typed
 /// in its place is refused as private material, as in a server address,
-/// and a space unquoted: stored, the words would go to the resolver.
+/// and a space unquoted: stored, the words would go to the resolver. An
+/// IPv6 address typed without its brackets is read as a connection reads
+/// it, the port after the last colon, and stored between brackets, the
+/// one form every client of the core reads the same way.
 pub fn parse_socks_address(value: &str) -> CoreResult<String> {
     let invalid = |detail: &str| CoreError::InvalidInput {
         kind: "tor proxy",
@@ -557,10 +563,23 @@ pub fn parse_socks_address(value: &str) -> CoreResult<String> {
     if host.trim_matches(['[', ']']).is_empty() {
         return Err(invalid("the address has no host"));
     }
-    match port.parse::<u16>() {
-        Ok(port) if port > 0 => Ok(value.to_owned()),
-        _ => Err(invalid("the port must be between 1 and 65535")),
+    let port = match port.parse::<u16>() {
+        Ok(port) if port > 0 => port,
+        _ => return Err(invalid("the port must be between 1 and 65535")),
+    };
+    let bracketed = host.starts_with('[') || host.ends_with(']');
+    if bracketed && !(host.starts_with('[') && host.ends_with(']')) {
+        return Err(invalid("a bracket of the address is not closed"));
     }
+    if !bracketed && host.contains(':') {
+        return match host.parse::<std::net::Ipv6Addr>() {
+            Ok(_) => Ok(format!("[{host}]:{port}")),
+            Err(_) => Err(invalid(
+                "an IPv6 address goes between brackets, as in [::1]:9050",
+            )),
+        };
+    }
+    Ok(value.to_owned())
 }
 
 /// What a backend reports when handed an onion host and no proxy. The
@@ -593,7 +612,12 @@ mod tests {
 
     /// A server that answers the SOCKS5 greeting the way Tor does.
     async fn fake_tor() -> String {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        fake_tor_on(Ipv4Addr::LOCALHOST.into()).await.unwrap()
+    }
+
+    /// [`fake_tor`] at `ip`, when it can be bound there.
+    async fn fake_tor_on(ip: std::net::IpAddr) -> Option<String> {
+        let listener = TcpListener::bind((ip, 0)).await.ok()?;
         let address = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -603,7 +627,7 @@ mod tests {
                 }
             }
         });
-        address
+        Some(address)
     }
 
     fn settings(mode: TorMode, socks_proxy: Option<&str>) -> TorSettings {
@@ -628,7 +652,7 @@ mod tests {
     const NO_STARTER: Option<fn() -> Ready<CoreResult<socks::Access>>> = None;
 
     /// A proxy this account opened, wherever it is asked about.
-    async fn this_account(_: &str) -> LoopbackOwner {
+    async fn this_account(_: &[SocketAddr]) -> LoopbackOwner {
         LoopbackOwner::ThisAccount
     }
 
@@ -649,7 +673,7 @@ mod tests {
             &settings(TorMode::Auto, None),
             true,
             async |_: &str| true,
-            async |_: &str| owner,
+            async |_: &[SocketAddr]| owner,
             |seen| noted.push(seen),
             starter,
         )
@@ -700,7 +724,7 @@ mod tests {
             &settings(TorMode::Auto, Some("192.168.1.10:9050")),
             true,
             async |_: &str| true,
-            async |_: &str| {
+            async |_: &[SocketAddr]| {
                 asked.set(true);
                 LoopbackOwner::OtherAccount
             },
@@ -726,7 +750,7 @@ mod tests {
             &settings(TorMode::System, None),
             true,
             async |_: &str| true,
-            async |_: &str| LoopbackOwner::OtherAccount,
+            async |_: &[SocketAddr]| LoopbackOwner::OtherAccount,
             |seen| noted.push(seen),
             starter(&called),
         )
@@ -777,6 +801,70 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(noted, vec![None]);
+    }
+
+    /// Every way of writing an address that a connection takes to
+    /// loopback is loopback: the IPv6 one without brackets, the short and
+    /// numeric spellings of IPv4, and the names the system resolves there
+    /// (`ip6-localhost`, `localhost.localdomain`, the machine's own name,
+    /// which Debian puts at 127.0.1.1). A proxy held by another account
+    /// there is passed over, not believed as typed.
+    #[tokio::test]
+    async fn auto_asks_who_holds_every_writing_of_loopback() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let mut writings: Vec<String> = Vec::new();
+        let v4 = fake_tor().await;
+        let (_, port) = v4.rsplit_once(':').unwrap();
+        for host in ["127.1", "2130706433", "0x7f000001"] {
+            writings.push(format!("{host}:{port}"));
+        }
+        if let Some(v6) = fake_tor_on(IpAddr::V6(Ipv6Addr::LOCALHOST)).await {
+            let (_, port) = v6.rsplit_once(':').unwrap();
+            writings.push(format!("::1:{port}"));
+        }
+        let mut names = vec![
+            "ip6-localhost".to_owned(),
+            "localhost.localdomain".to_owned(),
+        ];
+        #[cfg(unix)]
+        {
+            let mut buffer = [0u8; 256];
+            // SAFETY: the buffer is writable for its whole length, which
+            // is what the call is given.
+            if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0 {
+                let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(0);
+                names.extend(std::str::from_utf8(&buffer[..end]).ok().map(str::to_owned));
+            }
+        }
+        for name in names {
+            // Where the system puts the name on loopback, a proxy there.
+            let Ok(resolved) = tokio::net::lookup_host((name.as_str(), 9)).await else {
+                continue;
+            };
+            let Some(ip) = resolved.map(|at| at.ip()).find(IpAddr::is_loopback) else {
+                continue;
+            };
+            if let Some(tor) = fake_tor_on(ip).await {
+                let (_, port) = tor.rsplit_once(':').unwrap();
+                writings.push(format!("{name}:{port}"));
+            }
+        }
+        for written in &writings {
+            let called = Cell::new(false);
+            let route = resolve_with(
+                &settings(TorMode::Auto, Some(written)),
+                true,
+                probe,
+                async |_: &[SocketAddr]| LoopbackOwner::OtherAccount,
+                unseen,
+                starter(&called),
+            )
+            .await
+            .unwrap();
+            assert_eq!(route.via, TorVia::Embedded, "{written}");
+            assert!(called.get(), "{written}");
+        }
+        assert!(writings.len() >= 3, "{writings:?}");
     }
 
     /// The screen names the holder only for the address still in effect.
@@ -1076,9 +1164,19 @@ mod tests {
         );
         assert_eq!(parse_socks_address("[::1]:9050").unwrap(), "[::1]:9050");
         assert_eq!(parse_socks_address("orbot:9050").unwrap(), "orbot:9050");
+        // An IPv6 address without its brackets, read as a connection
+        // reads it, the port last, is stored with them.
+        assert_eq!(parse_socks_address("::1:9050").unwrap(), "[::1]:9050");
+        assert_eq!(
+            parse_socks_address("fe80::1:9150").unwrap(),
+            "[fe80::1]:9150"
+        );
         for wrong in [
             "",
             "9050",
+            "::1",
+            "tor:lan:9050",
+            "[::1:9050",
             ":9050",
             "[]:9050",
             "host:",

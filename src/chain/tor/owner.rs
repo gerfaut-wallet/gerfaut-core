@@ -68,41 +68,56 @@ impl LoopbackOwner {
     }
 }
 
+/// How long the name of a proxy gets to resolve. The probe that found
+/// it answering resolved it a moment ago, so the answer is in a cache
+/// when there is one; the budget only bounds a resolver gone silent.
+const RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The loopback addresses a connection to `address` may land on, or
-/// `None` when `address` is not on loopback. An IP of 127.0.0.0/8, `::1`
-/// and its IPv4-mapped forms are; so are `0.0.0.0` and `::`, which a
-/// connection reaches as `127.0.0.1` and `::1`; so is `localhost`, on
-/// both families, since the connection may take either. Any other name
-/// is not: it is one the user typed, and it is believed as typed.
-pub(crate) fn loopback_addresses(address: &str) -> Option<Vec<SocketAddr>> {
-    if let Ok(socket) = address.trim().parse::<SocketAddr>() {
+/// `None` when it lands on none. The address is resolved as the
+/// connection resolves it, so every spelling of loopback is loopback:
+/// `127.1`, `2130706433`, `0x7f000001`, `::1:9050` without brackets,
+/// `localhost` and every other name the system puts there
+/// (`ip6-localhost`, `localhost.localdomain`, the machine's own name).
+/// One loopback address among those a name resolves to is enough: the
+/// connection may take it. `0.0.0.0` and `::` count as the loopback of
+/// their family, where a connection to them lands. An address that does
+/// not resolve now is not one nobody holds: it comes back with no
+/// candidate, whose owner nobody can name.
+pub(crate) async fn loopback_addresses(address: &str) -> Option<Vec<SocketAddr>> {
+    match tokio::time::timeout(RESOLVE_BUDGET, tokio::net::lookup_host(address.trim())).await {
+        Ok(Ok(resolved)) => on_loopback(resolved),
+        Ok(Err(_)) | Err(_) => Some(Vec::new()),
+    }
+}
+
+/// The addresses of `resolved` a connection reaches loopback by, the
+/// wildcards as the loopback of their family, or `None` when there is
+/// none.
+fn on_loopback(resolved: impl IntoIterator<Item = SocketAddr>) -> Option<Vec<SocketAddr>> {
+    let mut loopback: Vec<SocketAddr> = Vec::new();
+    for socket in resolved {
         let ip = match socket.ip().to_canonical() {
             IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
             ip => ip,
         };
-        return ip
-            .is_loopback()
-            .then(|| vec![SocketAddr::new(ip, socket.port())]);
+        let socket = SocketAddr::new(ip, socket.port());
+        if ip.is_loopback() && !loopback.contains(&socket) {
+            loopback.push(socket);
+        }
     }
-    let (host, port) = address.trim().rsplit_once(':')?;
-    let port = port.parse::<u16>().ok()?;
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (host == "localhost" || host.ends_with(".localhost")).then(|| {
-        vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
-        ]
-    })
+    (!loopback.is_empty()).then_some(loopback)
 }
 
-/// Who listens at `address`, a loopback address per
-/// [`loopback_addresses`]. Reads tables of the operating system, off the
-/// async runtime.
-pub(crate) async fn of(address: &str) -> LoopbackOwner {
-    let Some(candidates) = loopback_addresses(address) else {
+/// Who listens at `candidates`, the loopback addresses of
+/// [`loopback_addresses`]: the most doubtful of the listeners there, and
+/// nobody this build can name when there is no candidate. Reads tables
+/// of the operating system, off the async runtime.
+pub(crate) async fn of(candidates: Vec<SocketAddr>) -> LoopbackOwner {
+    if candidates.is_empty() {
         return LoopbackOwner::Unknown;
-    };
+    }
     tokio::task::spawn_blocking(move || listening_on(&candidates))
         .await
         .unwrap_or(LoopbackOwner::Unknown)
@@ -507,48 +522,52 @@ mod tests {
     }
 
     #[test]
-    fn loopback_is_an_ip_of_loopback_or_localhost() {
+    fn loopback_is_any_address_resolved_on_loopback() {
+        let on = |resolved: &[&str]| on_loopback(resolved.iter().map(|address| at(address)));
+        assert_eq!(on(&["127.0.0.1:9050"]), Some(vec![at("127.0.0.1:9050")]));
+        assert_eq!(on(&["127.4.5.6:9150"]), Some(vec![at("127.4.5.6:9150")]));
+        assert_eq!(on(&["[::1]:9050"]), Some(vec![at("[::1]:9050")]));
         assert_eq!(
-            loopback_addresses("127.0.0.1:9050"),
-            Some(vec![at("127.0.0.1:9050")])
-        );
-        assert_eq!(
-            loopback_addresses("127.4.5.6:9150"),
-            Some(vec![at("127.4.5.6:9150")])
-        );
-        assert_eq!(
-            loopback_addresses("[::1]:9050"),
-            Some(vec![at("[::1]:9050")])
-        );
-        assert_eq!(
-            loopback_addresses("[::ffff:127.0.0.1]:9050"),
+            on(&["[::ffff:127.0.0.1]:9050"]),
             Some(vec![at("127.0.0.1:9050")])
         );
         // A connection to the wildcard lands on loopback.
+        assert_eq!(on(&["0.0.0.0:9050"]), Some(vec![at("127.0.0.1:9050")]));
+        assert_eq!(on(&["[::]:9050"]), Some(vec![at("[::1]:9050")]));
+        // A name that resolves to the network and to loopback: the
+        // connection may take loopback.
         assert_eq!(
-            loopback_addresses("0.0.0.0:9050"),
-            Some(vec![at("127.0.0.1:9050")])
+            on(&["[2001:db8::7]:9050", "127.0.1.1:9050", "127.0.1.1:9050"]),
+            Some(vec![at("127.0.1.1:9050")])
         );
-        assert_eq!(
-            loopback_addresses("[::]:9050"),
-            Some(vec![at("[::1]:9050")])
-        );
-        for name in ["localhost:9050", "LocalHost.:9050", "tor.localhost:9050"] {
+        for elsewhere in [&["192.168.1.10:9050"][..], &["[fe80::1]:9050"], &[]] {
+            assert_eq!(on(elsewhere), None, "{elsewhere:?}");
+        }
+    }
+
+    /// Resolved as a connection resolves it: the numeric spellings of
+    /// IPv4 and an IPv6 address without brackets are loopback, an
+    /// address away from it is not, and one that does not resolve has
+    /// no candidate.
+    #[tokio::test]
+    async fn every_spelling_of_loopback_resolves_there() {
+        for written in ["127.1:9050", "2130706433:9050", "0x7f000001:9050"] {
             assert_eq!(
-                loopback_addresses(name),
-                Some(vec![at("127.0.0.1:9050"), at("[::1]:9050")]),
-                "{name}"
+                loopback_addresses(written).await,
+                Some(vec![at("127.0.0.1:9050")]),
+                "{written}"
             );
         }
-        for elsewhere in [
-            "192.168.1.10:9050",
-            "[fe80::1]:9050",
-            "tor.lan:9050",
-            "localhost.example:9050",
-            "localhost",
-        ] {
-            assert_eq!(loopback_addresses(elsewhere), None, "{elsewhere}");
-        }
+        assert_eq!(
+            loopback_addresses("::1:9050").await,
+            Some(vec![at("[::1]:9050")])
+        );
+        assert_eq!(loopback_addresses("192.168.1.10:9050").await, None);
+        assert_eq!(
+            loopback_addresses("tor.invalid:9050").await,
+            Some(Vec::new())
+        );
+        assert_eq!(of(Vec::new()).await, LoopbackOwner::Unknown);
     }
 
     #[test]
@@ -669,9 +688,10 @@ mod tests {
         } else {
             LoopbackOwner::Unknown
         };
-        assert_eq!(of(&address).await, expected);
+        let candidates = loopback_addresses(&address).await.unwrap();
+        assert_eq!(of(candidates.clone()).await, expected);
         drop(listener);
         // Closed, nothing listens there any more.
-        assert_eq!(of(&address).await, LoopbackOwner::Unknown);
+        assert_eq!(of(candidates).await, LoopbackOwner::Unknown);
     }
 }
