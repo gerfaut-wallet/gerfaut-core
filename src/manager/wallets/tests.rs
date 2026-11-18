@@ -462,6 +462,7 @@ async fn a_removed_wallet_leaves_nothing_in_the_vault() {
     use crate::testkit::{nowhere, script, transaction};
     use bdk_wallet::KeychainKind::{External, Internal};
     use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+    use bdk_wallet::bitcoin::hashes::Hash;
     use bdk_wallet::bitcoin::secp256k1::Secp256k1;
     use bdk_wallet::bitcoin::{Address, Witness};
     use bdk_wallet::miniscript::Descriptor;
@@ -473,18 +474,14 @@ async fn a_removed_wallet_leaves_nothing_in_the_vault() {
         .unwrap()
         .assume_checked()
         .script_pubkey();
-    // The server the wallets are read from, named by no other test.
-    let server = "https://esplora.removal-test.invalid/api";
-    manager
-        .set_backend(
-            Network::Signet,
-            crate::chain::BackendConfig::CustomEsplora {
-                url: server.to_owned(),
-                own_node: false,
-            },
-        )
-        .await
-        .unwrap();
+    // A server the settings do not name: the live watch, or a backend
+    // chosen before, may have proven coins there.
+    let server = "tcp://elsewhere.removal-test.invalid:50001";
+    // A script of nobody's, of this test alone: what is proven of it
+    // stays.
+    let nobodys = bdk_wallet::bitcoin::ScriptBuf::new_p2wsh(
+        &bdk_wallet::bitcoin::WScriptHash::from_byte_array([0xc3; 32]),
+    );
     let (cold_addresses, gone, kept) = {
         let mut state = manager.state.lock().await;
         let engine = ensure_engine(&mut state, &cold.id).unwrap();
@@ -592,10 +589,7 @@ async fn a_removed_wallet_leaves_nothing_in_the_vault() {
             time: None,
         };
         remember_coin(Network::Signet, server, nowhere(6, 0), proven(&unrevealed));
-        remember_coin(Network::Signet, server, nowhere(7, 0), proven(&watched));
-        assert!(
-            proven_coin(Network::Signet, server, nowhere(6, 0), &proven(&unrevealed)).is_some()
-        );
+        remember_coin(Network::Signet, server, nowhere(7, 0), proven(&nobodys));
 
         let gone: Vec<String> = [&history_only, &pays_cold, &both]
             .into_iter()
@@ -626,7 +620,7 @@ async fn a_removed_wallet_leaves_nothing_in_the_vault() {
         .assume_checked()
         .script_pubkey();
     assert!(proven(&unrevealed, 6).is_none());
-    assert!(proven(&watched, 7).is_some());
+    assert!(proven(&nobodys, 7).is_some());
 
     drop(manager);
     let (_vault, payload) = Vault::open_or_create(dir.path().join("gerfaut.vault"), key()).unwrap();

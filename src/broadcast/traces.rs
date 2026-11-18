@@ -6,7 +6,7 @@
 //! A coin the device never saw is still recognised where the input
 //! carries its script: the public key of a P2WPKH or P2PKH spend, the
 //! witness script of a P2WSH spend, the redeem script of a P2SH spend
-//! (nested segwit included), and the leaf script and control block of a
+//! (nested segwit included, which names its P2SH coin alone), and the leaf script and control block of a
 //! taproot script-path spend, from which the output key is computed. A
 //! taproot key-path spend carries a signature alone and names no
 //! script: such an input is recognised by its coin or not at all.
@@ -53,14 +53,19 @@ impl Traces {
 
 /// The scripts the coin an input spends may be locked by, read from
 /// what the input carries. Each is a candidate: the reading does not
-/// know which kind of spend the input is, and tries every one.
+/// know which kind of spend the input is, and tries every one. The
+/// witness alone names a native segwit or taproot coin only when the
+/// signature script is empty: one that is not spends a P2SH coin, the
+/// witness of nested segwit, whose script is the redeem script's and
+/// not the one the same key or witness script makes natively.
 pub(crate) fn spent_scripts(input: &TxIn) -> Vec<ScriptBuf> {
     let mut scripts = Vec::new();
     let witness = &input.witness;
-    if let Some(script) = taproot_script_path(witness) {
+    let native = input.script_sig.is_empty();
+    if native && let Some(script) = taproot_script_path(witness) {
         scripts.push(script);
     }
-    if let Some(last) = witness.last() {
+    if native && let Some(last) = witness.last() {
         // P2WPKH: a signature, then the public key.
         if witness.len() == 2
             && let Ok(key) = CompressedPublicKey::from_slice(last)
@@ -258,6 +263,40 @@ mod tests {
             .into_script();
         let spend = tx(vec![spending(Witness::new(), script_sig)], vec![]);
         assert!(holding(&[&ours]).touched_by(&spend));
+    }
+
+    /// The witness of a nested segwit spend carries the same key as a
+    /// native one, but the coin it spends is the P2SH one: a wallet of
+    /// the native script is not named by it.
+    #[test]
+    fn a_nested_segwit_input_does_not_name_the_native_script() {
+        let compressed = CompressedPublicKey::try_from(key(KEY_A)).unwrap();
+        let native = ScriptBuf::new_p2wpkh(&compressed.wpubkey_hash());
+        let script_sig = Builder::new()
+            .push_slice(
+                <&bdk_wallet::bitcoin::script::PushBytes>::try_from(native.as_bytes()).unwrap(),
+            )
+            .into_script();
+        let mut witness = Witness::new();
+        witness.push(signature());
+        witness.push(compressed.to_bytes());
+        let spend = tx(vec![spending(witness.clone(), script_sig)], vec![]);
+        assert!(!holding(&[&native]).touched_by(&spend));
+        // The same with a witness script: a `wsh` wallet is not named by
+        // a spend of its `sh(wsh)` twin.
+        let witness_script = two_of_two();
+        let native = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+        let script_sig = Builder::new()
+            .push_slice(
+                <&bdk_wallet::bitcoin::script::PushBytes>::try_from(native.as_bytes()).unwrap(),
+            )
+            .into_script();
+        let mut witness = Witness::new();
+        witness.push(signature());
+        witness.push(witness_script.as_bytes());
+        let spend = tx(vec![spending(witness, script_sig)], vec![]);
+        assert!(!holding(&[&native]).touched_by(&spend));
+        assert!(holding(&[&ScriptBuf::new_p2sh(&native.script_hash())]).touched_by(&spend));
     }
 
     /// A taproot script-path spend: the output key is computed from the

@@ -468,7 +468,32 @@ impl WalletManager {
         Err(sync_failure(endpoints, attempts))
     }
 
+    /// Syncs a watched address: [`Self::read_address_wallet`]. Removed
+    /// while it synced, the wallet was forgotten before the sync proved
+    /// anything of its address, which goes too, whatever the sync came
+    /// to: a failure or a history not read may follow coins proven on a
+    /// server before them.
     async fn sync_address_wallet(
+        &self,
+        meta: &StoredMeta,
+        address: &str,
+        endpoints: &[Endpoint],
+        proxy: Option<&str>,
+        started: Instant,
+    ) -> CoreResult<(SyncReport, Endpoint)> {
+        let result = self
+            .read_address_wallet(meta, address, endpoints, proxy, started)
+            .await;
+        let removed = find_record(&self.state.lock().await.payload, &meta.id).is_err();
+        if removed {
+            forget_address_proofs(meta.network, address);
+        }
+        result
+    }
+
+    /// Reads a watched address from the first of `endpoints` that
+    /// answers, and keeps what it read.
+    async fn read_address_wallet(
         &self,
         meta: &StoredMeta,
         address: &str,
@@ -502,12 +527,6 @@ impl WalletManager {
                 Err(detail) => attempts.failed(endpoint, &detail),
                 Ok(Some(watch)) => {
                     let mut state = self.state.lock().await;
-                    if find_record(&state.payload, &meta.id).is_err() {
-                        // Removed while it synced: what the sync proved
-                        // of the address goes with it.
-                        forget_address_proofs(meta.network, endpoint, address);
-                        return Err(CoreError::WalletNotFound(meta.id.clone()));
-                    }
                     let report =
                         apply_address_state(&mut state, meta, watch, endpoint, started, true)?;
                     drop(state);
@@ -712,14 +731,14 @@ struct Scanned<'a> {
     gap_limit: u32,
 }
 
-/// Forgets what this session proved of `address` on `endpoint`.
-fn forget_address_proofs(network: Network, endpoint: &Endpoint, address: &str) {
+/// Forgets what this session proved of `address` on `network`, on every
+/// server.
+fn forget_address_proofs(network: Network, address: &str) {
     use bdk_wallet::bitcoin::Address;
     use bdk_wallet::bitcoin::address::NetworkUnchecked;
     if let Ok(address) = address.parse::<Address<NetworkUnchecked>>() {
         crate::chain::proof::forget_proven_on(
             network,
-            &HashSet::from([endpoint.proof_key()]),
             &HashSet::from([address.assume_checked().script_pubkey()]),
         );
     }

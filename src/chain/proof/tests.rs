@@ -2788,13 +2788,31 @@ mod servers {
     /// oldest confirmation, it is unconfirmed.
     #[tokio::test]
     async fn an_esplora_coin_past_the_round_counts_once_proven() {
+        use crate::testkit::esplora_payment_to;
+        // An address of this test alone: a test that removes a wallet of
+        // the shared one forgets what was proven of it, on every server.
+        let ours = ScriptBuf::new_p2wsh(&bdk_wallet::bitcoin::WScriptHash::from_byte_array(
+            [0xc6; 32],
+        ));
+        let address =
+            bdk_wallet::bitcoin::Address::from_script(&ours, bdk_wallet::bitcoin::Network::Signet)
+                .unwrap()
+                .to_string();
+        let hex = ours.to_hex_string();
         let server = mempool(Network::Signet).await;
-        let old = esplora_payment(0x39, 0x49, 50_000, true);
+        let old = esplora_payment_to(&hex, 0x39, 0x49, 50_000, true);
         let txid = crate::testkit::esplora_txid(0x39);
-        let mut newer = esplora_payment(0x3a, 0x4a, 1_000, true);
+        let mut newer = esplora_payment_to(&hex, 0x3a, 0x4a, 1_000, true);
         newer["status"]["block_height"] = serde_json::json!(520);
         server.state.lock().unwrap().address_txs = vec![newer, old];
-        let whole = esplora_address(&server, Network::Signet).await.unwrap();
+        let whole = crate::chain::esplora::fetch_address_state(
+            &esplora(&server),
+            &address,
+            Network::Signet,
+            &[],
+        )
+        .await
+        .unwrap();
         // The round of the newer one alone, older ones past it.
         let round = crate::chain::esplora::HistoryRound {
             txs: whole.txs[..1].to_vec(),
@@ -2819,7 +2837,6 @@ mod servers {
             }))
             .unwrap()
         };
-        let ours = ScriptBuf::from_hex(ADDRESS_SCRIPT).unwrap();
         let read = |coins, held: Vec<crate::wallet::AddressTx>| {
             let (client, ours, round) = (&client, &ours, &round);
             async move {

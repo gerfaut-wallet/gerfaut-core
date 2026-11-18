@@ -57,6 +57,18 @@ pub(crate) fn esplora_txid(label: u8) -> String {
 /// 60 000 sats of nobody's. Two payments that spend the same byte replace
 /// one another. Its txid is the hash of what it lists, as a server's is.
 pub(crate) fn esplora_payment(label: u8, spends: u8, sats: u64, confirmed: bool) -> Value {
+    esplora_payment_to(ADDRESS_SCRIPT, label, spends, sats, confirmed)
+}
+
+/// [`esplora_payment`] to `ours`, a script in hex, instead of
+/// [`ADDRESS`].
+pub(crate) fn esplora_payment_to(
+    ours: &str,
+    label: u8,
+    spends: u8,
+    sats: u64,
+    confirmed: bool,
+) -> Value {
     use bdk_wallet::bitcoin::absolute::LockTime;
     use bdk_wallet::bitcoin::hashes::Hash;
     use bdk_wallet::bitcoin::{Amount, ScriptBuf, Sequence, TxIn, TxOut, Witness};
@@ -71,7 +83,7 @@ pub(crate) fn esplora_payment(label: u8, spends: u8, sats: u64, confirmed: bool)
         }],
         output: vec![TxOut {
             value: Amount::from_sat(sats),
-            script_pubkey: ScriptBuf::from_hex(ADDRESS_SCRIPT).unwrap(),
+            script_pubkey: ScriptBuf::from_hex(ours).unwrap(),
         }],
     };
     let txid = tx.compute_txid().to_string();
@@ -84,7 +96,7 @@ pub(crate) fn esplora_payment(label: u8, spends: u8, sats: u64, confirmed: bool)
             "sequence": 4294967293u32, "is_coinbase": false,
             "prevout": { "scriptpubkey": script(9), "value": 60_000 },
         }],
-        "vout": [{ "scriptpubkey": ADDRESS_SCRIPT, "value": sats }],
+        "vout": [{ "scriptpubkey": ours, "value": sats }],
         "status": if confirmed {
             json!({
                 "confirmed": true, "block_height": 500, "block_hash": "33".repeat(32),

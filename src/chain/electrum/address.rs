@@ -1472,22 +1472,38 @@ mod tests {
     /// not read and proven again for the rest of the session.
     #[tokio::test]
     async fn a_coin_past_the_round_counts_once_proven() {
-        let (parent, payment, _) = story();
-        let newer = transaction(&[nowhere(3, 0)], &[(OURS, 1_000)]);
+        use bdk_wallet::bitcoin::hashes::Hash;
+        // An address of this test alone: a test that removes a wallet of
+        // the shared one forgets what was proven of it, on every server.
+        let alone = ScriptBuf::new_p2wsh(&bdk_wallet::bitcoin::WScriptHash::from_byte_array(
+            [0xc5; 32],
+        ));
+        let address =
+            bdk_wallet::bitcoin::Address::from_script(&alone, bdk_wallet::bitcoin::Network::Signet)
+                .unwrap()
+                .to_string();
+        let ours = alone.to_hex_string();
+        let parent = transaction(&[nowhere(7, 0)], &[(&script(9), 80_000)]);
+        let payment = transaction(
+            &[OutPoint::new(parent.compute_txid(), 0)],
+            &[(&ours, 50_000), (&script(9), 29_000)],
+        );
+        let newer = transaction(&[nowhere(3, 0)], &[(&ours, 1_000)]);
         let paid = payment.compute_txid();
         let start = || async {
             let server = FakeElectrum::start().await;
             for tx in [&parent, &payment, &newer] {
                 server.add_tx(tx);
             }
-            server.set_history(OURS, &[(paid, 90), (newer.compute_txid(), 95)]);
-            server.set_unspent(OURS, &[(paid, 0, 90, 50_000)]);
+            server.set_history(&ours, &[(paid, 90), (newer.compute_txid(), 95)]);
+            server.set_unspent(&ours, &[(paid, 0, 90, 50_000)]);
             server
         };
         let state_with = |server: &FakeElectrum, held: Vec<AddressTx>| {
             let target = target(server);
+            let address = address.clone();
             async move {
-                state_in_rounds_of(&target, ADDRESS, Network::Signet, None, 1, &held, None)
+                state_in_rounds_of(&target, &address, Network::Signet, None, 1, &held, None)
                     .await
                     .map(|state| state.expect("nothing is set aside with no status heard"))
             }
@@ -1519,7 +1535,7 @@ mod tests {
         let server = start().await;
         let held = state_in_rounds_of(
             &target(&server),
-            ADDRESS,
+            &address,
             Network::Signet,
             None,
             10,
@@ -1536,7 +1552,7 @@ mod tests {
         assert_eq!(reads(&server), before);
 
         // More than its transaction pays.
-        server.set_unspent(OURS, &[(paid, 0, 90, 5_000_000)]);
+        server.set_unspent(&ours, &[(paid, 0, 90, 5_000_000)]);
         let refused = state_with(&server, Vec::new()).await.unwrap_err();
         assert!(refused.contains("does not pay"), "{refused}");
 
