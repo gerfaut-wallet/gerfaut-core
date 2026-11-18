@@ -398,6 +398,7 @@ fn connect(
                 ))
             })?
             .into_inner();
+        let _ = socket.set_nodelay(true);
         let socket = SharedSocket::new(socket);
         cancel.hold(&socket)?;
         if tls_wanted {

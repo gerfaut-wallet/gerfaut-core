@@ -606,6 +606,9 @@ pub(crate) fn tcp_connect(
                     .set_read_timeout(Some(timeout))
                     .and_then(|()| socket.set_write_timeout(Some(timeout)))
                     .map_err(|e| ConnectError::Io(e.to_string()))?;
+                // A batch of requests leaves in one write; without this,
+                // the end of it may wait on an acknowledgement first.
+                let _ = socket.set_nodelay(true);
                 return Ok(socket);
             }
             Err(error) => last = Some(error),
