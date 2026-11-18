@@ -1957,6 +1957,7 @@ impl Hub {
                         self.watched.wallets.iter().map(|(id, _)| id).collect();
                     self.debounce.pending.retain(|id, _| kept.contains(id));
                     self.debounce.reported.retain(|id, _| kept.contains(id));
+                    self.forget_unlisted();
                     self.set_status(|_| {});
                     Wake::Wallets
                 }
@@ -1971,6 +1972,22 @@ impl Hub {
             }
             () = self.events.closed() => Wake::Stop,
         }
+    }
+
+    /// Drops what is known of the scripts that left the list, a wallet
+    /// removed for one, whether or not a session is open to hear it:
+    /// their statuses, their readings, what a server refused of them.
+    fn forget_unlisted(&mut self) {
+        let watched = &self.watched;
+        let listed = |scripthash: &str| watched.by_scripthash(scripthash).is_some();
+        self.statuses.retain(|scripthash, _| listed(scripthash));
+        self.fingerprints
+            .retain(|hex, _| watched.by_hex(hex).is_some());
+        for refusals in self.refusals.values_mut() {
+            refusals.scripts.retain(|scripthash| listed(scripthash));
+            refusals.left_out.retain(|scripthash| listed(scripthash));
+        }
+        self.announced.keep_only(listed);
     }
 
     fn forget_baselines(&mut self) {

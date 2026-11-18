@@ -271,6 +271,14 @@ impl Announced {
         self.heard().statuses.remove(scripthash);
     }
 
+    /// Only the script hashes `listed` keeps are heard any more: the
+    /// others left the list.
+    pub(crate) fn keep_only(&self, listed: impl Fn(&str) -> bool) {
+        self.heard()
+            .statuses
+            .retain(|scripthash, _| listed(scripthash));
+    }
+
     /// The status `server` last gave `script`, while a session with it
     /// is open: `None` when none is, or it gave none; `Some(None)` when
     /// it said the script has no history.

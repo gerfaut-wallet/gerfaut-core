@@ -31,6 +31,7 @@ use crate::network::Network;
 use crate::wallet::tx_extras::{OpReturnData, op_return_of};
 
 mod signing;
+pub(crate) mod traces;
 pub use signing::{Satisfaction, SigningHints};
 
 /// Largest input accepted, in characters: a fully signed transaction
