@@ -2260,6 +2260,12 @@ fn settings() -> Vec<Fixture> {
                 },
             ),
             (Network::Signet, BackendConfig::Public { server: None }),
+            (
+                Network::Testnet4,
+                BackendConfig::Public {
+                    server: Some("electrum:retired.example.org".to_owned()),
+                },
+            ),
         ]),
         gap_limit: 50,
         app_prefs: BTreeMap::from([("theme".to_owned(), "dark".to_owned())]),
@@ -2273,7 +2279,9 @@ fn settings() -> Vec<Fixture> {
             socks_proxy: Some("127.0.0.1:9150".to_owned()),
         },
         preferences: chosen,
-    };
+        retired_servers: BTreeMap::new(),
+    }
+    .with_retired_servers();
     let status = UpdateStatus {
         automatic: true,
         announce: None,

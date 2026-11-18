@@ -25,7 +25,11 @@
         "url": "tcp://umbrel.local:50001",
         "own_node": true
       },
-      "signet": {"type": "public_esplora"}
+      "signet": {"type": "public_esplora"},
+      "testnet4": {
+        "type": "public_esplora",
+        "server": "electrum:retired.example.org"
+      }
     },
     "gap_limit": 50,
     "app_prefs": {"theme": "dark"},
@@ -42,6 +46,7 @@
       "price_source": "mempool_space",
       "notify_new_tx": true,
       "explorer_ack": true
-    }
+    },
+    "retired_servers": {"testnet4": "retired.example.org"}
   }
 }

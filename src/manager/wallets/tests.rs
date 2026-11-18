@@ -448,3 +448,328 @@ async fn a_pinned_wallet_stays_pinned_and_travels_in_a_backup() {
             .all(|meta| !meta.live_pinned)
     );
 }
+
+/// A wallet removed leaves nothing in the vault that names it: its
+/// record, what was announced of it, the transactions this app
+/// broadcast that touch it, even one that touches another wallet too,
+/// and the app preferences that name it. What is another wallet's, and
+/// a transaction of nobody's, stays.
+#[tokio::test]
+async fn a_removed_wallet_leaves_nothing_in_the_vault() {
+    use crate::broadcast::RecentBroadcast;
+    use crate::chain::proof::{ProvenCoin, proven_coin, remember_coin};
+    use crate::store::{Announced, TxStage, Unclaimed, Vault};
+    use crate::testkit::{nowhere, script, transaction};
+    use bdk_wallet::KeychainKind::{External, Internal};
+    use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+    use bdk_wallet::bitcoin::secp256k1::Secp256k1;
+    use bdk_wallet::bitcoin::{Address, Witness};
+    use bdk_wallet::miniscript::Descriptor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, cold, watch) = seeded(dir.path()).await;
+    let watched = ADDRESS
+        .parse::<Address<_>>()
+        .unwrap()
+        .assume_checked()
+        .script_pubkey();
+    // The server the wallets are read from, named by no other test.
+    let server = "https://esplora.removal-test.invalid/api";
+    manager
+        .set_backend(
+            Network::Signet,
+            crate::chain::BackendConfig::CustomEsplora {
+                url: server.to_owned(),
+                own_node: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (cold_addresses, gone, kept) = {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &cold.id).unwrap();
+        let cold_addresses: Vec<String> = [External, Internal]
+            .into_iter()
+            .flat_map(|keychain| (0..30).map(move |index| (keychain, index)))
+            .flat_map(|(keychain, index)| {
+                let address = engine.peek_address(keychain, index);
+                [address.to_string(), address.script_pubkey().to_hex_string()]
+            })
+            .collect();
+        // In its history alone: it pays and spends nothing of it.
+        let history_only = transaction(&[nowhere(1, 0)], &[(script(1).as_str(), 1_000)]);
+        let mut update = bdk_wallet::Update::default();
+        update
+            .tx_update
+            .txs
+            .push(std::sync::Arc::new(history_only.clone()));
+        engine.apply_update(update).unwrap();
+        // Paying an address it never revealed.
+        let unrevealed = engine.peek_address(External, 5).script_pubkey();
+        let pays_cold = transaction(
+            &[nowhere(2, 0)],
+            &[(unrevealed.to_hex_string().as_str(), 2_000)],
+        );
+        // Spending a coin of it the device never saw, known by the key
+        // its witness reveals, and paying the other wallet.
+        let secp = Secp256k1::verification_only();
+        let Descriptor::Wpkh(change) = engine
+            .public_descriptor(Internal)
+            .at_derivation_index(2)
+            .unwrap()
+            .derived_descriptor(&secp)
+            .unwrap()
+        else {
+            panic!("the test wallet is wpkh");
+        };
+        let mut both = transaction(
+            &[nowhere(3, 0)],
+            &[(watched.to_hex_string().as_str(), 3_000)],
+        );
+        both.input[0].witness =
+            Witness::from_slice(&[vec![0x30; 71], change.as_inner().to_bytes()]);
+        let pays_watch = transaction(
+            &[nowhere(4, 0)],
+            &[(watched.to_hex_string().as_str(), 4_000)],
+        );
+        let foreign = transaction(&[nowhere(5, 0)], &[(script(5).as_str(), 5_000)]);
+
+        let txid = |tx: &bdk_wallet::bitcoin::Transaction| tx.compute_txid().to_string();
+        let (cold_id, watch_id) = (cold.id.clone(), watch.id.clone());
+        let announced = |wallet_id: &str, tx| Announced {
+            wallet_id: wallet_id.to_owned(),
+            txid: txid(tx),
+            stage: TxStage::Mempool,
+            replaces: None,
+        };
+        let unclaimed = |wallet_id: &str, tx| Unclaimed {
+            wallet_id: wallet_id.to_owned(),
+            txid: txid(tx),
+            net_sats: 1,
+            stage: TxStage::Mempool,
+            found_at: 1,
+            replaces: None,
+        };
+        let txs = [&history_only, &pays_cold, &both, &pays_watch, &foreign];
+        state
+            .commit(|payload| {
+                for tx in txs {
+                    payload.remember_broadcast(RecentBroadcast {
+                        txid: txid(tx),
+                        network: Network::Signet,
+                        hex: serialize_hex(tx),
+                        backend: server.to_owned(),
+                        at: 1,
+                    });
+                }
+                payload.announced.extend([
+                    announced(&cold_id, &pays_cold),
+                    announced(&watch_id, &pays_watch),
+                    // Written before announcements were by wallet.
+                    announced("", &history_only),
+                    announced("", &foreign),
+                ]);
+                payload.unclaimed.extend([
+                    unclaimed(&cold_id, &both),
+                    unclaimed(&watch_id, &pays_watch),
+                ]);
+                let prefs = &mut payload.settings.app_prefs;
+                prefs.insert(
+                    "test.order".into(),
+                    serde_json::to_string(&[&cold_id, &watch_id]).unwrap(),
+                );
+                prefs.insert("test.listed".into(), format!("{watch_id},{cold_id}"));
+                prefs.insert("test.last".into(), cold_id.clone());
+                prefs.insert(format!("test.icon.{cold_id}"), "vault".into());
+                prefs.insert("desktop.theme".into(), "dark".into());
+                Ok(())
+            })
+            .unwrap();
+        let proven = |script: &bdk_wallet::bitcoin::ScriptBuf| ProvenCoin {
+            script: script.clone(),
+            value: 1,
+            height: 1,
+            time: None,
+        };
+        remember_coin(Network::Signet, server, nowhere(6, 0), proven(&unrevealed));
+        remember_coin(Network::Signet, server, nowhere(7, 0), proven(&watched));
+        assert!(
+            proven_coin(Network::Signet, server, nowhere(6, 0), &proven(&unrevealed)).is_some()
+        );
+
+        let gone: Vec<String> = [&history_only, &pays_cold, &both]
+            .into_iter()
+            .flat_map(|tx| [txid(tx), serialize_hex(tx)])
+            .collect();
+        let kept: Vec<String> = [&pays_watch, &foreign]
+            .into_iter()
+            .flat_map(|tx| [txid(tx), serialize_hex(tx)])
+            .collect();
+        (cold_addresses, gone, kept)
+    };
+
+    manager.remove_wallet(&cold.id).await.unwrap();
+
+    // Forgotten in memory too.
+    let proven = |script: &bdk_wallet::bitcoin::ScriptBuf, n| {
+        let coin = ProvenCoin {
+            script: script.clone(),
+            value: 1,
+            height: 1,
+            time: None,
+        };
+        proven_coin(Network::Signet, server, nowhere(n, 0), &coin)
+    };
+    let unrevealed = cold_addresses[10]
+        .parse::<Address<_>>()
+        .unwrap()
+        .assume_checked()
+        .script_pubkey();
+    assert!(proven(&unrevealed, 6).is_none());
+    assert!(proven(&watched, 7).is_some());
+
+    drop(manager);
+    let (_vault, payload) = Vault::open_or_create(dir.path().join("gerfaut.vault"), key()).unwrap();
+    let json = serde_json::to_string(&payload).unwrap();
+    let tpub = MULTIPATH
+        .split(']')
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    for named in [&cold.id, &tpub.to_owned()]
+        .into_iter()
+        .chain(&cold_addresses)
+        .chain(&gone)
+    {
+        assert!(
+            !json.contains(named.as_str()),
+            "{named} is still in the vault"
+        );
+    }
+    for owned in [&watch.id, &ADDRESS.to_owned()].into_iter().chain(&kept) {
+        assert!(json.contains(owned.as_str()), "{owned} left the vault");
+    }
+    let prefs = &payload.settings.app_prefs;
+    assert_eq!(
+        prefs.get("test.order"),
+        Some(&serde_json::to_string(&[&watch.id]).unwrap())
+    );
+    assert_eq!(prefs.get("test.listed"), Some(&watch.id));
+    assert_eq!(prefs.get("desktop.theme").map(String::as_str), Some("dark"));
+    assert_eq!(prefs.len(), 3, "{prefs:?}");
+}
+
+/// The preferences an app wrote lose what names a removed wallet, and
+/// keep the rest: a list loses its item, anything else goes whole.
+#[test]
+fn the_app_preferences_forget_a_removed_wallet() {
+    let descriptor = "wsh(multi(2,tpubA/0/*,tpubB/0/*))#checksum";
+    let names = vec!["id-gone".to_owned(), descriptor.to_owned()];
+    let mut prefs: std::collections::BTreeMap<String, String> = [
+        ("order", r#"["id-kept","id-gone"]"#.to_owned()),
+        (
+            "icons",
+            r#"{"id-gone":"vault","id-kept":"coin"}"#.to_owned(),
+        ),
+        ("listed", "id-gone,id-kept".to_owned()),
+        ("only", "id-gone".to_owned()),
+        ("pasted", descriptor.to_owned()),
+        ("pasted.list", format!("{descriptor},id-kept")),
+        ("per.id-gone", "1".to_owned()),
+        ("theme", "dark".to_owned()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
+    forget_in_prefs(&mut prefs, &names);
+    let kept: Vec<(&str, &str)> = prefs
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("icons", r#"{"id-kept":"coin"}"#),
+            ("listed", "id-kept"),
+            ("order", r#"["id-kept"]"#),
+            ("theme", "dark"),
+        ]
+    );
+}
+
+/// A wallet whose engine no longer loads still goes, and the
+/// transactions broadcast to its scripts with it: they are read from its
+/// descriptors.
+#[tokio::test]
+async fn a_wallet_whose_engine_does_not_load_still_leaves_nothing() {
+    use crate::broadcast::RecentBroadcast;
+    use crate::testkit::{nowhere, transaction};
+    use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, cold, _) = seeded(dir.path()).await;
+    {
+        let mut state = manager.state.lock().await;
+        let ours = ensure_engine(&mut state, &cold.id)
+            .unwrap()
+            .peek_address(bdk_wallet::KeychainKind::External, 3)
+            .script_pubkey()
+            .to_hex_string();
+        let paying = transaction(&[nowhere(1, 0)], &[(ours.as_str(), 1_000)]);
+        state.engines.remove(&cold.id);
+        state.payload.remember_broadcast(RecentBroadcast {
+            txid: paying.compute_txid().to_string(),
+            network: Network::Signet,
+            hex: serialize_hex(&paying),
+            backend: String::new(),
+            at: 1,
+        });
+        find_record_mut(&mut state.payload, &cold.id)
+            .unwrap()
+            .changeset = None;
+    }
+    manager.remove_wallet(&cold.id).await.unwrap();
+    assert!(manager.recent_broadcasts(Network::Signet).await.is_empty());
+    assert_eq!(manager.list_wallets(None).await.len(), 1);
+}
+
+/// A payment to an address past what the engine looks ahead, within the
+/// gap limit, is the wallet's all the same: it goes with it.
+#[tokio::test]
+async fn a_payment_within_the_gap_limit_goes_with_its_wallet() {
+    use crate::broadcast::RecentBroadcast;
+    use crate::testkit::{nowhere, transaction};
+    use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, cold, _) = seeded(dir.path()).await;
+    manager.set_gap_limit(60).await.unwrap();
+    {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &cold.id).unwrap();
+        let far = engine
+            .peek_address(bdk_wallet::KeychainKind::External, 50)
+            .script_pubkey();
+        assert!(
+            !engine
+                .spk_index()
+                .inner()
+                .all_spks()
+                .values()
+                .any(|known| *known == far),
+            "the engine does not look that far ahead"
+        );
+        let paying = transaction(&[nowhere(1, 0)], &[(far.to_hex_string().as_str(), 1_000)]);
+        state.payload.remember_broadcast(RecentBroadcast {
+            txid: paying.compute_txid().to_string(),
+            network: Network::Signet,
+            hex: serialize_hex(&paying),
+            backend: String::new(),
+            at: 1,
+        });
+    }
+    manager.remove_wallet(&cold.id).await.unwrap();
+    assert!(manager.recent_broadcasts(Network::Signet).await.is_empty());
+}

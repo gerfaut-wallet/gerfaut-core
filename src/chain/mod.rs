@@ -99,6 +99,20 @@ impl BackendConfig {
         }
     }
 
+    /// The name of the public server this configuration names, when
+    /// this build no longer offers it on `network`: its identifier, the
+    /// protocol it was told by left out, cut to one line a screen may
+    /// show. `None` for any other configuration.
+    pub fn retired_server(&self, network: Network) -> Option<String> {
+        let BackendConfig::Public { server: Some(id) } = self else {
+            return None;
+        };
+        if public::find(network, id).is_some() {
+            return None;
+        }
+        Some(server_words(id.strip_prefix("electrum:").unwrap_or(id)))
+    }
+
     /// Whether the user said this server is their own node. Nothing
     /// checks it: the app cannot tell a node at home from a public
     /// server typed in by hand. What it changes is how much the live
@@ -568,6 +582,40 @@ impl Endpoint {
     pub(crate) fn is_onion(&self) -> bool {
         is_onion(self.url())
     }
+
+    /// The server as what this session proved there knows it
+    /// ([`proof::remember_coin`]).
+    pub(crate) fn proof_key(&self) -> String {
+        match self {
+            Endpoint::Esplora(url) => url.trim_end_matches('/').to_owned(),
+            Endpoint::Electrum(target) => target.url.clone(),
+        }
+    }
+}
+
+/// Every server a wallet of `network` may have been read from under
+/// `config`, as what this session proved there knows it
+/// ([`Endpoint::proof_key`]): the ones `config` names, and every public
+/// server offered on the network, which the live watch or an earlier
+/// choice may have read it from.
+pub(crate) fn servers_for(
+    config: &BackendConfig,
+    network: Network,
+    certs: &TrustedCerts,
+) -> HashSet<String> {
+    let mut servers: HashSet<String> = public::public_servers(network)
+        .into_iter()
+        .map(|server| server.url.trim_end_matches('/').to_owned())
+        .collect();
+    servers.extend(
+        public::rotation(network)
+            .into_iter()
+            .map(|url| url.trim_end_matches('/').to_owned()),
+    );
+    if let Ok(endpoints) = endpoints(config, network, certs) {
+        servers.extend(endpoints.iter().map(Endpoint::proof_key));
+    }
+    servers
 }
 
 /// Certificate fingerprints the user accepted, by `host:port`. Kept in
@@ -601,7 +649,8 @@ pub(crate) fn endpoints(
                 )),
             }]),
             // A server dropped by a later version must not brick syncs:
-            // fall back to the rotation, which the settings also show.
+            // fall back to the rotation, which the settings say
+            // ([`BackendConfig::retired_server`]).
             None => automatic_endpoints(network),
         },
         BackendConfig::Public { server: None } => automatic_endpoints(network),

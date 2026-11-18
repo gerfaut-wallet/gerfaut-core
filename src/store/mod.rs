@@ -118,6 +118,19 @@ pub struct Settings {
     /// read: see [`crate::prefs`].
     #[serde(default)]
     pub preferences: Preferences,
+    /// The public server the backend of a network names and this build
+    /// no longer offers, by network: its name, as the settings screen
+    /// says it. The syncs of that network spread over the public
+    /// servers until another is chosen ([`crate::chain::endpoints`]).
+    /// Read from [`Self::backends`] in what
+    /// [`crate::WalletManager::settings`] answers, never stored: absent
+    /// when no network names one.
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub retired_servers: BTreeMap<Network, String>,
 }
 
 fn default_gap_limit() -> u32 {
@@ -135,6 +148,7 @@ impl Default for Settings {
             app_lock: None,
             tor: TorSettings::default(),
             preferences: Preferences::default(),
+            retired_servers: BTreeMap::new(),
         }
     }
 }
@@ -143,6 +157,17 @@ impl Settings {
     /// Backend for a network, falling back to the public default.
     pub fn backend_for(&self, network: Network) -> BackendConfig {
         self.backends.get(&network).cloned().unwrap_or_default()
+    }
+
+    /// The settings with [`Self::retired_servers`] read from the
+    /// backends.
+    pub(crate) fn with_retired_servers(mut self) -> Self {
+        self.retired_servers = self
+            .backends
+            .iter()
+            .filter_map(|(network, config)| Some((*network, config.retired_server(*network)?)))
+            .collect();
+        self
     }
 }
 

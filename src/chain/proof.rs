@@ -410,6 +410,22 @@ pub(crate) fn remember_coin(network: Network, server: &str, outpoint: OutPoint, 
     proven.insert((network, server.to_owned(), outpoint), coin);
 }
 
+/// Forgets the coins proven on `network`, on any of `servers`, that pay
+/// any of `scripts`: those of a wallet just removed, of which the session
+/// keeps nothing.
+pub(crate) fn forget_proven_on(
+    network: Network,
+    servers: &std::collections::HashSet<String>,
+    scripts: &std::collections::HashSet<ScriptBuf>,
+) {
+    let mut proven = PROVEN_COINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    proven.retain(|(at, server, _), coin| {
+        !(*at == network && servers.contains(server) && scripts.contains(&coin.script))
+    });
+}
+
 /// Forgets what was proven on the servers whose address holds `server`:
 /// a server of the tests starts on a port a test before it may have
 /// used, and inherits nothing from it.

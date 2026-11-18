@@ -453,11 +453,13 @@ impl WalletManager {
                         &known,
                         started,
                     )?;
-                    drop(state);
-                    self.answered_after(endpoint, &attempts.down);
+                    // Under the vault's lock, so a removal of the wallet
+                    // that comes next finds it there to forget.
                     if complete && let Ok(mut done) = self.complete_here.lock() {
                         done.insert(meta.id.clone());
                     }
+                    drop(state);
+                    self.answered_after(endpoint, &attempts.down);
                     return Ok((report, reach, endpoint.clone()));
                 }
             }
@@ -500,6 +502,12 @@ impl WalletManager {
                 Err(detail) => attempts.failed(endpoint, &detail),
                 Ok(Some(watch)) => {
                     let mut state = self.state.lock().await;
+                    if find_record(&state.payload, &meta.id).is_err() {
+                        // Removed while it synced: what the sync proved
+                        // of the address goes with it.
+                        forget_address_proofs(meta.network, endpoint, address);
+                        return Err(CoreError::WalletNotFound(meta.id.clone()));
+                    }
                     let report =
                         apply_address_state(&mut state, meta, watch, endpoint, started, true)?;
                     drop(state);
@@ -704,6 +712,19 @@ struct Scanned<'a> {
     gap_limit: u32,
 }
 
+/// Forgets what this session proved of `address` on `endpoint`.
+fn forget_address_proofs(network: Network, endpoint: &Endpoint, address: &str) {
+    use bdk_wallet::bitcoin::Address;
+    use bdk_wallet::bitcoin::address::NetworkUnchecked;
+    if let Ok(address) = address.parse::<Address<NetworkUnchecked>>() {
+        crate::chain::proof::forget_proven_on(
+            network,
+            &HashSet::from([endpoint.proof_key()]),
+            &HashSet::from([address.assume_checked().script_pubkey()]),
+        );
+    }
+}
+
 /// Takes what a sync of a descriptor wallet that read as far as
 /// `scanned` came to, read from `endpoint`, `known` being what the
 /// wallet held before: applied to the wallet, what it found recorded
@@ -721,6 +742,9 @@ fn apply_synced(
 ) -> CoreResult<(SyncReport, bool)> {
     let Scanned { reach, gap_limit } = scanned;
     let whole = !synced.set_aside;
+    // A wallet removed while it synced leaves nothing of the sync
+    // behind, the order its scripts were listed in included.
+    find_record(&state.payload, &meta.id)?;
     state.orders.extend(synced.orders);
     let vanishing = crate::live::news::vanishing(&state.payload, &meta.id);
     if let Some(height) = synced.drop_above {

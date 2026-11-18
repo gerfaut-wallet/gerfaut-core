@@ -1,6 +1,14 @@
 //! The wallets: adding, naming, ordering and removing them, and what
 //! the screens read of each one.
 
+use std::collections::HashSet;
+
+use bdk_wallet::bitcoin::address::NetworkUnchecked;
+use bdk_wallet::bitcoin::consensus::encode;
+use bdk_wallet::bitcoin::{Address, OutPoint, Transaction, Txid};
+
+use crate::broadcast::RecentBroadcast;
+use crate::broadcast::traces::Traces;
 use crate::error::{CoreError, CoreResult};
 use crate::export::{ExportOptions, ExportResult};
 use crate::input::{ParsedInput, ParsedPayload};
@@ -169,26 +177,58 @@ impl WalletManager {
         })
     }
 
-    /// Removes a wallet from this device, and with it what the vault
-    /// kept to announce about it.
+    /// Removes a wallet from this device, and everything the core kept
+    /// that names it: its record, what the vault kept to announce about
+    /// it, the transactions this app broadcast that touch it (one that
+    /// touches another wallet too goes all the same: it says something
+    /// of this one), the app preferences that name it, and what the
+    /// session holds of it in memory.
     pub async fn remove_wallet(&self, id: &str) -> CoreResult<()> {
-        let result: CoreResult<()> = async {
+        let result: CoreResult<(Network, Traces, HashSet<String>)> = async {
             let mut state = self.state.lock().await;
+            // Read before the engine goes: its scripts, coins and history
+            // are what the broadcasts are held against.
+            let (network, traces) = traces_of(&mut state, id)?;
+            let settings = &state.payload.settings;
+            let servers = crate::chain::servers_for(
+                &settings.backend_for(network),
+                network,
+                &settings.electrum_certs,
+            );
+            let names = names_of(&find_record(&state.payload, id)?.meta.kind, id);
             state.commit(|payload| {
-                let before = payload.wallets.len();
                 payload.wallets.retain(|record| record.meta.id != id);
-                if payload.wallets.len() == before {
-                    return Err(CoreError::WalletNotFound(id.to_owned()));
-                }
                 payload.unclaimed.retain(|news| news.wallet_id != id);
-                payload.announced.retain(|told| told.wallet_id != id);
+                // A record kept before announcements were by wallet
+                // stands for every wallet: it goes when it names one of
+                // this wallet's transactions.
+                payload.announced.retain(|told| {
+                    told.wallet_id != id
+                        && !(told.wallet_id.is_empty() && names_a_txid(&traces, &told.txid))
+                });
                 payload.vanishing.retain(|missed| missed.wallet_id != id);
+                payload
+                    .broadcasts
+                    .retain(|sent| !touches(sent, network, &traces));
+                forget_in_prefs(&mut payload.settings.app_prefs, &names);
                 Ok(())
             })?;
             state.engines.remove(id);
-            Ok(())
+            state
+                .orders
+                .retain(|script, _| !traces.scripts.contains(script));
+            Ok((network, traces, servers))
         }
         .await;
+        let result = result.map(|(network, traces, servers)| {
+            if let Ok(mut slots) = self.syncing.lock() {
+                slots.remove(id);
+            }
+            if let Ok(mut done) = self.complete_here.lock() {
+                done.remove(id);
+            }
+            crate::chain::proof::forget_proven_on(network, &servers, &traces.scripts);
+        });
         self.live_refresh().await;
         result
     }
@@ -372,6 +412,175 @@ impl WalletManager {
     ) -> CoreResult<ExportResult> {
         let snapshot = self.wallet_snapshot(id).await?;
         Ok(crate::export::transactions_csv(&snapshot.txs, options))
+    }
+}
+
+// --- what a removed wallet leaves behind ----------------------------------
+
+/// The network of a wallet, and what it left on the chain as far as the
+/// device knows it: its scripts, revealed or not yet, its coins and its
+/// history. A descriptor wallet's scripts are the ones its engine
+/// recognises, look-ahead included, and those of every index up to the
+/// gap limit past the last one revealed. An engine whose change set no
+/// longer loads never keeps a wallet from going: its scripts are then
+/// read from its descriptors alone, and its history is not known.
+fn traces_of(state: &mut super::ManagerState, id: &str) -> CoreResult<(Network, Traces)> {
+    let record = find_record(&state.payload, id)?.clone();
+    let network = record.meta.network;
+    let gap_limit = state.payload.settings.gap_limit;
+    let mut traces = Traces::default();
+    match &record.meta.kind {
+        WalletKind::Descriptors {
+            external, internal, ..
+        } => match ensure_engine(state, id) {
+            Ok(engine) => engine_traces(engine, gap_limit, &mut traces),
+            Err(error) => {
+                log::warn!("a removed wallet's history could not be read: {error}");
+                match super::create_engine(external, internal.as_deref(), network) {
+                    Ok(engine) => engine_traces(&engine, gap_limit, &mut traces),
+                    Err(error) => {
+                        log::warn!("a removed wallet's scripts could not be read: {error}");
+                    }
+                }
+            }
+        },
+        WalletKind::SingleAddress { address } => {
+            if let Ok(address) = address.parse::<Address<NetworkUnchecked>>() {
+                traces
+                    .scripts
+                    .insert(address.assume_checked().script_pubkey());
+            }
+            let watch = record.address_state.unwrap_or_default();
+            for coin in &watch.utxos {
+                if let Ok(txid) = coin.txid.parse::<Txid>() {
+                    traces.coins.insert(OutPoint::new(txid, coin.vout));
+                }
+            }
+            for tx in &watch.txs {
+                let Ok(txid) = tx.txid.parse::<Txid>() else {
+                    continue;
+                };
+                traces.txids.insert(txid);
+                for (vout, output) in tx.outputs.iter().enumerate() {
+                    if output.is_mine {
+                        traces.coins.insert(OutPoint::new(txid, vout as u32));
+                    }
+                }
+                for input in tx.inputs.iter().filter(|input| input.is_mine) {
+                    if let (Some(prev), Some(vout)) = (&input.prev_txid, input.prev_vout)
+                        && let Ok(prev) = prev.parse::<Txid>()
+                    {
+                        traces.coins.insert(OutPoint::new(prev, vout));
+                    }
+                }
+            }
+        }
+    }
+    Ok((network, traces))
+}
+
+/// What a descriptor wallet's engine knows of it: see [`traces_of`].
+fn engine_traces(engine: &bdk_wallet::Wallet, gap_limit: u32, traces: &mut Traces) {
+    let index = engine.spk_index();
+    traces
+        .scripts
+        .extend(index.inner().all_spks().values().cloned());
+    for (keychain, scripts) in index.all_unbounded_spk_iters() {
+        let past = index
+            .last_revealed_index(keychain)
+            .map_or(0, |last| last.saturating_add(1));
+        let upto = past.saturating_add(gap_limit) as usize;
+        traces
+            .scripts
+            .extend(scripts.take(upto).map(|(_, script)| script));
+    }
+    let graph = engine.tx_graph();
+    traces.txids.extend(graph.full_txs().map(|node| node.txid));
+    traces.coins.extend(
+        graph
+            .all_txouts()
+            .filter(|(_, txout)| traces.scripts.contains(&txout.script_pubkey))
+            .map(|(outpoint, _)| outpoint),
+    );
+}
+
+/// Whether a transaction this app broadcast on `network` touches the
+/// wallet whose traces these are. One that does not read says nothing.
+fn touches(sent: &RecentBroadcast, network: Network, traces: &Traces) -> bool {
+    sent.network == network
+        && (names_a_txid(traces, &sent.txid)
+            || encode::deserialize_hex::<Transaction>(&sent.hex)
+                .is_ok_and(|tx| traces.touched_by(&tx)))
+}
+
+fn names_a_txid(traces: &Traces, txid: &str) -> bool {
+    txid.parse::<Txid>()
+        .is_ok_and(|txid| traces.txids.contains(&txid))
+}
+
+/// What names a wallet in a preference an app wrote: its id, its
+/// descriptors, its address.
+fn names_of(kind: &WalletKind, id: &str) -> Vec<String> {
+    let mut names = vec![id.to_owned()];
+    match kind {
+        WalletKind::Descriptors {
+            external, internal, ..
+        } => names.extend(std::iter::once(external.clone()).chain(internal.clone())),
+        WalletKind::SingleAddress { address } => names.push(address.clone()),
+    }
+    names
+}
+
+/// Takes a wallet out of the preferences the apps wrote. One whose key
+/// names it goes. One whose value is a list (a JSON array or object, or
+/// words between commas, an order of wallets for one) loses the items
+/// that name it, and keeps the others. Any other value that names it
+/// goes whole, and so does a list whose items, taken apart, still do: a
+/// descriptor holds commas of its own.
+fn forget_in_prefs(prefs: &mut std::collections::BTreeMap<String, String>, names: &[String]) {
+    let named = |text: &str| names.iter().any(|name| text.contains(name.as_str()));
+    prefs.retain(|key, value| {
+        if named(key) {
+            return false;
+        }
+        if !named(value) {
+            return true;
+        }
+        match without(value, &named) {
+            Some(rest) if !named(&rest) => {
+                *value = rest;
+                true
+            }
+            _ => false,
+        }
+    });
+}
+
+/// `value` without the items `named` finds a wallet in, when it is a
+/// list; `None` when it is not one.
+fn without(value: &str, named: &dyn Fn(&str) -> bool) -> Option<String> {
+    use serde_json::Value;
+    match serde_json::from_str::<Value>(value) {
+        Ok(Value::Array(items)) => {
+            let kept: Vec<Value> = items
+                .into_iter()
+                .filter(|item| !named(&item.to_string()))
+                .collect();
+            serde_json::to_string(&kept).ok()
+        }
+        Ok(Value::Object(fields)) => {
+            let kept: serde_json::Map<String, Value> = fields
+                .into_iter()
+                .filter(|(key, item)| !named(key) && !named(&item.to_string()))
+                .collect();
+            serde_json::to_string(&kept).ok()
+        }
+        Ok(_) => None,
+        Err(_) if value.contains(',') => {
+            let kept: Vec<&str> = value.split(',').filter(|item| !named(item)).collect();
+            Some(kept.join(","))
+        }
+        Err(_) => None,
     }
 }
 

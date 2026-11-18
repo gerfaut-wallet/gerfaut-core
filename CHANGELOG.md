@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Each wallet's sync state, kept by the core: `idle`, `syncing` or `failed`, whoever started the sync (the app, a rescan, a sync of every wallet, the live watch). `sync_states` lists the state of each wallet, and `sync_changes` sends a change when a sync starts and when it ends. An app can then show each wallet's own sync, never another wallet's.
 - A wallet keeps its last failed sync in `last_failure`, beside `last_sync`, until a sync succeeds. It still reads as failed after a restart.
 - `UtxoInfo` carries `confirmations`, counted as for a transaction: 0 while the output waits, 1 once it is in the tip block. An app can show how deep a coin is without working it out of the block height.
+- `Settings.retired_servers` names, by network, the public server a person chose that this build no longer offers, such as `{"mainnet": "frigate.2140.dev"}`. Syncs on that network still spread across the public servers until another is chosen, and the settings can now say so.
 
 ### Removed
 
@@ -21,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- A wallet removed from the device takes with it everything the core kept that names it. Besides its record and what was announced of it, the transactions this app broadcast that touch it go, even one that also touches another wallet: one that pays or spends one of its addresses, or that its history holds. The app preferences lose its identifier, and the session forgets what it proved of its addresses and what the live watch heard of them.
 - A PSBT input whose final scriptSig or witness is present but empty reads as unsigned. It used to count as finalized, so the preview could call a transaction ready that no node would take.
 - A coinbase paid to a watched address counts as immature until it has 100 confirmations, as it already did in a descriptor wallet. Its amount used to count as confirmed from its first block.
 - An Electrum certificate that has expired, is not valid yet or names another host is reported for that reason. It used to read as a certificate nobody vouches for, which hid a server that presents a certificate signed for another host. The name the certificate carries reaches the app cleaned like any other word of a server: one short line, without control characters or bidirectional marks.
