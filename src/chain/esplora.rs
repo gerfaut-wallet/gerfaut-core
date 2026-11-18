@@ -7,6 +7,7 @@ use bdk_wallet::bitcoin::address::Address;
 use bdk_wallet::bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 
 pub(crate) mod api;
+pub(crate) mod check;
 pub(crate) mod page;
 pub(crate) mod sync;
 

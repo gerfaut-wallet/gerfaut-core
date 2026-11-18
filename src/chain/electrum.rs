@@ -33,6 +33,7 @@ use super::tls::{self, ConnectError, Verdict};
 use super::{Failure, Fault};
 
 pub(crate) mod address;
+pub(crate) mod check;
 pub(crate) mod rpc;
 pub(crate) mod status;
 pub(crate) mod sync;

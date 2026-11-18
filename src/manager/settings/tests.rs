@@ -551,6 +551,55 @@ async fn an_onion_backend_without_tor_fails_before_any_connection() {
     );
 }
 
+/// Testing a backend reaches the stored server the way a sync does, and
+/// an onion that Tor cannot carry is the answer, told as Tor's, with the
+/// onion never contacted.
+#[tokio::test]
+async fn a_backend_is_tested_as_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let server = crate::testkit::FakeElectrum::start().await;
+    manager
+        .set_backend(Network::Signet, server.backend())
+        .await
+        .unwrap();
+    match manager.check_backend(Network::Signet).await.unwrap() {
+        BackendCheck::Reached { height, .. } => assert_eq!(height, 100),
+        failed => panic!("{failed:?}"),
+    }
+
+    manager
+        .set_backend(
+            Network::Signet,
+            BackendConfig::CustomElectrum {
+                url: "tcp://gerfautexample000000000000000000000000000000000000000.onion:50001"
+                    .to_owned(),
+                own_node: true,
+            },
+        )
+        .await
+        .unwrap();
+    manager
+        .set_tor_settings(TorSettings {
+            mode: TorMode::System,
+            socks_proxy: Some(closed_port().await),
+        })
+        .await
+        .unwrap();
+    let started = Instant::now();
+    match manager.check_backend(Network::Signet).await.unwrap() {
+        BackendCheck::Failed {
+            problem, tor, host, ..
+        } => {
+            assert_eq!(problem, BackendProblem::Tor);
+            assert!(tor);
+            assert!(host.ends_with(".onion:50001"), "{host}");
+        }
+        reached => panic!("{reached:?}"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
 /// The settings screen asks for a server's certificate before it saves
 /// the address: a key or an address typed as its host is refused there
 /// too, and never looked up, nor stored.

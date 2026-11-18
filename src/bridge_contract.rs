@@ -55,7 +55,9 @@ use crate::chain::connect::{ScannedBackendKind, parse_backend};
 use crate::chain::public::{PublicServer, ServerProtocol, public_servers};
 use crate::chain::tls::fingerprint_of;
 use crate::chain::tor::{LoopbackOwner, TorMode, TorRoute, TorSettings, TorStatus, TorVia};
-use crate::chain::{BackendConfig, CertificateReport, CertificateStatus};
+use crate::chain::{
+    BackendCheck, BackendConfig, BackendProblem, CertificateReport, CertificateStatus,
+};
 use crate::error::{CoreError, ErrorCode, VaultError};
 use crate::export::{ExportDirection, ExportOptions, transactions_csv};
 use crate::input::qr::{QrFormat, QrProgress, assemble};
@@ -684,6 +686,70 @@ fn chain() -> Vec<Fixture> {
             every!(ScannedBackendKind { Electrum, Esplora }),
         ),
         fixture("ScannedBackend", scanned),
+        variants(
+            "BackendProblem",
+            every!(BackendProblem {
+                HostNotFound,
+                Refused,
+                NoAnswer,
+                Tor,
+                NotTls,
+                NeedsTls,
+                Certificate,
+                NotElectrum,
+                NotEsplora,
+                AnotherNetwork,
+                BadChain,
+                ServerRefused,
+                Failed
+            }),
+        ),
+        fixture(
+            "BackendCheck",
+            vec![
+                (
+                    "reached_electrum",
+                    BackendCheck::Reached {
+                        host: "electrum.example.org:50002".to_owned(),
+                        height: 912_345,
+                        software: Some("Fulcrum 2.1.3".to_owned()),
+                        tor: false,
+                        millis: 840,
+                    },
+                ),
+                (
+                    "reached_esplora_over_tor",
+                    BackendCheck::Reached {
+                        host: "fixturefixturefixturefixturefixturefixturefixturefixture.onion"
+                            .to_owned(),
+                        height: 912_345,
+                        software: None,
+                        tor: true,
+                        millis: 14_200,
+                    },
+                ),
+                (
+                    "another_network",
+                    BackendCheck::Failed {
+                        host: "electrum.example.org:50002".to_owned(),
+                        problem: BackendProblem::AnotherNetwork,
+                        detail: crate::chain::ANOTHER_NETWORK.to_owned(),
+                        server_network: Some(Network::Testnet4),
+                        tor: false,
+                    },
+                ),
+                (
+                    "refused",
+                    BackendCheck::Failed {
+                        host: "electrum.example.org:50001".to_owned(),
+                        problem: BackendProblem::Refused,
+                        detail: "could not connect".to_owned(),
+                        server_network: None,
+                        tor: false,
+                    },
+                ),
+            ],
+        ),
         fixture("CertificateStatus", statuses),
         fixture("CertificateReport", reports),
         variants(
