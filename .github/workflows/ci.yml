@@ -107,3 +107,7 @@ jobs:
           key: windows
       - name: Lint for Windows
         run: cargo clippy --all-targets -- -D warnings
+      # The one test of that code that asks Windows itself: who listens
+      # on a loopback port, read from the TCP table and a process token.
+      - name: Test the loopback owner check
+        run: cargo test --lib chain::tor::owner::tests::a_listener_opened_here_belongs_to_this_account -- --exact
