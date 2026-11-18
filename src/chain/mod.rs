@@ -99,6 +99,20 @@ impl BackendConfig {
         }
     }
 
+    /// The name of the public server this configuration names, when
+    /// this build no longer offers it on `network`: its identifier, the
+    /// protocol it was told by left out, cut to one line a screen may
+    /// show. `None` for any other configuration.
+    pub fn retired_server(&self, network: Network) -> Option<String> {
+        let BackendConfig::Public { server: Some(id) } = self else {
+            return None;
+        };
+        if public::find(network, id).is_some() {
+            return None;
+        }
+        Some(server_words(id.strip_prefix("electrum:").unwrap_or(id)))
+    }
+
     /// Whether the user said this server is their own node. Nothing
     /// checks it: the app cannot tell a node at home from a public
     /// server typed in by hand. What it changes is how much the live
@@ -601,7 +615,8 @@ pub(crate) fn endpoints(
                 )),
             }]),
             // A server dropped by a later version must not brick syncs:
-            // fall back to the rotation, which the settings also show.
+            // fall back to the rotation, which the settings say
+            // ([`BackendConfig::retired_server`]).
             None => automatic_endpoints(network),
         },
         BackendConfig::Public { server: None } => automatic_endpoints(network),

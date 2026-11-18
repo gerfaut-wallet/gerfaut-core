@@ -18,9 +18,18 @@ impl WalletManager {
     // --- settings ------------------------------------------------------
 
     /// The settings as the apps may see them: the lock's hash stays in
-    /// the vault, the apps only need to know a lock exists and its kind.
+    /// the vault, the apps only need to know a lock exists and its kind,
+    /// and each network whose chosen public server this build no longer
+    /// offers names it ([`Settings::retired_servers`]).
     pub async fn settings(&self) -> Settings {
-        let mut settings = self.state.lock().await.payload.settings.clone();
+        let mut settings = self
+            .state
+            .lock()
+            .await
+            .payload
+            .settings
+            .clone()
+            .with_retired_servers();
         if let Some(lock) = &mut settings.app_lock {
             lock.secret = None;
         }

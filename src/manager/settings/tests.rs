@@ -757,3 +757,45 @@ async fn a_backup_carries_no_preference() {
         .unwrap();
     assert_eq!(target.preferences().await, Preferences::default());
 }
+
+/// A public server a later build no longer offers still syncs through
+/// the rotation, and the settings name it for the network that chose it
+/// until another is chosen. The name is read, never stored.
+#[tokio::test]
+async fn the_settings_name_a_chosen_server_no_longer_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let chosen = |id: &str| BackendConfig::Public {
+        server: Some(id.to_owned()),
+    };
+    manager
+        .set_backend(Network::Mainnet, chosen("electrum:frigate.2140.dev"))
+        .await
+        .unwrap();
+    manager
+        .set_backend(Network::Signet, chosen("mempool.space"))
+        .await
+        .unwrap();
+    let retired = manager.settings().await.retired_servers;
+    assert_eq!(
+        retired,
+        std::collections::BTreeMap::from([(Network::Mainnet, "frigate.2140.dev".to_owned())])
+    );
+
+    drop(manager);
+    let (_vault, payload) =
+        crate::store::Vault::open_or_create(dir.path().join("gerfaut.vault"), key()).unwrap();
+    assert!(
+        !serde_json::to_string(&payload)
+            .unwrap()
+            .contains("retired_servers")
+    );
+    drop(_vault);
+
+    let manager = crate::manager::tests::support::manager(dir.path()).await;
+    manager
+        .set_backend(Network::Mainnet, chosen("mempool.space"))
+        .await
+        .unwrap();
+    assert!(manager.settings().await.retired_servers.is_empty());
+}
