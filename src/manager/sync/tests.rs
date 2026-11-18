@@ -632,3 +632,51 @@ fn only_a_gap_limit_above_the_last_scan_asks_for_a_full_scan() {
     assert_eq!(reach_for(Reach::Checked, &meta, 20, now), Reach::Checked);
     assert_eq!(reach_for(Reach::Checked, &meta, 51, now), Reach::Full);
 }
+
+/// A watched address removed while a sync of it ran forgets what that
+/// sync proved of it, whatever the sync came to: a failure may follow
+/// coins proven on a server before it, as a removal may come between
+/// the proof and the end of the sync.
+#[tokio::test]
+async fn a_sync_of_a_removed_address_forgets_what_it_proved() {
+    use crate::chain::proof::{ProvenCoin, proven_coin, remember_coin};
+    use bdk_wallet::bitcoin::hashes::Hash;
+    use bdk_wallet::bitcoin::{Address, OutPoint, ScriptBuf, Txid, WScriptHash};
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    // An address of this test alone.
+    let ours = ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([0xc4; 32]));
+    let address = Address::from_script(&ours, bdk_wallet::bitcoin::Network::Signet)
+        .unwrap()
+        .to_string();
+    let meta = manager
+        .add_wallet("Watched", &parse_input(&address).unwrap(), Network::Signet)
+        .await
+        .unwrap();
+    let stored = find_record(&manager.state.lock().await.payload, &meta.id)
+        .unwrap()
+        .meta
+        .clone();
+    manager.remove_wallet(&meta.id).await.unwrap();
+
+    // What the sync under way proved, after the removal forgot the rest.
+    let server = "tcp://in-flight.invalid:50001";
+    let outpoint = OutPoint::new(Txid::from_byte_array([0xc4; 32]), 0);
+    let coin = ProvenCoin {
+        script: ours,
+        value: 1_000,
+        height: 10,
+        time: None,
+    };
+    remember_coin(Network::Signet, server, outpoint, coin.clone());
+    let endpoint = Endpoint::Electrum(crate::chain::electrum::Target::new(server, None));
+    let ended = manager
+        .sync_address_wallet(&stored, &address, &[endpoint], None, Instant::now())
+        .await;
+    assert!(
+        matches!(ended, Err(CoreError::WalletNotFound(_))),
+        "{ended:?}"
+    );
+    assert_eq!(proven_coin(Network::Signet, server, outpoint, &coin), None);
+}

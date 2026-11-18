@@ -594,40 +594,6 @@ impl Endpoint {
     pub(crate) fn is_onion(&self) -> bool {
         is_onion(self.url())
     }
-
-    /// The server as what this session proved there knows it
-    /// ([`proof::remember_coin`]).
-    pub(crate) fn proof_key(&self) -> String {
-        match self {
-            Endpoint::Esplora(url) => url.trim_end_matches('/').to_owned(),
-            Endpoint::Electrum(target) => target.url.clone(),
-        }
-    }
-}
-
-/// Every server a wallet of `network` may have been read from under
-/// `config`, as what this session proved there knows it
-/// ([`Endpoint::proof_key`]): the ones `config` names, and every public
-/// server offered on the network, which the live watch or an earlier
-/// choice may have read it from.
-pub(crate) fn servers_for(
-    config: &BackendConfig,
-    network: Network,
-    certs: &TrustedCerts,
-) -> HashSet<String> {
-    let mut servers: HashSet<String> = public::public_servers(network)
-        .into_iter()
-        .map(|server| server.url.trim_end_matches('/').to_owned())
-        .collect();
-    servers.extend(
-        public::rotation(network)
-            .into_iter()
-            .map(|url| url.trim_end_matches('/').to_owned()),
-    );
-    if let Ok(endpoints) = endpoints(config, network, certs) {
-        servers.extend(endpoints.iter().map(Endpoint::proof_key));
-    }
-    servers
 }
 
 /// Certificate fingerprints the user accepted, by `host:port`. Kept in

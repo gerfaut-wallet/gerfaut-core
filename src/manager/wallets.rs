@@ -1,8 +1,6 @@
 //! The wallets: adding, naming, ordering and removing them, and what
 //! the screens read of each one.
 
-use std::collections::HashSet;
-
 use bdk_wallet::bitcoin::address::NetworkUnchecked;
 use bdk_wallet::bitcoin::consensus::encode;
 use bdk_wallet::bitcoin::{Address, OutPoint, Transaction, Txid};
@@ -184,17 +182,11 @@ impl WalletManager {
     /// of this one), the app preferences that name it, and what the
     /// session holds of it in memory.
     pub async fn remove_wallet(&self, id: &str) -> CoreResult<()> {
-        let result: CoreResult<(Network, Traces, HashSet<String>)> = async {
+        let result: CoreResult<(Network, Traces)> = async {
             let mut state = self.state.lock().await;
             // Read before the engine goes: its scripts, coins and history
             // are what the broadcasts are held against.
             let (network, traces) = traces_of(&mut state, id)?;
-            let settings = &state.payload.settings;
-            let servers = crate::chain::servers_for(
-                &settings.backend_for(network),
-                network,
-                &settings.electrum_certs,
-            );
             let names = names_of(&find_record(&state.payload, id)?.meta.kind, id);
             state.commit(|payload| {
                 payload.wallets.retain(|record| record.meta.id != id);
@@ -217,17 +209,17 @@ impl WalletManager {
             state
                 .orders
                 .retain(|script, _| !traces.scripts.contains(script));
-            Ok((network, traces, servers))
+            Ok((network, traces))
         }
         .await;
-        let result = result.map(|(network, traces, servers)| {
+        let result = result.map(|(network, traces)| {
             if let Ok(mut slots) = self.syncing.lock() {
                 slots.remove(id);
             }
             if let Ok(mut done) = self.complete_here.lock() {
                 done.remove(id);
             }
-            crate::chain::proof::forget_proven_on(network, &servers, &traces.scripts);
+            crate::chain::proof::forget_proven_on(network, &traces.scripts);
         });
         self.live_refresh().await;
         result
