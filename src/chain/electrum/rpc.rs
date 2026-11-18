@@ -145,8 +145,17 @@ impl Connection {
         let timeout = if onion { TOR_TIMEOUT } else { TIMEOUT };
         let proxy = proxy.filter(|_| onion);
         let stream = net::open(&host, port, target.security(tls), proxy, timeout).await?;
+        let mut connection = Connection::over(stream, timeout);
+        connection.version().await?;
+        Ok(connection)
+    }
+
+    /// A connection over a stream already open, TLS and all, before any
+    /// call: [`Self::version`] is the one to make first. Each answer gets
+    /// `timeout` to arrive.
+    pub(crate) fn over(stream: BoxStream, timeout: Duration) -> Self {
         let (reader, writer) = tokio::io::split(stream);
-        let mut connection = Connection {
+        Connection {
             reader: LineReader::new(reader, MAX_LINE),
             writer,
             next_id: 0,
@@ -154,11 +163,14 @@ impl Connection {
             read: 0,
             read_max: MAX_READ,
             pauses: super::PAUSES,
-        };
-        connection
-            .call::<Value>("server.version", json!([CLIENT_NAME, [PROTOCOL, PROTOCOL]]))
-            .await?;
-        Ok(connection)
+        }
+    }
+
+    /// `server.version`, the call that fixes the protocol, and the
+    /// server's answer: its software and the version agreed on.
+    pub(crate) async fn version(&mut self) -> Result<Value, CallError> {
+        self.call("server.version", json!([CLIENT_NAME, [PROTOCOL, PROTOCOL]]))
+            .await
     }
 
     /// One call, and its result read as `T`.

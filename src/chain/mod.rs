@@ -5,6 +5,7 @@
 //! screen (`server_words`), and which redirections a client follows
 //! (`redirects`).
 
+pub(crate) mod check;
 pub mod connect;
 mod dial;
 pub(crate) mod electrum;
@@ -27,6 +28,7 @@ use bdk_wallet::chain::{CheckPoint, ConfirmationBlockTime};
 use serde::{Deserialize, Serialize};
 use url::{Host, ParseError, Url};
 
+pub use check::{BackendCheck, BackendProblem};
 pub(crate) use fault::{Fault, FaultKind, IoOutage};
 
 use crate::error::{CoreError, CoreResult};
@@ -559,6 +561,16 @@ impl Endpoint {
 
     pub(crate) fn label(&self) -> String {
         host_of(self.url()).unwrap_or_else(|| "backend".to_owned())
+    }
+
+    /// `host:port` when the address names a port, the host otherwise:
+    /// what a settings screen says it tested.
+    pub(crate) fn label_with_port(&self) -> String {
+        match host_and_port(self.url()) {
+            Some((host, Some(port))) => format!("{host}:{port}"),
+            Some((host, None)) => host,
+            None => self.label(),
+        }
     }
 
     /// What tells this server from any other a wallet may be synced

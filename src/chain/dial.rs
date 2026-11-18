@@ -227,7 +227,28 @@ pub(crate) async fn connect_async(
             "{host} is an onion address and needs Tor"
         )));
     }
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    connect_addresses_async(resolve_async(host, port).await?, timeout).await
+}
+
+/// The addresses of `host:port`, as the system resolver gives them: the
+/// first half of [`connect_async`], apart for a caller that tells a name
+/// that does not resolve from a server that does not answer. Never an
+/// onion, which only Tor may be asked about.
+pub(crate) async fn resolve_async(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if crate::chain::is_onion_host(host) {
+        return Err(io::Error::other(format!(
+            "{host} is an onion address and needs Tor"
+        )));
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
+}
+
+/// The second half: the first of `addresses` to connect, raced as
+/// [`connect_async`] races them, within `timeout`.
+pub(crate) async fn connect_addresses_async(
+    addresses: Vec<SocketAddr>,
+    timeout: Duration,
+) -> io::Result<tokio::net::TcpStream> {
     race_async(addresses, timeout, tokio::net::TcpStream::connect).await
 }
 

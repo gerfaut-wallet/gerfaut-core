@@ -1043,7 +1043,7 @@ pub(crate) async fn proven_tip(client: &Client, network: Network) -> Result<u32,
 
 /// What a server whose latest blocks do not make a chain, with the
 /// work of their heights, is refused with.
-const UNCHAINED: &str = "the server's latest blocks do not chain";
+pub(crate) const UNCHAINED: &str = "the server's latest blocks do not chain";
 
 /// The latest blocks a server listed, checked, as they go into the
 /// wallet's chain: the highest [`LATEST`] kept, one for each height down

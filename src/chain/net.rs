@@ -105,11 +105,15 @@ pub(crate) async fn open(
 /// username and password of RFC 1929 when the proxy string carries
 /// them. The name goes to the proxy as spelled: an onion has nowhere
 /// to be resolved but inside Tor.
-async fn through_socks(proxy: &str, host: &str, port: u16) -> Result<TcpStream, String> {
+pub(crate) async fn through_socks(
+    proxy: &str,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, SocksFailure> {
     const USER_PASS: u8 = 2;
     const CONNECT: u8 = 1;
     const DOMAIN: u8 = 3;
-    let fail = |what: &str| format!("could not connect through Tor: {what}");
+    let fail = SocksFailure::Proxy;
     let (credentials, address) = crate::chain::tor::split_proxy(proxy);
     let name = host.as_bytes();
     if name.is_empty() || name.len() > 255 {
@@ -157,13 +161,7 @@ async fn through_socks(proxy: &str, host: &str, port: u16) -> Result<TcpStream, 
         return Err(fail("the proxy does not speak SOCKS5"));
     }
     if reply[1] != 0 {
-        return Err(fail(match reply[1] {
-            3 => "network unreachable",
-            4 => "host unreachable",
-            5 => "connection refused",
-            6 => "the circuit timed out",
-            _ => "the proxy could not reach the host",
-        }));
+        return Err(SocksFailure::Reply(reply[1]));
     }
     // The bound address, which nothing here needs: read and dropped.
     let rest = match reply[3] {
@@ -179,6 +177,41 @@ async fn through_socks(proxy: &str, host: &str, port: u16) -> Result<TcpStream, 
     let mut bound = [0u8; 257];
     socket.read_exact(&mut bound[..rest]).await.map_err(io)?;
     Ok(socket)
+}
+
+/// Why a connection through the Tor proxy did not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocksFailure {
+    /// The proxy itself: it does not answer, hangs up, or does not
+    /// speak SOCKS5 the way it is spoken to. This device's failure.
+    Proxy(&'static str),
+    /// The proxy answered the `CONNECT` with this reply code of RFC
+    /// 1928: the way through Tor to the host failed.
+    Reply(u8),
+}
+
+/// The RFC 1928 reply code for a connection the host refused.
+pub(crate) const SOCKS_REFUSED: u8 = 5;
+
+impl std::fmt::Display for SocksFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self {
+            SocksFailure::Proxy(what) => what,
+            SocksFailure::Reply(3) => "network unreachable",
+            SocksFailure::Reply(4) => "host unreachable",
+            SocksFailure::Reply(SOCKS_REFUSED) => "connection refused",
+            SocksFailure::Reply(6) => "the circuit timed out",
+            SocksFailure::Reply(_) => "the proxy could not reach the host",
+        };
+        write!(f, "could not connect through Tor: {what}")
+    }
+}
+
+/// Words of the core's own, as they were when this was a string.
+impl From<SocksFailure> for Fault {
+    fn from(failure: SocksFailure) -> Fault {
+        Fault::other(failure.to_string())
+    }
 }
 
 /// What [`LineReader`] fails with when a line runs past its limit,

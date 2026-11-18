@@ -6,7 +6,10 @@
 use std::path::PathBuf;
 
 use crate::chain::tor::{self, TorRoute, TorSettings, TorStatus};
-use crate::chain::{self, BackendConfig, CertificateReport, CertificateStatus, Endpoint};
+use crate::chain::{
+    self, BackendCheck, BackendConfig, BackendProblem, CertificateReport, CertificateStatus,
+    Endpoint,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::network::Network;
 use crate::prefs::{Preferences, PreferencesChange};
@@ -67,6 +70,32 @@ impl WalletManager {
         .await;
         self.live_refresh().await;
         result
+    }
+
+    /// Tests the backend stored for `network` the way a sync will reach
+    /// it: the certificates accepted, the Tor route for an onion. A Tor
+    /// that cannot be had is the answer, not an error: the screen says
+    /// so beside the other failures. Reads only.
+    pub async fn check_backend(&self, network: Network) -> CoreResult<BackendCheck> {
+        let (config, certs) = self.state.lock().await.chain_setup(network);
+        let endpoints = chain::endpoints(&config, network, &certs)?;
+        let proxy = match self.tor_proxy_for(&endpoints).await {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                return Ok(BackendCheck::Failed {
+                    host: endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.is_onion())
+                        .map(Endpoint::label_with_port)
+                        .unwrap_or_default(),
+                    problem: BackendProblem::Tor,
+                    detail: error.to_string(),
+                    server_network: None,
+                    tor: true,
+                });
+            }
+        };
+        Ok(chain::check::check(&endpoints, network, proxy.as_deref()).await)
     }
 
     // --- Electrum certificates ------------------------------------------
