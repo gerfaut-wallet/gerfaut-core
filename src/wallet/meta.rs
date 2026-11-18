@@ -92,7 +92,7 @@ pub enum WalletIcon {
     PiggyBank,
     /// A slim stick with its cover swung open on a pivot.
     SwivelKey,
-    /// A slim stick with a small screen and two buttons.
+    /// A slim stick with a small screen.
     SlimStick,
     /// A small stick with a USB plug out of one end.
     UsbStick,
@@ -112,7 +112,7 @@ pub enum WalletIcon {
     FramedSlate,
     /// A tall bar with a screen over a keypad.
     KeypadBar,
-    /// A screen over a three by four keypad.
+    /// A screen over a calculator keypad.
     Calculator,
     /// A wide device with a screen over a full keyboard.
     KeyboardDevice,
