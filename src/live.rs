@@ -782,28 +782,47 @@ impl WalletManager {
     /// - Ask only for what you post: what comes back has been counted.
     ///   With the alerts off or the app disguised, drop what you claimed
     ///   and ask for nothing.
-    pub fn notices(
+    /// - A wallet removed since its news was claimed is said nothing of:
+    ///   nothing comes back for it, not even under the app's name, and
+    ///   nothing is counted. Post nothing for it either.
+    pub async fn notices(
         &self,
         wallet_id: &str,
         held: &notice::Held,
         context: &notice::Context,
     ) -> Vec<notice::Notice> {
-        let composed = notice::compose(wallet_id, held, context);
-        notice::within_budget(&mut self.budgets(), composed, SystemTime::now())
+        if find_record(&self.state.lock().await.payload, wallet_id).is_err() {
+            return Vec::new();
+        }
+        self.within_budget(notice::compose(wallet_id, held, context))
     }
 
     /// [`Self::notices`] for a batch of any wallets, as
     /// [`Self::claim_announcements`] or the live events hand them: wallet
-    /// by wallet, in the order each one first appears.
-    pub fn notices_of(
+    /// by wallet, in the order each one first appears, those removed
+    /// since left out.
+    pub async fn notices_of(
         &self,
         txs: impl IntoIterator<Item = LiveTx>,
         context: &notice::Context,
     ) -> Vec<notice::Notice> {
-        notice::by_wallet(txs)
-            .into_iter()
-            .flat_map(|(wallet_id, held)| self.notices(&wallet_id, &held, context))
+        let batch = notice::by_wallet(txs);
+        let kept: Vec<_> = {
+            let state = self.state.lock().await;
+            batch
+                .into_iter()
+                .filter(|(wallet_id, _)| find_record(&state.payload, wallet_id).is_ok())
+                .collect()
+        };
+        kept.into_iter()
+            .flat_map(|(wallet_id, held)| {
+                self.within_budget(notice::compose(&wallet_id, &held, context))
+            })
             .collect()
+    }
+
+    fn within_budget(&self, composed: Vec<notice::Notice>) -> Vec<notice::Notice> {
+        notice::within_budget(&mut self.budgets(), composed, SystemTime::now())
     }
 
     /// The notification that shows the person what an alert looks like,

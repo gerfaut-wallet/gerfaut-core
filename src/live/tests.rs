@@ -1858,11 +1858,33 @@ fn a_pushed_change_does_not_narrow_a_catch_up() {
 /// the open app, the live watch and a background job of one process
 /// draw on the same twenty a minute, and the test notification with
 /// them.
-#[test]
-fn every_caller_draws_on_one_budget() {
+/// A watched address over a script of `n`, nobody's, on signet: a
+/// wallet of its own for each `n`.
+async fn watching_nobodys(manager: &WalletManager, n: u8) -> String {
+    use bdk_wallet::bitcoin::hashes::Hash;
+    let script = bdk_wallet::bitcoin::ScriptBuf::new_p2wsh(
+        &bdk_wallet::bitcoin::WScriptHash::from_byte_array([n; 32]),
+    );
+    let address = Address::from_script(&script, bdk_wallet::bitcoin::Network::Signet)
+        .unwrap()
+        .to_string();
+    let parsed = crate::input::parse_input(&address).unwrap();
+    manager
+        .add_wallet(&format!("Wallet {n}"), &parsed, Network::Signet)
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn every_caller_draws_on_one_budget() {
     let dir = tempfile::tempdir().unwrap();
     let manager = WalletManager::open(dir.path(), key()).unwrap();
     let caller = manager.clone();
+    let mut wallets = Vec::new();
+    for n in 0..30 {
+        wallets.push(watching_nobodys(&manager, n).await);
+    }
     let context = notice::Context {
         names: HashMap::new(),
         unit: Unit::Btc,
@@ -1870,9 +1892,9 @@ fn every_caller_draws_on_one_budget() {
         details: true,
     };
     let mut posted = Vec::new();
-    for i in 0..30 {
+    for (i, wallet_id) in (0..30).zip(&wallets) {
         let tx = LiveTx {
-            wallet_id: format!("w{i}"),
+            wallet_id: wallet_id.clone(),
             txid: txid(i),
             net_sats: 1_000,
             stage: TxStage::Mempool,
@@ -1880,7 +1902,7 @@ fn every_caller_draws_on_one_budget() {
         };
         let held: notice::Held = std::iter::once(tx).collect();
         let by = if i % 2 == 0 { &manager } else { &caller };
-        posted.extend(by.notices(&format!("w{i}"), &held, &context));
+        posted.extend(by.notices(wallet_id, &held, &context).await);
     }
     assert_eq!(posted.len(), notice::BUDGET as usize);
     assert_eq!(
@@ -1892,10 +1914,14 @@ fn every_caller_draws_on_one_budget() {
 
 /// A batch of several wallets comes out wallet by wallet, each under its
 /// own name, and the test notification says what it is.
-#[test]
-fn a_batch_of_several_wallets_is_said_under_each_name() {
+#[tokio::test]
+async fn a_batch_of_several_wallets_is_said_under_each_name() {
     let dir = tempfile::tempdir().unwrap();
     let manager = WalletManager::open(dir.path(), key()).unwrap();
+    let (w1, w2) = (
+        watching_nobodys(&manager, 1).await,
+        watching_nobodys(&manager, 2).await,
+    );
     let test = manager.test_notice().expect("the budget is untouched");
     assert_eq!(test.title, "Gerfaut");
     assert_eq!(test.id, None);
@@ -1908,14 +1934,16 @@ fn a_batch_of_several_wallets_is_said_under_each_name() {
     };
     let context = notice::Context {
         names: HashMap::from([
-            ("w1".to_owned(), "Spending".to_owned()),
-            ("w2".to_owned(), "Cold storage".to_owned()),
+            (w1.clone(), "Spending".to_owned()),
+            (w2.clone(), "Cold storage".to_owned()),
         ]),
         unit: Unit::Btc,
         masked: false,
         details: true,
     };
-    let said = manager.notices_of([tx("w1", -50_000), tx("w2", 50_000)], &context);
+    let said = manager
+        .notices_of([tx(&w1, -50_000), tx(&w2, 50_000)], &context)
+        .await;
     assert_eq!(
         said.iter()
             .map(|notice| (notice.title.as_str(), notice.body.as_str()))
@@ -1926,6 +1954,56 @@ fn a_batch_of_several_wallets_is_said_under_each_name() {
         ]
     );
     assert_ne!(said[0].id, said[1].id);
+}
+
+/// A wallet removed while one of its transactions waited to be posted
+/// is said nothing of: no title, no amount, not even under the app's
+/// name. The other wallets of the batch are said as usual.
+#[tokio::test]
+async fn a_removed_wallet_is_said_nothing_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = WalletManager::open(dir.path(), key()).unwrap();
+    let add = async |name: &str, address: &str| {
+        let parsed = crate::input::parse_input(address).unwrap();
+        manager
+            .add_wallet(name, &parsed, Network::Signet)
+            .await
+            .unwrap()
+    };
+    let cold = add(
+        "Cold",
+        "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+    )
+    .await;
+    let watch = add("Watch", ADDRESS).await;
+    manager.remove_wallet(&cold.id).await.unwrap();
+    let tx = |wallet_id: &str| LiveTx {
+        wallet_id: wallet_id.to_owned(),
+        txid: txid(1),
+        net_sats: 50_000,
+        stage: TxStage::Mempool,
+        replaces: None,
+    };
+    // As an app may still hold it: the names read before the removal.
+    let context = notice::Context {
+        names: HashMap::from([
+            (cold.id.clone(), "Cold".to_owned()),
+            (watch.id.clone(), "Watch".to_owned()),
+        ]),
+        unit: Unit::Btc,
+        masked: false,
+        details: true,
+    };
+    let said = manager
+        .notices_of([tx(&cold.id), tx(&watch.id)], &context)
+        .await;
+    let said: Vec<Option<&str>> = said
+        .iter()
+        .map(|notice| notice.wallet_id.as_deref())
+        .collect();
+    assert_eq!(said, [Some(watch.id.as_str())]);
+    let held: notice::Held = std::iter::once(tx(&cold.id)).collect();
+    assert!(manager.notices(&cold.id, &held, &context).await.is_empty());
 }
 
 /// An Esplora on loopback, reached as `localhost`, that knows one
