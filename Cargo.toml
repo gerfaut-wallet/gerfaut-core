@@ -107,6 +107,12 @@ tor-config = { version = "0.47", default-features = false, optional = true }
 # pulls in, so nothing new is compiled.
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# Who listens on a loopback port, for the Tor proxy check: the TCP
+# listener table and the user of a process's token. The version tokio
+# and mio already pull in, so no new crate is fetched.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Security", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"
 # `test-util`: a test can hold the clock of its runtime still, so that a

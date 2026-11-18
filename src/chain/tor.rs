@@ -24,6 +24,7 @@
 mod attempts;
 #[cfg(feature = "embedded-tor")]
 mod embedded;
+mod owner;
 // Only the embedded client runs the server; it is built and tested in
 // every configuration so the feature never drifts from what CI sees.
 #[cfg_attr(
@@ -35,6 +36,7 @@ mod embedded;
 )]
 pub(crate) mod socks;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -45,6 +47,8 @@ use tokio::net::TcpStream;
 
 use crate::error::{CoreError, CoreResult};
 
+pub use owner::LoopbackOwner;
+
 /// Where a Tor daemon, Orbot and the Tor Browser expert bundle listen
 /// by default.
 pub const DEFAULT_SYSTEM_SOCKS: &str = "127.0.0.1:9050";
@@ -53,13 +57,15 @@ pub const DEFAULT_SYSTEM_SOCKS: &str = "127.0.0.1:9050";
 pub const EMBEDDED_AVAILABLE: bool = cfg!(feature = "embedded-tor");
 
 /// Whether a proxy answering on loopback may be taken for the system's
-/// Tor without being asked for. On a desktop, loopback belongs to the
-/// machine's user: whatever listens at 127.0.0.1:9050 is Tor because
-/// they started it. On Android every app holding the INTERNET permission
-/// can bind that port and answer the greeting, so nothing found there
-/// is trusted on its own: `Auto` goes straight to the built-in client,
-/// and the system proxy carries traffic only when the user chose it by
-/// name in the settings.
+/// Tor without being asked for. On a desktop, it may when this account
+/// or the system holds it ([`LoopbackOwner`]): a proxy of either knows
+/// nothing the app does not. Another account of the same computer can
+/// open 127.0.0.1:9050 while no Tor runs, so a proxy held by anyone else,
+/// or by someone the core cannot name, is passed over. On Android every
+/// app holding the INTERNET permission can bind that port and answer the
+/// greeting, so nothing found there is trusted on its own: `Auto` goes
+/// straight to the built-in client, and the system proxy carries traffic
+/// only when the user chose it by name in the settings.
 pub const TRUST_LOOPBACK_SOCKS: bool = !cfg!(target_os = "android");
 
 /// How long the system proxy gets to answer the greeting. A proxy on
@@ -73,9 +79,11 @@ const PROBE_BUDGET: Duration = Duration::from_millis(300);
 pub enum TorMode {
     /// The system proxy when it answers, the embedded client otherwise.
     /// Users who run their own Tor keep their own guards and circuits;
-    /// everyone else gets Tor without installing anything. Where
-    /// loopback is shared ([`TRUST_LOOPBACK_SOCKS`] is false) the system
-    /// proxy is not even looked for, and this is the embedded client.
+    /// everyone else gets Tor without installing anything. A proxy on
+    /// loopback is taken only when this account or the system holds it.
+    /// Where loopback is shared ([`TRUST_LOOPBACK_SOCKS`] is false) the
+    /// system proxy is not even looked for, and this is the embedded
+    /// client.
     #[default]
     Auto,
     /// The system proxy only; the embedded client is never started.
@@ -185,11 +193,34 @@ pub struct TorStatus {
     /// ([`TRUST_LOOPBACK_SOCKS`]). False on Android, where the System
     /// option is worth a word of caution: any app can answer there.
     pub system_socks_trusted: bool,
+    /// Who holds the proxy that answered at [`Self::socks_proxy`] the
+    /// last time it was probed, when it is on loopback. `None` until a
+    /// proxy there answers, after one stops answering, for an address
+    /// away from loopback, and on Android. In `Auto`, `other_account` and
+    /// `unknown` mean that proxy was passed over for the built-in client;
+    /// in `System`, `other_account` means another account carries the
+    /// traffic.
+    pub system_socks_owner: Option<LoopbackOwner>,
 }
 
 /// The last route taken, for the settings screen to name. Process-wide,
 /// like the embedded client.
 static LAST_ROUTE: Mutex<Option<TorRoute>> = Mutex::new(None);
+
+/// Who held the proxy at each system address the last time one answered
+/// there on loopback: a settings screen names the one of the address in
+/// effect.
+static SYSTEM_SOCKS_OWNERS: Mutex<BTreeMap<String, LoopbackOwner>> = Mutex::new(BTreeMap::new());
+
+/// Keeps what a resolution saw of the system proxy at `address`.
+fn note_system_owner(address: &str, owner: Option<LoopbackOwner>) {
+    if let Ok(mut seen) = SYSTEM_SOCKS_OWNERS.lock() {
+        match owner {
+            Some(owner) => seen.insert(address.to_owned(), owner),
+            None => seen.remove(address),
+        };
+    }
+}
 
 /// Where the embedded client stands in this process. One value, so
 /// the settings screen never reads a percentage left by a start that
@@ -257,8 +288,10 @@ fn update(change: impl FnOnce(&mut EmbeddedTor)) {
 ///
 /// `System` probes the system proxy and refuses when nothing answers.
 /// `Auto` probes it too where loopback is trusted
-/// ([`TRUST_LOOPBACK_SOCKS`]) and falls back to the embedded client;
-/// where it is not, `Auto` is the embedded client. `Embedded` never
+/// ([`TRUST_LOOPBACK_SOCKS`]), takes it when it is away from loopback or
+/// held by this account or the system, and falls back to the embedded
+/// client otherwise; where loopback is not trusted, `Auto` is the
+/// embedded client. `Embedded` never
 /// probes and starts the client if it is not running: up to about 90
 /// seconds on a first run, a few on later ones. Call it only when an
 /// onion host is about to be reached.
@@ -270,7 +303,15 @@ pub async fn resolve(settings: &TorSettings, data_dir: &Path) -> CoreResult<TorR
         let _ = data_dir;
         None::<NoEmbedded>
     };
-    let route = resolve_with(settings, TRUST_LOOPBACK_SOCKS, probe, embedded).await?;
+    let route = resolve_with(
+        settings,
+        TRUST_LOOPBACK_SOCKS,
+        probe,
+        owner::of,
+        |seen| note_system_owner(settings.system_socks(), seen),
+        embedded,
+    )
+    .await?;
     if let Ok(mut last) = LAST_ROUTE.lock() {
         *last = Some(route.clone());
     }
@@ -291,7 +332,15 @@ pub async fn resolve_running(settings: &TorSettings) -> CoreResult<TorRoute> {
     };
     #[cfg(not(feature = "embedded-tor"))]
     let embedded = None::<NoEmbedded>;
-    let route = resolve_with(settings, TRUST_LOOPBACK_SOCKS, probe, embedded).await?;
+    let route = resolve_with(
+        settings,
+        TRUST_LOOPBACK_SOCKS,
+        probe,
+        owner::of,
+        |seen| note_system_owner(settings.system_socks(), seen),
+        embedded,
+    )
+    .await?;
     if let Ok(mut last) = LAST_ROUTE.lock() {
         *last = Some(route.clone());
     }
@@ -311,18 +360,35 @@ fn already_running(access: Option<socks::Access>) -> CoreResult<socks::Access> {
     access.ok_or_else(|| CoreError::Tor("the built-in Tor is not running yet".to_owned()))
 }
 
+/// What a resolution found at the system address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemProxy {
+    /// Nothing answers there.
+    Silent,
+    /// A proxy answers away from loopback: an address the person typed,
+    /// believed as typed.
+    Elsewhere,
+    /// A proxy answers on loopback, held by this owner.
+    Loopback(LoopbackOwner),
+}
+
 /// The type of a starter this build does not have.
 #[cfg(not(feature = "embedded-tor"))]
 type NoEmbedded = fn() -> std::future::Ready<CoreResult<socks::Access>>;
 
 /// The policy on its own: `trust_loopback_socks` says whether `Auto` may
 /// take a proxy found on loopback for Tor, `probe` says whether a proxy
-/// answers at an address, `embedded` starts the built-in client and
+/// answers at an address, `owner_of` who holds a loopback address, `note`
+/// is told what was seen of the system proxy each time it is probed
+/// where loopback is trusted (who holds it when it answers on loopback,
+/// `None` otherwise), and `embedded` starts the built-in client and
 /// returns how to reach its proxy, or is `None` in a build without one.
 async fn resolve_with(
     settings: &TorSettings,
     trust_loopback_socks: bool,
     probe: impl AsyncFn(&str) -> bool,
+    owner_of: impl AsyncFn(&str) -> LoopbackOwner,
+    mut note: impl FnMut(Option<LoopbackOwner>),
     embedded: Option<impl AsyncFnOnce() -> CoreResult<socks::Access>>,
 ) -> CoreResult<TorRoute> {
     let system = settings.system_socks();
@@ -336,9 +402,33 @@ async fn resolve_with(
         via: TorVia::Embedded,
         credentials: Some(access.credentials),
     };
+    // What answers at the system address, and who holds it when that is
+    // on loopback. Asked only where loopback is trusted: on Android
+    // nobody is, and nothing there is looked into.
+    let mut look = async || {
+        let found = if !probe(system).await {
+            SystemProxy::Silent
+        } else if owner::loopback_addresses(system).is_none() {
+            SystemProxy::Elsewhere
+        } else {
+            SystemProxy::Loopback(owner_of(system).await)
+        };
+        note(match found {
+            SystemProxy::Loopback(owner) => Some(owner),
+            SystemProxy::Silent | SystemProxy::Elsewhere => None,
+        });
+        found
+    };
     match settings.mode {
         TorMode::System => {
-            if probe(system).await {
+            // Chosen by name, the proxy is used whoever holds it: the
+            // person vouches for it. Who that is is still noted.
+            let answers = if trust_loopback_socks {
+                !matches!(look().await, SystemProxy::Silent)
+            } else {
+                probe(system).await
+            };
+            if answers {
                 Ok(via_system())
             } else {
                 Err(CoreError::Tor(format!(
@@ -350,16 +440,33 @@ async fn resolve_with(
         TorMode::Auto => {
             // Where loopback is shared, a proxy found there is anyone's:
             // it is not probed, let alone used, unless chosen by name.
-            if trust_loopback_socks && probe(system).await {
-                return Ok(via_system());
+            let found = if trust_loopback_socks {
+                look().await
+            } else {
+                SystemProxy::Silent
+            };
+            match found {
+                SystemProxy::Elsewhere => return Ok(via_system()),
+                SystemProxy::Loopback(owner) if owner.is_trusted() => return Ok(via_system()),
+                SystemProxy::Loopback(_) | SystemProxy::Silent => {}
             }
-            match embedded {
-                Some(start) => start().await.map(via_embedded),
-                None if trust_loopback_socks => Err(CoreError::Tor(format!(
+            match (embedded, found) {
+                (Some(start), _) => start().await.map(via_embedded),
+                (None, SystemProxy::Loopback(LoopbackOwner::OtherAccount)) => {
+                    Err(CoreError::Tor(format!(
+                        "another account on this computer runs the proxy at {system}, and this \
+                         build has no built-in Tor; if that proxy is yours, choose System Tor"
+                    )))
+                }
+                (None, SystemProxy::Loopback(_)) => Err(CoreError::Tor(format!(
+                    "Gerfaut can't tell which account runs the proxy at {system}, and this \
+                     build has no built-in Tor; if that proxy is yours, choose System Tor"
+                ))),
+                (None, _) if trust_loopback_socks => Err(CoreError::Tor(format!(
                     "Tor is not running on this device ({system} does not answer) and this \
                      build has no built-in Tor"
                 ))),
-                None => Err(CoreError::Tor(format!(
+                (None, _) => Err(CoreError::Tor(format!(
                     "this build has no built-in Tor; to use a Tor app running on this device, \
                      choose it in the settings ({system})"
                 ))),
@@ -420,7 +527,16 @@ fn status_with(settings: &TorSettings, embedded: EmbeddedTor) -> TorStatus {
         error,
         embedded_available: EMBEDDED_AVAILABLE,
         system_socks_trusted: TRUST_LOOPBACK_SOCKS,
+        system_socks_owner: system_socks_owner(settings.system_socks()),
     }
+}
+
+/// Who held the proxy at `address` when it last answered on loopback.
+fn system_socks_owner(address: &str) -> Option<LoopbackOwner> {
+    SYSTEM_SOCKS_OWNERS
+        .lock()
+        .ok()
+        .and_then(|seen| seen.get(address).copied())
 }
 
 /// Checks a proxy address the user typed, `host:port` with the port in
@@ -511,6 +627,180 @@ mod tests {
 
     const NO_STARTER: Option<fn() -> Ready<CoreResult<socks::Access>>> = None;
 
+    /// A proxy this account opened, wherever it is asked about.
+    async fn this_account(_: &str) -> LoopbackOwner {
+        LoopbackOwner::ThisAccount
+    }
+
+    /// A test that does not look at what was noted.
+    fn unseen(_: Option<LoopbackOwner>) {}
+
+    /// Auto, a proxy answering on loopback held by `owner`, the default
+    /// address: the route, the error, what was noted, and whether the
+    /// built-in client was asked for.
+    async fn auto_with_owner(
+        owner: LoopbackOwner,
+        with_embedded: bool,
+    ) -> (CoreResult<TorRoute>, Vec<Option<LoopbackOwner>>, bool) {
+        let called = Cell::new(false);
+        let mut noted = Vec::new();
+        let starter = starter(&called).filter(|_| with_embedded);
+        let route = resolve_with(
+            &settings(TorMode::Auto, None),
+            true,
+            async |_: &str| true,
+            async |_: &str| owner,
+            |seen| noted.push(seen),
+            starter,
+        )
+        .await;
+        (route, noted, called.get())
+    }
+
+    /// Another account of this computer can open 127.0.0.1:9050 while no
+    /// Tor runs: `Auto` does not hand it the wallet's onion traffic.
+    #[tokio::test]
+    async fn auto_passes_over_a_proxy_another_account_holds() {
+        let (route, noted, called) = auto_with_owner(LoopbackOwner::OtherAccount, true).await;
+        assert_eq!(route.unwrap().via, TorVia::Embedded);
+        assert!(called);
+        assert_eq!(noted, vec![Some(LoopbackOwner::OtherAccount)]);
+    }
+
+    /// Where the core cannot tell who holds the proxy, it does not
+    /// believe it either.
+    #[tokio::test]
+    async fn auto_passes_over_a_proxy_nobody_can_name() {
+        let (route, noted, called) = auto_with_owner(LoopbackOwner::Unknown, true).await;
+        assert_eq!(route.unwrap().via, TorVia::Embedded);
+        assert!(called);
+        assert_eq!(noted, vec![Some(LoopbackOwner::Unknown)]);
+    }
+
+    #[tokio::test]
+    async fn auto_takes_a_proxy_this_account_or_the_system_holds() {
+        for owner in [LoopbackOwner::ThisAccount, LoopbackOwner::System] {
+            let (route, noted, called) = auto_with_owner(owner, true).await;
+            let route = route.unwrap();
+            assert_eq!(route.via, TorVia::System, "{owner:?}");
+            assert_eq!(route.socks, DEFAULT_SYSTEM_SOCKS);
+            assert!(!called, "{owner:?}");
+            assert_eq!(noted, vec![Some(owner)]);
+        }
+    }
+
+    /// An address away from loopback was typed by the person: it is
+    /// believed as typed, and nobody is asked who holds it.
+    #[tokio::test]
+    async fn auto_believes_a_proxy_away_from_loopback() {
+        let asked = Cell::new(false);
+        let called = Cell::new(false);
+        let mut noted = Vec::new();
+        let route = resolve_with(
+            &settings(TorMode::Auto, Some("192.168.1.10:9050")),
+            true,
+            async |_: &str| true,
+            async |_: &str| {
+                asked.set(true);
+                LoopbackOwner::OtherAccount
+            },
+            |seen| noted.push(seen),
+            starter(&called),
+        )
+        .await
+        .unwrap();
+        assert_eq!(route.via, TorVia::System);
+        assert_eq!(route.socks, "192.168.1.10:9050");
+        assert!(!asked.get());
+        assert!(!called.get());
+        assert_eq!(noted, vec![None]);
+    }
+
+    /// `System` chosen by name: the person vouches for the proxy, which
+    /// is used whoever holds it, and who that is is noted for the screen.
+    #[tokio::test]
+    async fn system_uses_a_proxy_another_account_holds_and_notes_it() {
+        let called = Cell::new(false);
+        let mut noted = Vec::new();
+        let route = resolve_with(
+            &settings(TorMode::System, None),
+            true,
+            async |_: &str| true,
+            async |_: &str| LoopbackOwner::OtherAccount,
+            |seen| noted.push(seen),
+            starter(&called),
+        )
+        .await
+        .unwrap();
+        assert_eq!(route.via, TorVia::System);
+        assert_eq!(route.socks, DEFAULT_SYSTEM_SOCKS);
+        assert!(!called.get());
+        assert_eq!(noted, vec![Some(LoopbackOwner::OtherAccount)]);
+    }
+
+    /// Without a built-in client, a proxy passed over leaves no route,
+    /// and the error says why it was not taken.
+    #[tokio::test]
+    async fn auto_without_an_embedded_client_says_why_the_proxy_was_passed_over() {
+        let (route, _, _) = auto_with_owner(LoopbackOwner::OtherAccount, false).await;
+        match route.unwrap_err() {
+            CoreError::Tor(detail) => {
+                assert!(detail.contains(DEFAULT_SYSTEM_SOCKS), "{detail}");
+                assert!(detail.contains("another account"), "{detail}");
+                assert!(detail.contains("System Tor"), "{detail}");
+            }
+            other => panic!("expected a tor error, got {other:?}"),
+        }
+        let (route, _, _) = auto_with_owner(LoopbackOwner::Unknown, false).await;
+        match route.unwrap_err() {
+            CoreError::Tor(detail) => {
+                assert!(detail.contains("can't tell which account"), "{detail}");
+                assert!(detail.contains("System Tor"), "{detail}");
+            }
+            other => panic!("expected a tor error, got {other:?}"),
+        }
+    }
+
+    /// A proxy that stops answering forgets who held it.
+    #[tokio::test]
+    async fn a_silent_proxy_is_noted_as_nobody() {
+        let mut noted = Vec::new();
+        let called = Cell::new(false);
+        resolve_with(
+            &settings(TorMode::Auto, None),
+            true,
+            async |_: &str| false,
+            this_account,
+            |seen| noted.push(seen),
+            starter(&called),
+        )
+        .await
+        .unwrap();
+        assert_eq!(noted, vec![None]);
+    }
+
+    /// The screen names the holder only for the address still in effect.
+    #[test]
+    fn the_status_names_the_holder_of_the_proxy_in_effect() {
+        note_system_owner("127.0.0.1:19050", Some(LoopbackOwner::OtherAccount));
+        let status = status_with(
+            &settings(TorMode::Auto, Some("127.0.0.1:19050")),
+            EmbeddedTor::Idle,
+        );
+        assert_eq!(status.system_socks_owner, Some(LoopbackOwner::OtherAccount));
+        let elsewhere = status_with(
+            &settings(TorMode::Auto, Some("127.0.0.1:19150")),
+            EmbeddedTor::Idle,
+        );
+        assert_eq!(elsewhere.system_socks_owner, None);
+        note_system_owner("127.0.0.1:19050", None);
+        let status = status_with(
+            &settings(TorMode::Auto, Some("127.0.0.1:19050")),
+            EmbeddedTor::Idle,
+        );
+        assert_eq!(status.system_socks_owner, None);
+    }
+
     #[tokio::test]
     async fn the_probe_says_no_quickly_on_a_closed_port() {
         let address = closed_port().await;
@@ -541,6 +831,8 @@ mod tests {
             &settings(TorMode::Auto, Some("127.0.0.1:9150")),
             true,
             async |address: &str| address == "127.0.0.1:9150",
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -565,6 +857,8 @@ mod tests {
             &settings(TorMode::Auto, None),
             true,
             async |_: &str| false,
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -584,6 +878,8 @@ mod tests {
             &settings(TorMode::Embedded, None),
             true,
             async |_: &str| false,
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -614,6 +910,8 @@ mod tests {
             &settings(TorMode::Auto, None),
             true,
             async |_: &str| false,
+            this_account,
+            unseen,
             NO_STARTER,
         )
         .await
@@ -634,6 +932,8 @@ mod tests {
             &settings(TorMode::System, Some("localhost:9050")),
             true,
             async |_: &str| false,
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -645,6 +945,8 @@ mod tests {
             &settings(TorMode::System, None),
             true,
             async |_: &str| true,
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -667,6 +969,8 @@ mod tests {
                 probed.set(true);
                 true
             },
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -684,6 +988,8 @@ mod tests {
                 probed.set(true);
                 true
             },
+            this_account,
+            unseen,
             NO_STARTER,
         )
         .await
@@ -711,6 +1017,8 @@ mod tests {
                 probed.set(true);
                 address == "127.0.0.1:9050"
             },
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -736,6 +1044,8 @@ mod tests {
                 probed.set(true);
                 true
             },
+            this_account,
+            unseen,
             starter(&called),
         )
         .await
@@ -748,6 +1058,8 @@ mod tests {
             &settings(TorMode::Embedded, None),
             true,
             async |_: &str| true,
+            this_account,
+            unseen,
             NO_STARTER,
         )
         .await
@@ -853,6 +1165,8 @@ mod tests {
                 &settings(mode, None),
                 trusted,
                 async |_: &str| false,
+                this_account,
+                unseen,
                 Some(async || already_running(None)),
             )
             .await
@@ -862,6 +1176,8 @@ mod tests {
                 &settings(mode, None),
                 trusted,
                 async |_: &str| false,
+                this_account,
+                unseen,
                 Some(async || already_running(Some(access()))),
             )
             .await
@@ -873,6 +1189,8 @@ mod tests {
             &settings(TorMode::Auto, Some("127.0.0.1:9150")),
             true,
             async |address: &str| address == "127.0.0.1:9150",
+            this_account,
+            unseen,
             Some(async || already_running(None)),
         )
         .await

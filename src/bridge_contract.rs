@@ -54,7 +54,7 @@ use crate::broadcast::{
 use crate::chain::connect::{ScannedBackendKind, parse_backend};
 use crate::chain::public::{PublicServer, ServerProtocol, public_servers};
 use crate::chain::tls::fingerprint_of;
-use crate::chain::tor::{TorMode, TorRoute, TorSettings, TorStatus, TorVia};
+use crate::chain::tor::{LoopbackOwner, TorMode, TorRoute, TorSettings, TorStatus, TorVia};
 use crate::chain::{BackendConfig, CertificateReport, CertificateStatus};
 use crate::error::{CoreError, ErrorCode, VaultError};
 use crate::export::{ExportDirection, ExportOptions, transactions_csv};
@@ -669,6 +669,7 @@ fn chain() -> Vec<Fixture> {
         error: None,
         embedded_available: true,
         system_socks_trusted: true,
+        system_socks_owner: None,
     };
 
     vec![
@@ -694,6 +695,15 @@ fn chain() -> Vec<Fixture> {
             }),
         ),
         variants("TorVia", every!(TorVia { System, Embedded })),
+        variants(
+            "LoopbackOwner",
+            every!(LoopbackOwner {
+                ThisAccount,
+                System,
+                OtherAccount,
+                Unknown
+            }),
+        ),
         fixture(
             "TorSettings",
             vec![
@@ -729,6 +739,29 @@ fn chain() -> Vec<Fixture> {
                     TorStatus {
                         via: Some(TorVia::System),
                         socks: Some("127.0.0.1:9050".to_owned()),
+                        system_socks_owner: Some(LoopbackOwner::ThisAccount),
+                        ..idle.clone()
+                    },
+                ),
+                (
+                    "auto_passed_over_another_account",
+                    TorStatus {
+                        via: Some(TorVia::Embedded),
+                        socks: Some("127.0.0.1:41935".to_owned()),
+                        running: true,
+                        bootstrapped: true,
+                        bootstrap_percent: 100,
+                        system_socks_owner: Some(LoopbackOwner::OtherAccount),
+                        ..idle.clone()
+                    },
+                ),
+                (
+                    "system_held_by_another_account",
+                    TorStatus {
+                        mode: TorMode::System,
+                        via: Some(TorVia::System),
+                        socks: Some("127.0.0.1:9050".to_owned()),
+                        system_socks_owner: Some(LoopbackOwner::OtherAccount),
                         ..idle.clone()
                     },
                 ),
