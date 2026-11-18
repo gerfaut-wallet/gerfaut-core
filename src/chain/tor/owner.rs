@@ -11,7 +11,8 @@
 //! - Linux reads the owner of the listening socket from `/proc/net/tcp`
 //!   and `/proc/net/tcp6`. The system is root and the accounts below
 //!   `UID_MIN` of `/etc/login.defs` (1000 when it says nothing), never
-//!   `nobody` (65534), which any service may run as.
+//!   `nobody` (65534), which any service may run as; root alone when
+//!   this account itself is below `UID_MIN`.
 //! - Windows asks which process listens (`GetExtendedTcpTable`) and
 //!   compares the user of its token with the user of this process. A
 //!   process that cannot be opened is nobody this build can name.
@@ -216,11 +217,15 @@ mod proc_net {
         )
     }
 
-    /// Who an account is, seen from a process running as `euid`.
+    /// Who an account is, seen from a process running as `euid`. When
+    /// this account itself sits below `UID_MIN`, people were given
+    /// accounts there, on a computer set up before that value or by
+    /// hand: below it no longer says system, and root alone is.
     pub(super) fn classify(uid: u32, euid: u32, uid_min: u32) -> LoopbackOwner {
+        let people_below = euid != 0 && euid < uid_min;
         if uid == euid {
             LoopbackOwner::ThisAccount
-        } else if uid == 0 || (uid != NOBODY && uid < uid_min) {
+        } else if uid == 0 || (!people_below && uid != NOBODY && uid < uid_min) {
             LoopbackOwner::System
         } else {
             LoopbackOwner::OtherAccount
@@ -651,6 +656,14 @@ mod tests {
         assert_eq!(classify(500, 1000, 500), LoopbackOwner::OtherAccount);
         // Root running the app is this account, not the system.
         assert_eq!(classify(0, 0, 1000), LoopbackOwner::ThisAccount);
+        // A computer whose people got their accounts from 500, kept past
+        // a migration to a UID_MIN of 1000: running as 501, the
+        // accounts below it are people too, and root alone is the
+        // system.
+        assert_eq!(classify(502, 501, 1000), LoopbackOwner::OtherAccount);
+        assert_eq!(classify(112, 501, 1000), LoopbackOwner::OtherAccount);
+        assert_eq!(classify(0, 501, 1000), LoopbackOwner::System);
+        assert_eq!(classify(501, 501, 1000), LoopbackOwner::ThisAccount);
     }
 
     #[test]
