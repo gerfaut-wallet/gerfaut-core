@@ -21,6 +21,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `TxPreview.ready`, which repeated `readiness`: a preview can be sent when `readiness` is `ready` or `in_mempool`, which is also when `hex` is present.
 - `WalletManager::trust_certificate`, which pinned a certificate on its own, for no server the user saved. Both apps accept a certificate through `set_backend_trusting`, with the backend it belongs to.
 
+### Performance
+
+- The first sync of a mainnet wallet asks for the proofs of its confirmations in batches. The coinbases that prove the height of recent blocks go 40 at a time, and the header chains of older blocks eight at a time. A wallet of 277 transactions synced in half the time behind a 0.5 s round trip, as through Tor: about 35 s instead of 70 s. Watched addresses ask the same way.
+- Electrum connections send each batch of requests at once, without waiting on the acknowledgement of the one before.
+
 ### Fixed
 
 - A wallet removed from the device takes with it everything the core kept that names it. Besides its record and what was announced of it, the transactions this app broadcast that touch it go, even one that also touches another wallet: one that pays or spends one of its addresses, or that its history holds. The app preferences lose its identifier, and the session forgets what it proved of its addresses and what the live watch heard of them. A spend of the same key or witness script nested in P2SH (`sh(wpkh)`, `sh(wsh)`) belongs to another wallet, and stays.
