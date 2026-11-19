@@ -32,8 +32,6 @@ The crate is not on crates.io. Depend on it through git, pinned to a commit:
 gerfaut-core = { git = "https://github.com/gerfaut-wallet/gerfaut-core", rev = "<commit>" }
 ```
 
-With `features = ["embedded-tor"]`, also copy the `[patch.crates-io]` section at the end of this crate's `Cargo.toml` into your root manifest. Cargo only reads that section there, and without it the Tor client hangs on Windows.
-
 Everything goes through `WalletManager`, which owns the encrypted vault. Its API is async, on tokio:
 
 ```rust
