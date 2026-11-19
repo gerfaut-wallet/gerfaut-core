@@ -589,9 +589,14 @@ async fn a_backend_is_tested_as_stored() {
     let started = Instant::now();
     match manager.check_backend(Network::Signet).await.unwrap() {
         BackendCheck::Failed {
-            problem, tor, host, ..
+            problem,
+            tor,
+            host,
+            detail,
+            ..
         } => {
             assert_eq!(problem, BackendProblem::Tor);
+            assert!(!detail.starts_with("tor:"), "{detail}");
             assert!(tor);
             assert!(host.ends_with(".onion:50001"), "{host}");
         }
