@@ -89,7 +89,12 @@ impl WalletManager {
                         .map(Endpoint::label_with_port)
                         .unwrap_or_default(),
                     problem: BackendProblem::Tor,
-                    detail: error.to_string(),
+                    // The screen says it is Tor: its words, without the
+                    // code a failure of the bridge carries.
+                    detail: match error {
+                        CoreError::Tor(words) => words,
+                        other => other.to_string(),
+                    },
                     server_network: None,
                     tor: true,
                 });
