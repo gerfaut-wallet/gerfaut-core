@@ -1,21 +1,31 @@
 name: Dependencies
 
 # Known advisories, licenses and sources of the crates in Cargo.lock,
-# checked by cargo-deny against deny.toml: on every push to main, every
-# pull request, every Monday, and on demand (Actions, Dependencies, Run
-# workflow). The weekly run is the one that catches an advisory published
-# while nothing here changed; when it fails, GitHub notifies whoever last
-# edited the cron line below.
+# checked by cargo-deny against deny.toml: on every push to main and
+# every pull request that changes what it reads (the paths below), every
+# Monday, and on demand (Actions, Dependencies, Run workflow). The weekly
+# run is the one that catches an advisory published while nothing here
+# changed; when it fails, GitHub notifies whoever last edited the cron
+# line below. Main does not require this check, so a pull request it
+# skips is not left waiting on it.
 on:
   push:
     branches: [main]
+    paths: [Cargo.lock, Cargo.toml, deny.toml, .github/workflows/dependencies.yml]
   pull_request:
+    paths: [Cargo.lock, Cargo.toml, deny.toml, .github/workflows/dependencies.yml]
   schedule:
     - cron: '23 5 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A pull request pushed again stops its previous run, which nobody will
+# merge; runs on main and manual runs always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   cargo-deny:
