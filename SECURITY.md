@@ -6,7 +6,7 @@ Gerfaut is a watch-only Bitcoin wallet. It never generates, stores, or handles p
 
 Do not report a vulnerability in a public issue, discussion or pull request. Two private channels reach the maintainer:
 
-- GitHub: open the Security tab of this repository and select "Report a vulnerability" ([private vulnerability reporting](https://github.com/gerfaut-wallet/gerfaut-core/security/advisories/new)). Only you and the maintainer can read the report.
+- GitHub: open the Security tab of this repository and select "Report a vulnerability" ([private vulnerability reporting](https://github.com/gerfaut-dev/gerfaut-core/security/advisories/new)). Only you and the maintainer can read the report.
 - Email: info@pandul.fr (Loïc Morel, maintainer)
 
 Please include as much of the following as you can:

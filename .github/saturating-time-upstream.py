@@ -34,7 +34,7 @@ CRATE = "saturating-time"
 FORK = "git+https://github.com/gerfaut-wallet/saturating-time"
 API = f"https://crates.io/api/v1/crates/{CRATE}/versions"
 # crates.io asks every client to say who it is.
-USER_AGENT = "gerfaut-core CI (https://github.com/gerfaut-wallet/gerfaut-core)"
+USER_AGENT = "gerfaut-core CI (https://github.com/gerfaut-dev/gerfaut-core)"
 
 
 def numbers(text):
