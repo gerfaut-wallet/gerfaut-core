@@ -28,9 +28,10 @@ permissions:
   contents: read
 
 # A pull request pushed again stops its previous run, which nobody will
-# merge; runs on main and manual runs always finish.
+# merge. Every other run has a group of its own: GitHub would otherwise
+# drop a pending run on main when a newer one arrives.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
