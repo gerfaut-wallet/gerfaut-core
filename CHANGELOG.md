@@ -43,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A wallet that a server once fooled with heights too high is repaired by the next server whose tip is fresh. When a server more than 144 blocks below the wallet shows a tip header at most 6 hours old, and no more than 2 hours ahead of the device's clock, the wallet's blocks above that tip are dropped, confirmations included, and proven again. That tip must also sit in one of the latest periods, where a header costs about today's work to forge: in an old period, a header that claims to be recent is a few cents of work and the miner's word for its time. A server that far behind with any other tip is refused, and the wallet keeps everything it holds.
 - The live watch counts confirmations only from a tip it has checked, and starts from a fresh one when it moves to another server.
 - Over Esplora, a confirmation is chained in the block it was proven in. A server that named another block at that height used to get its block into the wallet's chain, and the payment stayed pending for good. A confirmation the wallet already holds also keeps the time it was proven with.
+- The built-in Tor client is arti 2.8.0, with its security fixes. arti now carries the fix for the clock limit search that never ended on Windows, so the core stops replacing `saturating-time` with a patched copy.
 
 ## [0.1.0] - 2026-10-21
 
