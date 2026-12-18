@@ -22,6 +22,7 @@ use crate::error::VaultError;
 use crate::lock::AppLock;
 use crate::network::Network;
 use crate::prefs::Preferences;
+use crate::price::PriceQuote;
 use crate::updates::UpdateRecord;
 use crate::wallet::AddressWatchState;
 use crate::wallet::meta::StoredMeta;
@@ -285,6 +286,27 @@ pub struct VaultPayload {
     /// and from vaults written before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) broadcasts: Vec<RecentBroadcast>,
+    /// The last fiat price the source gave, for the pair in use, so a
+    /// restart without network still has one to show. Absent until a
+    /// price was had, and from vaults written before; one this version
+    /// cannot read (a newer currency or source) is let go.
+    #[serde(
+        default,
+        deserialize_with = "readable_quote",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) price: Option<PriceQuote>,
+}
+
+/// A stored quote, or none when it cannot be read: losing it costs a
+/// price on screen until the source answers, never the vault.
+fn readable_quote<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PriceQuote>, D::Error> {
+    let stored = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(stored
+        .and_then(|value| serde_json::from_value::<PriceQuote>(value).ok())
+        .filter(|quote| quote.rate.is_finite() && quote.rate > 0.0))
 }
 
 impl Default for VaultPayload {
@@ -298,6 +320,7 @@ impl Default for VaultPayload {
             vanishing: Vec::new(),
             updates: UpdateRecord::default(),
             broadcasts: Vec::new(),
+            price: None,
         }
     }
 }
@@ -662,7 +685,7 @@ fn write_then_swap(tmp: &Path, bytes: &[u8], target: &Path) -> std::io::Result<(
 /// virus scanner or an indexer reading the temporary file just written,
 /// a backup tool reading the vault. It is tried again a few times,
 /// 310 ms in all, before giving up.
-fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         rename_waiting(from, to, std::thread::sleep)
@@ -1131,6 +1154,43 @@ mod tests {
         drop(vault);
         let (_, reloaded) = Vault::open_or_create(&path, key()).unwrap();
         assert_eq!(reloaded.settings.app_prefs, payload.settings.app_prefs);
+    }
+
+    /// The last price is read back with its currency, source and time;
+    /// one this version cannot read (a newer currency, a broken rate) is
+    /// let go, and the vault opens all the same.
+    #[test]
+    fn a_stored_price_is_read_back_or_let_go() {
+        let quote = PriceQuote {
+            rate: 84_000.5,
+            currency: crate::price::FiatCurrency::Eur,
+            source: crate::price::PriceSource::Coingecko,
+            at: 1_800_000_000,
+        };
+        let opened = |price: serde_json::Value| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gerfaut.vault");
+            let mut stored: serde_json::Value = serde_json::from_str(VAULT_WITH_PREMIUM).unwrap();
+            stored["price"] = price;
+            let sealed = cipher::seal(stored.to_string().as_bytes(), &key()).unwrap();
+            std::fs::write(&path, sealed).unwrap();
+            let (_, payload) = Vault::open_or_create(&path, key()).unwrap();
+            assert_eq!(payload.wallets[0].meta.id, "0000-test");
+            payload.price
+        };
+
+        assert_eq!(
+            opened(serde_json::to_value(&quote).unwrap()),
+            Some(quote.clone())
+        );
+        let mut newer = serde_json::to_value(&quote).unwrap();
+        newer["currency"] = "ZZZ".into();
+        assert_eq!(opened(newer), None);
+        let mut broken = serde_json::to_value(&quote).unwrap();
+        broken["rate"] = (-1.0).into();
+        assert_eq!(opened(broken), None);
+        assert_eq!(opened(serde_json::json!("84000")), None);
+        assert_eq!(opened(serde_json::Value::Null), None);
     }
 
     /// A vault with a Premium account that cannot be written back at the

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::chain::tor::{self, TorRoute, TorSettings, TorStatus};
+use crate::chain::tor::{self, TorActivity, TorRoute, TorSettings, TorStatus};
 use crate::chain::{
     self, BackendCheck, BackendConfig, BackendProblem, CertificateReport, CertificateStatus,
     Endpoint,
@@ -14,6 +14,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::network::Network;
 use crate::prefs::{Preferences, PreferencesChange};
 use crate::store::Settings;
+use crate::wallet::meta::{MAX_GAP_LIMIT, MIN_GAP_LIMIT};
 
 use super::WalletManager;
 
@@ -61,7 +62,7 @@ impl WalletManager {
     /// accepted for it stays keyed to it.
     pub async fn set_backend(&self, network: Network, config: BackendConfig) -> CoreResult<()> {
         let result: CoreResult<()> = async {
-            let config = config.canonical()?;
+            let config = config.canonical_on(network)?;
             self.state.lock().await.commit(|payload| {
                 payload.settings.backends.insert(network, config);
                 Ok(())
@@ -76,10 +77,48 @@ impl WalletManager {
     /// it: the certificates accepted, the Tor route for an onion. A Tor
     /// that cannot be had is the answer, not an error: the screen says
     /// so beside the other failures. Reads only.
-    pub async fn check_backend(&self, network: Network) -> CoreResult<BackendCheck> {
+    ///
+    /// One test runs for each network: a newer one, or
+    /// [`Self::cancel_backend_check`], stops it, and it answers
+    /// [`BackendCheck::Cancelled`] at once. Its connections are closed
+    /// as it stops, and the backend stays saved, untested. The test
+    /// takes its place when it is asked for, not when it is first
+    /// awaited: tests stop in the order they were asked, and a cancel
+    /// sent right after reaches it.
+    pub fn check_backend(
+        &self,
+        network: Network,
+    ) -> impl Future<Output = CoreResult<BackendCheck>> + Send + '_ {
+        let (slot, stopped) = BackendSlot::take(self, network);
+        async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = stopped => Ok(BackendCheck::Cancelled),
+                checked = self.run_backend_check(network) => checked,
+            };
+            drop(slot);
+            outcome
+        }
+    }
+
+    /// Stops the test of `network`'s backend under way, if one is:
+    /// whether one was.
+    pub fn cancel_backend_check(&self, network: Network) -> bool {
+        self.backend_checks().running.remove(&network).is_some()
+    }
+
+    /// Held for a few instructions, never across an await: a test that
+    /// panicked there left nothing half done.
+    fn backend_checks(&self) -> std::sync::MutexGuard<'_, BackendChecks> {
+        self.backend_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn run_backend_check(&self, network: Network) -> CoreResult<BackendCheck> {
         let (config, certs) = self.state.lock().await.chain_setup(network);
         let endpoints = chain::endpoints(&config, network, &certs)?;
-        let proxy = match self.tor_proxy_for(&endpoints).await {
+        let proxy = match self.tor_proxy_apart(&endpoints).await {
             Ok(proxy) => proxy,
             Err(error) => {
                 return Ok(BackendCheck::Failed {
@@ -207,7 +246,9 @@ impl WalletManager {
             let config = config.canonical()?;
             let server = match &config {
                 BackendConfig::CustomElectrum { url: server, .. } => Some(server.as_str()),
-                BackendConfig::Public { server: Some(id) } => chain::public::find(network, id)
+                BackendConfig::Public {
+                    server: Some(id), ..
+                } => chain::public::find(network, id)
                     .filter(|entry| entry.protocol() == chain::public::ServerProtocol::Electrum)
                     .map(|entry| entry.url()),
                 _ => None,
@@ -253,10 +294,10 @@ impl WalletManager {
     /// narrows future scans (revealed addresses stay watched).
     pub async fn set_gap_limit(&self, gap_limit: u32) -> CoreResult<()> {
         let result: CoreResult<()> = async {
-            if !(1..=500).contains(&gap_limit) {
+            if !(MIN_GAP_LIMIT..=MAX_GAP_LIMIT).contains(&gap_limit) {
                 return Err(CoreError::InvalidInput {
                     kind: "gap limit",
-                    detail: "must be between 1 and 500".to_owned(),
+                    detail: format!("must be between {MIN_GAP_LIMIT} and {MAX_GAP_LIMIT}"),
                 });
             }
             self.state.lock().await.commit(|payload| {
@@ -313,6 +354,16 @@ impl WalletManager {
         tor::status(&settings).await
     }
 
+    /// Whether the connections of the active network go through Tor at
+    /// this instant, for an indicator: off when its backend is reached
+    /// directly, then what the transport says. Starts nothing; with
+    /// System Tor in use, one probe of its proxy.
+    pub async fn tor_activity(&self) -> TorActivity {
+        let needed = self.backend_needs_tor().await;
+        let settings = self.state.lock().await.payload.settings.tor.clone();
+        tor::activity(&settings, needed).await
+    }
+
     /// Persists how `.onion` hosts are reached. A proxy address is
     /// `host:port`, checked here so a typo fails at the settings screen
     /// and not at the next sync; blank means the default.
@@ -362,6 +413,21 @@ impl WalletManager {
         Ok(Some(route.proxy()))
     }
 
+    /// [`Self::tor_proxy_for`] on a task of its own: a test that is
+    /// cancelled while the built-in Tor starts lets it finish starting,
+    /// instead of leaving it half started. That Tor is the app's, and
+    /// the syncs take it next.
+    async fn tor_proxy_apart(&self, endpoints: &[Endpoint]) -> CoreResult<Option<String>> {
+        if !chain::needs_tor(endpoints) {
+            return Ok(None);
+        }
+        let (settings, data_dir) = self.tor_setup().await;
+        tokio::spawn(async move { tor::resolve(&settings, &data_dir).await })
+            .await
+            .map_err(|_| CoreError::Tor("Tor stopped before it started".to_owned()))?
+            .map(|route| Some(route.proxy()))
+    }
+
     /// What resolving a route needs from the state, copied out.
     pub(super) async fn tor_setup(&self) -> (TorSettings, PathBuf) {
         let state = self.state.lock().await;
@@ -372,7 +438,7 @@ impl WalletManager {
     /// network's, or the one configured for any other network. It
     /// decides the route of what is not a sync and must not give away
     /// more than one, the update check first: someone who set an onion
-    /// backend anywhere is not someone whose address GitHub should see.
+    /// backend anywhere is not someone whose address the site should see.
     /// For the apps, the reason a check is paused while Tor is down.
     pub async fn uses_tor(&self) -> bool {
         if self.backend_needs_tor().await {
@@ -391,7 +457,7 @@ impl WalletManager {
                     | BackendConfig::CustomElectrum { url, .. } => {
                         url.to_ascii_lowercase().contains(".onion")
                     }
-                    BackendConfig::Public { .. } => false,
+                    BackendConfig::Public { tor, .. } => *tor,
                 },
             }
         })
@@ -440,3 +506,55 @@ impl WalletManager {
 
 #[cfg(test)]
 mod tests;
+
+/// The tests of a backend under way, by network, each with what stops
+/// it: dropping its sender, by a cancel or a newer test, ends it.
+#[derive(Default)]
+pub(crate) struct BackendChecks {
+    running: std::collections::HashMap<Network, (u64, tokio::sync::oneshot::Sender<()>)>,
+    issued: u64,
+}
+
+/// One test's place among [`BackendChecks`], given back when the test
+/// ends however it ends, unless a newer test took it.
+struct BackendSlot<'a> {
+    manager: &'a WalletManager,
+    network: Network,
+    id: u64,
+}
+
+impl<'a> BackendSlot<'a> {
+    fn take(
+        manager: &'a WalletManager,
+        network: Network,
+    ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut checks = manager.backend_checks();
+        checks.issued += 1;
+        let id = checks.issued;
+        // The test before this one, if any, stops here.
+        checks.running.insert(network, (id, stop));
+        drop(checks);
+        (
+            BackendSlot {
+                manager,
+                network,
+                id,
+            },
+            stopped,
+        )
+    }
+}
+
+impl Drop for BackendSlot<'_> {
+    fn drop(&mut self) {
+        let mut checks = self.manager.backend_checks();
+        if checks
+            .running
+            .get(&self.network)
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            checks.running.remove(&self.network);
+        }
+    }
+}

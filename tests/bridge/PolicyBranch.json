@@ -16,7 +16,8 @@
     "timelocks": [],
     "state": {"kind": "spendable_now"},
     "spendable_now": true,
-    "tone": "confirmed"
+    "tone": "confirmed",
+    "coins": []
   },
   "recovery": {
     "id": "b3",
@@ -65,6 +66,30 @@
       }
     },
     "spendable_now": false,
-    "tone": "pending"
+    "tone": "pending",
+    "coins": [
+      {
+        "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+        "state": {"kind": "unlocked"},
+        "tone": "confirmed"
+      },
+      {
+        "outpoint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+        "state": {
+          "kind": "locked",
+          "until": {
+            "remaining_blocks": 319,
+            "remaining_seconds": 191400,
+            "unlocks_at_unix": 1750191400
+          }
+        },
+        "tone": "pending"
+      },
+      {
+        "outpoint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+        "state": {"kind": "waiting"},
+        "tone": "neutral"
+      }
+    ]
   }
 }

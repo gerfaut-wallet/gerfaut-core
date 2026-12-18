@@ -117,8 +117,9 @@ pub(crate) fn remember(network: Network, blocks: impl IntoIterator<Item = (u32, 
 /// root, and its script starting with `height` as BIP-34 writes it.
 /// [`Proof::Elsewhere`] when a sound branch leads to another root: the
 /// block at that height may have changed since the header was read.
-/// [`Proof::Unsure`] below BIP-34, where a coinbase says nothing, and
-/// for a branch through an inner node that reads as a transaction.
+/// [`Proof::Unsure`] below BIP-34, where a coinbase says nothing, for a
+/// branch through an inner node that reads as a transaction, and for a
+/// coinbase of 64 bytes, which reads as an inner node itself.
 /// Anything else is [`Proof::False`].
 pub(crate) fn coinbase_proof(
     height: u32,
@@ -133,6 +134,9 @@ pub(crate) fn coinbase_proof(
     }
     if pos != 0 || coinbase.compute_txid() != txid || !coinbase.is_coinbase() {
         return Proof::False;
+    }
+    if coinbase.base_size() == 64 {
+        return Proof::Unsure;
     }
     match merkle_root(txid, 0, branch) {
         Ok(root) if root == header.merkle_root => {}

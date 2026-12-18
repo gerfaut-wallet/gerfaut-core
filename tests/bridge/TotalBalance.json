@@ -1,0 +1,9 @@
+{
+  "none": {"network": "mainnet", "total_sats": 0, "wallets": 0, "unsynced": 0},
+  "partly_synced": {
+    "network": "signet",
+    "total_sats": 82738900,
+    "wallets": 4,
+    "unsynced": 1
+  }
+}

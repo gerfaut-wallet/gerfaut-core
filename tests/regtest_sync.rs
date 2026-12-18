@@ -216,6 +216,12 @@ impl Chain {
     /// Waits until electrs serves `path` with a success, and returns it.
     async fn served(&self, path: &str) -> String {
         let url = format!("http://{}{path}", self.esplora);
+        // reqwest is built without a crypto provider of its own: the
+        // core installs ring on its first TLS connection, which may not
+        // have come yet.
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
         let started = std::time::Instant::now();
         loop {
             if let Ok(response) = reqwest::get(&url).await
@@ -1175,4 +1181,45 @@ async fn a_payment_a_reorganisation_replaced_costs_nothing_after() {
     let mut events = electrum_manager.live_start().await.unwrap();
     settled(&mut events).await;
     electrum_manager.live_stop().await;
+}
+
+/// Receive addresses revealed up to 50 before the first sync, as a
+/// restore reveals every address the other device handed out, and two
+/// payments: to address 50, and to 62, which the other device handed
+/// out after the backup. The first sync shows both, over Electrum and
+/// over Esplora, though the walk from the first address would stop a
+/// gap limit (20) after it, and a routine sync would show them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: runs a regtest node and electrs"]
+async fn a_revealed_address_past_the_gap_is_read_by_the_first_sync() {
+    let chain = Chain::start();
+    let paid = [
+        chain.pay(&receive_address(50), "0.5"),
+        chain.pay(&receive_address(62), "0.25"),
+    ];
+    chain.mine();
+    chain.indexed().await;
+
+    for backend in [
+        BackendConfig::CustomElectrum {
+            url: format!("tcp://{}", chain.electrum),
+            own_node: false,
+        },
+        BackendConfig::CustomEsplora {
+            url: format!("http://{}", chain.esplora),
+            own_node: false,
+        },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, wallet) = watching(dir.path(), backend.clone()).await;
+        manager.reveal_receive_address(&wallet, 50).await.unwrap();
+        manager.sync_wallet(&wallet).await.unwrap();
+        let snapshot = manager.wallet_snapshot(&wallet).await.unwrap();
+        for txid in &paid {
+            assert!(
+                snapshot.txs.iter().any(|tx| tx.txid == *txid),
+                "{backend:?}: the payment {txid} is missing after the first sync"
+            );
+        }
+    }
 }

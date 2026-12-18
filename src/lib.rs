@@ -13,6 +13,7 @@ pub mod backup;
 mod bridge_contract;
 pub mod broadcast;
 pub mod chain;
+pub mod diagnostic;
 pub mod error;
 pub mod export;
 pub mod format;

@@ -54,7 +54,9 @@ use crate::broadcast::{
 use crate::chain::connect::{ScannedBackendKind, parse_backend};
 use crate::chain::public::{PublicServer, ServerProtocol, public_servers};
 use crate::chain::tls::fingerprint_of;
-use crate::chain::tor::{LoopbackOwner, TorMode, TorRoute, TorSettings, TorStatus, TorVia};
+use crate::chain::tor::{
+    LoopbackOwner, TorActivity, TorMode, TorRoute, TorSettings, TorStatus, TorVia,
+};
 use crate::chain::{
     BackendCheck, BackendConfig, BackendProblem, CertificateReport, CertificateStatus,
 };
@@ -73,7 +75,7 @@ use crate::network::Network;
 use crate::prefs::{Preferences, PreferencesChange, Unit};
 use crate::price::{
     CurrencyEntry, CurrencyReach, FiatCurrency, PriceHistory, PricePoint, PriceQuote, PriceRange,
-    PriceSource, SourceEntry, price_table,
+    PriceReading, PriceSource, PriceTrouble, SourceEntry, TroubleKind, price_table,
 };
 use crate::store::{Settings, TxStage};
 use crate::updates::UpdateStatus;
@@ -81,13 +83,13 @@ use crate::wallet::meta::{
     CachedTotals, SyncFailureStamp, SyncStamp, WalletIcon, WalletKind, WalletMeta,
 };
 use crate::wallet::policy::{
-    AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, Condition, LockState, PolicyBranch,
-    PolicyInput, PolicyKind, PolicySnapshot, RelativeLock, Remaining, TimeBasis, Timelock,
-    TimelockRef, address_snapshot, analyze,
+    AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, CoinStanding, CoinState, Condition,
+    LockState, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot, RelativeLock, Remaining,
+    TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
 };
 use crate::wallet::snapshot::{
-    AddressEntry, AddressList, AddressRow, BalanceSnapshot, Keychain, NewTx, SyncReport, TxDetail,
-    TxIo, TxStatus, TxSummary, UtxoInfo, WalletSnapshot,
+    AddressEntry, AddressList, AddressRow, BalanceSnapshot, Keychain, NewTx, SyncReport,
+    TotalBalance, TxDetail, TxIo, TxStatus, TxSummary, UtxoInfo, WalletSnapshot,
 };
 use crate::wallet::tx_extras::{self, OpReturnData, op_return_of};
 use crate::watch::{
@@ -308,7 +310,37 @@ fn fixtures() -> Vec<Fixture> {
     all.extend(prices());
     all.extend(live());
     all.extend(errors());
+    all.extend(diagnostics());
     all
+}
+
+/// What an app hands over for "Copy diagnostics", and the text it gets
+/// back, here one of a phone with no wallet: its lines are the core's
+/// to write, the apps only show and copy it.
+fn diagnostics() -> Vec<Fixture> {
+    use crate::diagnostic::{Diagnostic, DiagnosticContext};
+    let context = DiagnosticContext {
+        app_version: "0.1.1".to_owned(),
+        language: "en-US".to_owned(),
+    };
+    let text = [
+        "Gerfaut diagnostics",
+        "App: 0.1.1 (android)",
+        "Core: 0.1.1",
+        "System: Android 14 (API 34)",
+        "Architecture: aarch64",
+        "Language: en",
+        "Network: mainnet",
+        "Connection: public server",
+        "Tor: off, mode auto",
+        "Wallets: 0",
+        "Recent errors: none",
+    ]
+    .join("\n");
+    vec![
+        fixture("DiagnosticContext", vec![("context", context)]),
+        fixture("Diagnostic", vec![("no_wallet", Diagnostic { text })]),
+    ]
 }
 
 // --- public test material ----------------------------------------------
@@ -528,11 +560,25 @@ fn chain() -> Vec<Fixture> {
     }
 
     let backends = vec![
-        ("public_rotation", BackendConfig::Public { server: None }),
+        (
+            "public_rotation",
+            BackendConfig::Public {
+                server: None,
+                tor: false,
+            },
+        ),
+        (
+            "public_rotation_tor",
+            BackendConfig::Public {
+                server: None,
+                tor: true,
+            },
+        ),
         (
             "public_one",
             BackendConfig::Public {
                 server: Some(esplora.id.clone()),
+                tor: false,
             },
         ),
         (
@@ -660,6 +706,41 @@ fn chain() -> Vec<Fixture> {
         ),
     ];
 
+    let activities = vec![
+        ("off", TorActivity::Off),
+        ("standby", TorActivity::Standby),
+        (
+            "connecting_built_in",
+            TorActivity::Connecting { percent: Some(40) },
+        ),
+        ("connecting", TorActivity::Connecting { percent: None }),
+        (
+            "on_built_in",
+            TorActivity::On {
+                via: TorVia::Embedded,
+            },
+        ),
+        (
+            "on_system",
+            TorActivity::On {
+                via: TorVia::System,
+            },
+        ),
+        (
+            "failed",
+            TorActivity::Failed {
+                error: "no Tor proxy answers at 127.0.0.1:9050".to_owned(),
+            },
+        ),
+    ];
+    reaches_every("TorActivity", &activities, 5, |activity| match activity {
+        TorActivity::Off => 0,
+        TorActivity::Standby => 1,
+        TorActivity::Connecting { .. } => 2,
+        TorActivity::On { .. } => 3,
+        TorActivity::Failed { .. } => 4,
+    });
+
     let idle = TorStatus {
         mode: TorMode::Auto,
         socks_proxy: "127.0.0.1:9050".to_owned(),
@@ -748,6 +829,7 @@ fn chain() -> Vec<Fixture> {
                         tor: false,
                     },
                 ),
+                ("cancelled", BackendCheck::Cancelled),
             ],
         ),
         fixture("CertificateStatus", statuses),
@@ -862,6 +944,7 @@ fn chain() -> Vec<Fixture> {
                 ),
             ],
         ),
+        fixture("TorActivity", activities),
     ]
 }
 
@@ -1245,6 +1328,29 @@ fn wallet() -> Vec<Fixture> {
             "BalanceSnapshot",
             vec![("settled", balance()), ("pending", pending_balance())],
         ),
+        fixture(
+            "TotalBalance",
+            vec![
+                (
+                    "none",
+                    TotalBalance {
+                        network: Network::Mainnet,
+                        total_sats: 0,
+                        wallets: 0,
+                        unsynced: 0,
+                    },
+                ),
+                (
+                    "partly_synced",
+                    TotalBalance {
+                        network: Network::Signet,
+                        total_sats: 82_738_900,
+                        wallets: 4,
+                        unsynced: 1,
+                    },
+                ),
+            ],
+        ),
         fixture("TxStatus", statuses),
         fixture(
             "TxSummary",
@@ -1353,6 +1459,7 @@ fn wallet() -> Vec<Fixture> {
                         address: address(RECEIVE, 1),
                         used: false,
                         derivation: Some("m/84'/1'/0'/0/1".to_owned()),
+                        revealed: false,
                     },
                 ),
                 (
@@ -1362,6 +1469,7 @@ fn wallet() -> Vec<Fixture> {
                         address: MAINNET_ADDRESS.to_owned(),
                         used: true,
                         derivation: None,
+                        revealed: true,
                     },
                 ),
             ],
@@ -1764,6 +1872,33 @@ fn policy() -> Vec<Fixture> {
         .find(|branch| !branch.timelocks.is_empty())
         .expect("a branch with a lock")
         .clone();
+    let coin_states = vec![
+        ("unlocked", CoinState::Unlocked),
+        ("waiting", CoinState::Waiting),
+        ("locked", CoinState::Locked { until: blocks }),
+        ("locked_unknown", CoinState::Locked { until: unknown }),
+    ];
+    reaches_every("CoinState", &coin_states, 3, |state| match state {
+        CoinState::Unlocked => 0,
+        CoinState::Waiting => 1,
+        CoinState::Locked { .. } => 2,
+    });
+    let standing = |kind: fn(&CoinState) -> bool| -> CoinStanding {
+        with_timelock
+            .coins
+            .iter()
+            .find(|coin| kind(&coin.state))
+            .expect("a coin in that state")
+            .clone()
+    };
+    let standings = vec![
+        ("unlocked", standing(|state| *state == CoinState::Unlocked)),
+        ("waiting", standing(|state| *state == CoinState::Waiting)),
+        (
+            "locked",
+            standing(|state| matches!(state, CoinState::Locked { .. })),
+        ),
+    ];
 
     vec![
         variants(
@@ -1824,6 +1959,8 @@ fn policy() -> Vec<Fixture> {
             ],
         ),
         fixture("BranchState", branch_states),
+        fixture("CoinState", coin_states),
+        fixture("CoinStanding", standings),
         fixture(
             "PolicyBranch",
             vec![("primary", branch("b0")), ("recovery", with_timelock)],
@@ -1897,6 +2034,12 @@ fn files() -> Vec<Fixture> {
     let backend = BackupBackendPreview {
         network: Network::Mainnet,
         backend: "electrum.example.org".to_owned(),
+        cleartext: false,
+    };
+    let cleartext = BackupBackendPreview {
+        network: Network::Signet,
+        backend: "umbrel.local".to_owned(),
+        cleartext: true,
     };
 
     vec![
@@ -1937,7 +2080,13 @@ fn files() -> Vec<Fixture> {
                 ("refused", previews[2].clone()),
             ],
         ),
-        fixture("BackupBackendPreview", vec![("electrum", backend.clone())]),
+        fixture(
+            "BackupBackendPreview",
+            vec![
+                ("electrum", backend.clone()),
+                ("cleartext", cleartext.clone()),
+            ],
+        ),
         fixture(
             "BackupPreview",
             vec![
@@ -1947,8 +2096,9 @@ fn files() -> Vec<Fixture> {
                         created_at: NOW - 86_400,
                         wallets: previews.clone(),
                         has_settings: true,
-                        backends: vec![backend],
+                        backends: vec![backend, cleartext],
                         electrum_hosts: vec!["electrum.example.org:50002".to_owned()],
+                        gap_limit: Some(35),
                     },
                 ),
                 (
@@ -1959,6 +2109,7 @@ fn files() -> Vec<Fixture> {
                         has_settings: false,
                         backends: vec![],
                         electrum_hosts: vec![],
+                        gap_limit: None,
                     },
                 ),
             ],
@@ -2358,11 +2509,18 @@ fn settings() -> Vec<Fixture> {
                     own_node: true,
                 },
             ),
-            (Network::Signet, BackendConfig::Public { server: None }),
+            (
+                Network::Signet,
+                BackendConfig::Public {
+                    server: None,
+                    tor: false,
+                },
+            ),
             (
                 Network::Testnet4,
                 BackendConfig::Public {
                     server: Some("electrum:retired.example.org".to_owned()),
+                    tor: false,
                 },
             ),
         ]),
@@ -2546,6 +2704,52 @@ fn prices() -> Vec<Fixture> {
             rate: 92_034.25,
         },
     ];
+    let quote = PriceQuote {
+        rate: 92_034.25,
+        currency: FiatCurrency::Eur,
+        source: PriceSource::MempoolSpace,
+        at: NOW,
+    };
+    // A rate limit just met, quiet; then a source that has not
+    // answered for ten minutes, said.
+    let quiet = PriceTrouble {
+        kind: TroubleKind::RateLimited,
+        since: NOW + 60,
+        next_try: NOW + 180,
+        lasting: false,
+    };
+    let lasting = PriceTrouble {
+        kind: TroubleKind::Unreachable,
+        since: NOW + 60,
+        next_try: NOW + 900,
+        lasting: true,
+    };
+    let readings = vec![
+        (
+            "fresh",
+            PriceReading::Fresh {
+                quote: quote.clone(),
+            },
+        ),
+        (
+            "kept",
+            PriceReading::Kept {
+                quote,
+                trouble: quiet.clone(),
+            },
+        ),
+        (
+            "missing",
+            PriceReading::Missing {
+                trouble: lasting.clone(),
+            },
+        ),
+    ];
+    reaches_every("PriceReading", &readings, 3, |reading| match reading {
+        PriceReading::Fresh { .. } => 0,
+        PriceReading::Kept { .. } => 1,
+        PriceReading::Missing { .. } => 2,
+    });
 
     vec![
         variants(
@@ -2604,6 +2808,20 @@ fn prices() -> Vec<Fixture> {
                 ),
             ],
         ),
+        variants(
+            "TroubleKind",
+            every!(TroubleKind {
+                RateLimited,
+                Unreachable,
+                Refused,
+                Tor,
+            }),
+        ),
+        fixture(
+            "PriceTrouble",
+            vec![("quiet", quiet.clone()), ("lasting", lasting.clone())],
+        ),
+        fixture("PriceReading", readings),
         variants(
             "PriceRange",
             every!(PriceRange {

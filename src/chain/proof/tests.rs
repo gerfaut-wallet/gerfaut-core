@@ -901,7 +901,13 @@ fn a_coinbase_proves_the_height_of_its_block() {
     let longer = ScriptBuf::from_bytes(vec![0x04, 0x10, 0xcd, 0x0e, 0x00]);
     assert_eq!(alone(&coinbase_with(longer), 970_000), Proof::False);
     let exact = ScriptBuf::from_bytes(vec![0x03, 0x10, 0xcd, 0x0e]);
-    assert_eq!(alone(&coinbase_with(exact), 970_000), Proof::Holds);
+    assert_eq!(alone(&coinbase_with(exact.clone()), 970_000), Proof::Holds);
+    // The same coinbase paying an empty script: 64 bytes, the size of
+    // two hashes, read as a pair of them as much as a transaction.
+    let mut paired = coinbase_with(exact);
+    paired.output[0].script_pubkey = ScriptBuf::new();
+    assert_eq!(paired.base_size(), 64);
+    assert_eq!(alone(&paired, 970_000), Proof::Unsure);
 }
 
 /// A checkpoint's height is known with no request, and so is one this
@@ -1215,6 +1221,85 @@ mod servers {
                 .iter()
                 .any(|(seen, _)| *seen == txid)
         );
+    }
+
+    /// The same with headers: a server that answers them out of order and
+    /// refuses one of a batch leaves only that confirmation unsure.
+    #[tokio::test]
+    async fn a_header_refused_out_of_order_leaves_only_its_confirmation_unsure() {
+        let payments: Vec<(Transaction, Transaction)> = (1..=2u8)
+            .map(|n| {
+                let parent = transaction(&[nowhere(n, 0)], &[(&script(9), 60_000)]);
+                let payment = transaction(
+                    &[OutPoint::new(parent.compute_txid(), 0)],
+                    &[(&ours(), 50_000)],
+                );
+                (parent, payment)
+            })
+            .collect();
+        let txids: Vec<Txid> = payments.iter().map(|(_, tx)| tx.compute_txid()).collect();
+        for refused in 0..2u32 {
+            let server = signet().await;
+            for (parent, payment) in &payments {
+                server.add_tx(parent);
+                server.add_tx(payment);
+            }
+            server.set_history(&ours(), &[(txids[0], 90), (txids[1], 91)]);
+            {
+                let mut state = server.state.lock().unwrap();
+                state.out_of_order = Some("blockchain.block.header");
+                state.refused_headers.insert(90 + refused);
+            }
+            let synced = electrum_sync(&server, Network::Signet).await.unwrap();
+            let proven: Vec<Txid> = anchored(&synced).iter().map(|(txid, ..)| *txid).collect();
+            let kept = 1 - refused as usize;
+            assert_eq!(proven, [txids[kept]], "header {} refused", 90 + refused);
+        }
+    }
+
+    /// A server that answers merkle branches out of order and refuses one
+    /// of a batch: the refusal is met as one, each branch is asked alone,
+    /// and only the refused confirmation is left unsure. Each of the two
+    /// is refused in turn, so that, whatever order the batch asks them
+    /// in, the refusal of the one asked second, which arrives before the
+    /// answer the client waits for and reaches it as `null`, is tried.
+    #[tokio::test]
+    async fn a_branch_refused_out_of_order_leaves_only_its_confirmation_unsure() {
+        let payments: Vec<(Transaction, Transaction)> = (1..=2u8)
+            .map(|n| {
+                let parent = transaction(&[nowhere(n, 0)], &[(&script(9), 60_000)]);
+                let payment = transaction(
+                    &[OutPoint::new(parent.compute_txid(), 0)],
+                    &[(&ours(), 50_000)],
+                );
+                (parent, payment)
+            })
+            .collect();
+        let txids: Vec<Txid> = payments.iter().map(|(_, tx)| tx.compute_txid()).collect();
+        for refused in 0..2 {
+            let server = signet().await;
+            for (parent, payment) in &payments {
+                server.add_tx(parent);
+                server.add_tx(payment);
+            }
+            server.set_history(&ours(), &[(txids[0], 90), (txids[1], 91)]);
+            {
+                let mut state = server.state.lock().unwrap();
+                state.out_of_order = Some("blockchain.transaction.get_merkle");
+                state.refused_branches.insert(txids[refused]);
+            }
+            let synced = electrum_sync(&server, Network::Signet).await.unwrap();
+            let proven: Vec<Txid> = anchored(&synced).iter().map(|(txid, ..)| *txid).collect();
+            assert_eq!(proven, [txids[1 - refused]], "branch {refused} refused");
+            assert!(
+                synced
+                    .update
+                    .tx_update
+                    .seen_ats
+                    .iter()
+                    .any(|(seen, _)| *seen == txids[refused])
+            );
+        }
     }
 
     /// A confirmation claimed above the tip the server gave: a few blocks
@@ -1543,6 +1628,133 @@ mod servers {
                 );
             }
         }
+    }
+
+    /// The real block 1 of mainnet, mined.
+    const BLOCK_1: &str = "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e36299";
+
+    /// A mainnet wallet whose block 1, which holds no confirmation, is
+    /// none of the chain's, and whose tip is `top` when there is one.
+    fn with_a_block_1_of_its_own(top: Option<u32>) -> Plan {
+        let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
+        let ours = |height, byte| BlockId {
+            height,
+            hash: BlockHash::from_byte_array([byte; 32]),
+        };
+        let tip = CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        })
+        .extend(std::iter::once(ours(1, 0x11)).chain(top.map(|top| ours(top, 0x22))))
+        .unwrap();
+        Plan {
+            tip,
+            ..plan(Network::Mainnet)
+        }
+    }
+
+    /// An Electrum server that replaces a block of the wallet below its
+    /// latest blocks, one that holds no confirmation, is refused when its
+    /// header there carries no work, the server at the wallet's tip or a
+    /// few blocks behind it; with the real block, mined, the wallet takes
+    /// it, as in any reorganisation.
+    #[tokio::test]
+    async fn an_electrum_block_replaced_below_the_latest_carries_its_work() {
+        let real = header(BLOCK_1);
+        for top in [None, Some(963_650)] {
+            for mined in [false, true] {
+                let server = mainnet().await;
+                if mined {
+                    server.state.lock().unwrap().served.insert(1, real);
+                }
+                let target = Target::new(format!("tcp://{}", server.address), None);
+                let plan = with_a_block_1_of_its_own(top);
+                let synced =
+                    crate::chain::electrum::sync(&target, plan, None, Duration::from_secs(30))
+                        .await;
+                if mined {
+                    let synced = synced.unwrap();
+                    if top.is_none() {
+                        let chain = synced.update.chain.unwrap();
+                        assert_eq!(chain.get(1).unwrap().hash(), real.block_hash());
+                    }
+                } else {
+                    let refused = refusal(synced);
+                    assert!(
+                        refused.contains(crate::chain::UNWORKED_BLOCK),
+                        "{top:?}: {refused}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An Esplora server that replaces a block of the wallet below its
+    /// latest blocks, one that holds no confirmation, is refused when the
+    /// header of the block it names there carries no work; with the real
+    /// block, mined, the wallet takes it, as in any reorganisation.
+    #[tokio::test]
+    async fn an_esplora_block_replaced_below_the_latest_carries_its_work() {
+        let real = header(BLOCK_1);
+        for mined in [false, true] {
+            let server = mainnet_mempool(10).await;
+            if mined {
+                server.state.lock().unwrap().served.insert(1, real);
+            }
+            let synced = esplora_sync(&server, with_a_block_1_of_its_own(None)).await;
+            if mined {
+                let chain = synced.unwrap().update.chain.unwrap();
+                assert_eq!(chain.get(1).unwrap().hash(), real.block_hash());
+            } else {
+                let refused = refusal(synced);
+                assert!(refused.contains(crate::chain::UNWORKED_BLOCK), "{refused}");
+            }
+        }
+    }
+
+    /// A block an Esplora server named a request before and no longer
+    /// has, its header gone with a reorganisation between the two, fails
+    /// the attempt as a chain that moved: an honest server is not taken
+    /// for one that forges blocks.
+    #[tokio::test]
+    async fn an_esplora_block_gone_before_its_header_is_read_is_no_forgery() {
+        let server = mainnet_mempool(10).await;
+        server
+            .state
+            .lock()
+            .unwrap()
+            .height_hashes
+            .insert(1, "33".repeat(32));
+        let refused = refusal(esplora_sync(&server, with_a_block_1_of_its_own(None)).await);
+        assert!(refused.contains(crate::chain::CHAIN_MOVED), "{refused}");
+        assert!(!refused.contains(crate::chain::UNWORKED_BLOCK), "{refused}");
+    }
+
+    /// On signet, whose blocks prove no work, the block an Esplora server
+    /// names below its latest blocks is taken without reading its header:
+    /// that request would prove nothing.
+    #[tokio::test]
+    async fn an_esplora_block_replaced_where_work_proves_nothing_reads_no_header() {
+        let server = mempool(Network::Signet).await;
+        list(&server, Vec::new());
+        let theirs = FakeMempool::header_at_height(&server.state.lock().unwrap(), 1).block_hash();
+        let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Signet.to_bitcoin());
+        let tip = CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        })
+        .extend([BlockId {
+            height: 1,
+            hash: BlockHash::from_byte_array([0x11; 32]),
+        }])
+        .unwrap();
+        let plan = Plan {
+            tip,
+            ..address_plan(Network::Signet, Held::default())
+        };
+        let synced = esplora_sync(&server, plan).await.unwrap();
+        assert_eq!(synced.update.chain.unwrap().get(1).unwrap().hash(), theirs);
+        assert_eq!(asked(&server, &format!("/block/{theirs}/header")), 0);
     }
 
     /// The tests that count what proving block 702,861 costs, one at a
@@ -2695,6 +2907,179 @@ mod servers {
                 "{refused}"
             );
         }
+    }
+
+    /// A transaction of someone else's, confirmed, that pays 40,000 sats
+    /// to another script and spends a coin said to be one million sats on
+    /// `said`, paid by a transaction no history lists: what the coin is
+    /// does not count in the txid.
+    fn spending_unlisted(said: &str) -> serde_json::Value {
+        let mut tx = crate::testkit::esplora_payment_to(&script(9), 0x7a, 0x7b, 40_000, true);
+        let txid = page_tx(&tx);
+        tx["vin"][0]["prevout"] = serde_json::json!({ "scriptpubkey": said, "value": 1_000_000 });
+        assert_eq!(page_tx(&tx), txid);
+        tx
+    }
+
+    /// Serves `listed` raw, though no history lists it.
+    fn serve_raw(server: &FakeMempool, listed: &serde_json::Value) {
+        let tx: crate::chain::esplora::page::PageTx =
+            serde_json::from_value(listed.clone()).unwrap();
+        let raw = bdk_wallet::bitcoin::consensus::encode::serialize(&tx.to_tx());
+        server
+            .state
+            .lock()
+            .unwrap()
+            .raw
+            .insert(page_tx(listed).to_string(), raw);
+    }
+
+    /// A coin a descriptor wallet's sync is told is the wallet's counts
+    /// only as the transaction that paid it pays it: one that no history
+    /// lists is asked for, and a server that does not have it refuses the
+    /// sync, on a script the sync read or one the wallet looks ahead to.
+    /// An honest server that lists the spend alone has its payer asked
+    /// for, once, and what the wallet sent is what that payer paid; one
+    /// that lists both is asked for nothing more.
+    #[tokio::test]
+    async fn a_coin_of_the_wallet_s_is_what_the_transaction_that_paid_it_pays() {
+        let ours = ADDRESS_SCRIPT;
+        let server = mempool(Network::Signet).await;
+        list(&server, vec![spending_unlisted(ours)]);
+        let refused =
+            refusal(esplora_sync(&server, address_plan(Network::Signet, Held::default())).await);
+        assert!(
+            refused.is_false_proof() && refused.contains(COIN_NOT_PAID),
+            "{refused}"
+        );
+        // A script past the ones walked, that the wallet looks ahead to.
+        let ahead = script(4);
+        list(&server, vec![spending_unlisted(&ahead)]);
+        let held = Held {
+            ours: [ScriptBuf::from_hex(&ahead).unwrap()].into(),
+            ..Held::default()
+        };
+        let refused = refusal(esplora_sync(&server, address_plan(Network::Signet, held)).await);
+        assert!(
+            refused.is_false_proof() && refused.contains(COIN_NOT_PAID),
+            "{refused}"
+        );
+        // Someone else's coin is the server's word still.
+        list(&server, vec![spending_unlisted(&script(5))]);
+        esplora_sync(&server, address_plan(Network::Signet, Held::default()))
+            .await
+            .unwrap();
+        assert_eq!(asked(&server, "/raw"), 2);
+
+        let server = mempool(Network::Signet).await;
+        let parent = esplora_payment(0x51, 0x61, 50_000, true);
+        let child = spending(0x51, 50_000, ours);
+        list(&server, vec![child.clone(), parent.clone()]);
+        esplora_sync(&server, address_plan(Network::Signet, Held::default()))
+            .await
+            .unwrap();
+        assert_eq!(asked(&server, "/raw"), 0, "both listed: nothing more asked");
+        list(&server, vec![child.clone()]);
+        serve_raw(&server, &parent);
+        let synced = esplora_sync(&server, address_plan(Network::Signet, Held::default()))
+            .await
+            .unwrap();
+        assert_eq!(asked(&server, "/raw"), 1);
+        let mut wallet = bdk_wallet::Wallet::create_single(
+            "wpkh(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)",
+        )
+        .network(Network::Signet.to_bitcoin())
+        .create_wallet_no_persist()
+        .unwrap();
+        wallet.apply_update(synced.update).unwrap();
+        let spend = wallet
+            .get_tx(page_tx(&child))
+            .expect("the spend is the wallet's")
+            .tx_node
+            .tx;
+        assert_eq!(
+            wallet.sent_and_received(&spend),
+            (
+                bdk_wallet::bitcoin::Amount::from_sat(50_000),
+                bdk_wallet::bitcoin::Amount::from_sat(40_000)
+            )
+        );
+    }
+
+    /// The same for a watched address, as it is read and as older
+    /// transactions are loaded: a coin said to be the address's whose
+    /// transaction the round does not hold is asked for, refused when the
+    /// server does not have it, read from it when it does; a round that
+    /// lists that transaction asks for nothing more.
+    #[tokio::test]
+    async fn a_coin_of_the_address_is_what_the_transaction_that_paid_it_pays() {
+        let ours = ADDRESS_SCRIPT;
+        let server = mempool(Network::Signet).await;
+        server.state.lock().unwrap().address_txs = vec![spending_unlisted(ours)];
+        let refused = esplora_address(&server, Network::Signet).await.unwrap_err();
+        assert!(
+            refused.is_false_proof() && refused.contains(COIN_NOT_PAID),
+            "{refused}"
+        );
+        // Older transactions, past the one the list ends at.
+        let newest = esplora_payment(0x54, 0x64, 30_000, true);
+        server.state.lock().unwrap().address_txs = vec![newest.clone(), spending_unlisted(ours)];
+        let refused = crate::chain::esplora::fetch_address_history(
+            &esplora(&server),
+            SIGNET_ADDRESS,
+            Network::Signet,
+            &page_tx(&newest).to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.is_false_proof() && refused.contains(COIN_NOT_PAID),
+            "{refused}"
+        );
+
+        let server = mempool(Network::Signet).await;
+        let parent = esplora_payment(0x53, 0x63, 50_000, true);
+        let child = spending(0x53, 50_000, ours);
+        server.state.lock().unwrap().address_txs = vec![child.clone(), parent.clone()];
+        esplora_address(&server, Network::Signet).await.unwrap();
+        assert_eq!(asked(&server, "/raw"), 0, "both listed: nothing more asked");
+        server.state.lock().unwrap().address_txs = vec![child.clone()];
+        serve_raw(&server, &parent);
+        let state = esplora_address(&server, Network::Signet).await.unwrap();
+        assert_eq!(asked(&server, "/raw"), 1);
+        assert_eq!(
+            (state.txs[0].net_sats, state.txs[0].fee_sats),
+            (-10_000, Some(10_000))
+        );
+        // Held as it was read, it is not asked for again.
+        let held = state.txs.clone();
+        crate::chain::esplora::fetch_address_state(
+            &esplora(&server),
+            SIGNET_ADDRESS,
+            Network::Signet,
+            &held,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked(&server, "/raw"), 1);
+        // The same coin, held as the address's, said to be someone else's:
+        // read from the transaction that paid it, which says otherwise.
+        let mut renamed = child.clone();
+        renamed["vin"][0]["prevout"]["scriptpubkey"] = serde_json::json!(script(9));
+        server.state.lock().unwrap().address_txs = vec![renamed];
+        let refused = crate::chain::esplora::fetch_address_state(
+            &esplora(&server),
+            SIGNET_ADDRESS,
+            Network::Signet,
+            &held,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.is_false_proof() && refused.contains(COIN_NOT_PAID),
+            "{refused}"
+        );
+        assert_eq!(asked(&server, "/raw"), 2);
     }
 
     /// The txid of a transaction as Esplora lists it.

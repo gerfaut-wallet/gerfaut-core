@@ -101,6 +101,3 @@ unknown-git = "deny"
 # A git dependency has to name a commit, never a branch or a tag.
 required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The fork of saturating-time that the [patch.crates-io] section of
-# Cargo.toml pins.
-allow-git = ["https://github.com/gerfaut-wallet/saturating-time"]

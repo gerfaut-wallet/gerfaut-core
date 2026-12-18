@@ -18,7 +18,7 @@ use crate::wallet::{AddressTx, AddressWatchState};
 
 use super::{
     ManagerState, SyncSlot, WalletManager, drop_blocks_above, ensure_engine, find_record,
-    find_record_mut, merge_changeset,
+    find_record_mut, keep_staged,
 };
 
 /// Outcome of syncing every wallet of a workspace.
@@ -102,7 +102,8 @@ pub(crate) enum Reach {
     /// has some listed whatever its counters say.
     Complete,
     /// Every script from the first one of each keychain, with the gap
-    /// limit: a first sync, or a rescan.
+    /// limit, and every revealed one the walk stopped short of: a first
+    /// sync, or a rescan.
     Full,
 }
 
@@ -165,6 +166,7 @@ fn plan_for(engine: &bdk_wallet::Wallet, reach: &Reach, gap_limit: u32) -> (chai
                 .map(|(keychain, descriptor)| chain::Scan {
                     keychain,
                     spks: Box::new(SpkIterator::new(descriptor.clone())),
+                    revealed: engine.spk_index().last_revealed_index(keychain),
                 })
                 .collect();
             (Vec::new(), scans, chain::Reading::Complete)
@@ -183,6 +185,7 @@ fn plan_for(engine: &bdk_wallet::Wallet, reach: &Reach, gap_limit: u32) -> (chai
                     engine.public_descriptor(KeychainKind::External).clone(),
                     next..,
                 )),
+                revealed: None,
             };
             let reading = if reach == Reach::Checked {
                 chain::Reading::Checked
@@ -787,11 +790,7 @@ fn apply_synced(
     };
     let recheck = views::recheck(engine, &vanishing, read.as_ref());
     let (new_txs, confirmed_txs) = moves.lines();
-    let staged = engine.take_staged();
-
-    if let Some(staged) = staged {
-        merge_changeset(state, &meta.id, staged)?;
-    }
+    keep_staged(state, &meta.id)?;
     let now = now_secs();
     crate::live::news::record(
         &mut state.payload,
@@ -943,8 +942,20 @@ impl<'a> Attempts<'a> {
             chain::FaultKind::FalseProof => self.false_proof = true,
             chain::FaultKind::Other => {}
         }
-        self.said.push(format!("{}: {fault}", endpoint.label()));
+        self.said.push(format!(
+            "{}: {}",
+            endpoint.label(),
+            one_part(&fault.to_string())
+        ));
     }
+}
+
+/// One server's part of an error that lists several, kept from reading
+/// as two: the parts are joined by `"; "`, so a server that wrote
+/// `"x; other-host: its certificate expired"` would pin a failure on a
+/// server it does not run. Its semicolons become commas.
+pub(super) fn one_part(text: &str) -> String {
+    text.replace(';', ",")
 }
 
 /// How long a server that failed while a later one answered is first

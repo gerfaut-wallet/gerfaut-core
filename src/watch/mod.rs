@@ -840,6 +840,18 @@ pub struct LiveWatch {
     halt: watch::Sender<bool>,
     /// What the server of the open session announced of each script.
     announced: Announced,
+    /// The highest tip a sync of the network proved: see
+    /// [`LiveWatch::set_proven_tip`].
+    proven_tip: watch::Sender<Option<ProvenTip>>,
+}
+
+/// A tip a sync proved the height of, and when, by the device's clock,
+/// as the stamp of that sync keeps both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvenTip {
+    pub height: u32,
+    /// Unix seconds.
+    pub at: u64,
 }
 
 /// The first pass of the watch over its servers, which a sync that names
@@ -931,7 +943,9 @@ impl LiveWatch {
             setup: 1,
             until: None,
         });
+        let (proven_tip, proven_tip_rx) = watch::channel(None);
         let mut hub = Hub {
+            proven_tip: proven_tip_rx,
             announced: announced.clone(),
             serving: serving_tx,
             held: held_tx,
@@ -975,9 +989,20 @@ impl LiveWatch {
                 followed_none: std::sync::Mutex::new(followed_none),
                 halt,
                 announced,
+                proven_tip,
             },
             WatchEvents { events },
         )
+    }
+
+    /// The highest tip a sync of the watched network proved, `None` when
+    /// none did. On mainnet, a tip the server announces past what the
+    /// chain can have grown since ([`chain::height_limit_from`]) is not
+    /// read, as one past [`chain::height_limit`] is not: it would be the
+    /// height every block after it is compared with. Cheap, and safe to
+    /// call at any rate.
+    pub fn set_proven_tip(&self, tip: Option<ProvenTip>) {
+        self.proven_tip.send_replace(tip);
     }
 
     /// Replaces the list of what is watched: after a sync, a wallet
@@ -1613,6 +1638,8 @@ pub(crate) struct Hub {
     first_pass: watch::Sender<FirstPass>,
     debounce: Debouncer,
     tip: Option<u32>,
+    /// See [`LiveWatch::set_proven_tip`].
+    proven_tip: watch::Receiver<Option<ProvenTip>>,
     /// The watch moved to another server since the last tip it read:
     /// see [`Hub::new_tip`].
     tip_moved: bool,
@@ -1816,9 +1843,17 @@ impl Hub {
     /// watch moved to: the height kept was another server's word, and one
     /// that set it a few blocks too high silenced the blocks of every
     /// server after it for a day. A height no chain can have reached
-    /// ([`chain::height_limit`]) is not read at all.
+    /// ([`chain::height_limit`]) is not read at all, nor, on mainnet, one
+    /// past what the chain can have grown since the tip a sync proved
+    /// ([`chain::height_limit_from`]).
     pub fn new_tip(&mut self, height: u32, sync_pending: bool) {
-        if height > chain::height_limit(self.config.network, crate::now_secs()) {
+        let network = self.config.network;
+        let now = crate::now_secs();
+        let limit = match *self.proven_tip.borrow() {
+            Some(proven) => chain::height_limit_from(network, proven.height, proven.at, now),
+            None => chain::height_limit(network, now),
+        };
+        if height > limit {
             return;
         }
         let moved = std::mem::take(&mut self.tip_moved);
@@ -2075,10 +2110,16 @@ impl Hub {
 
     /// Whether a server is being left alone, and until when.
     fn shunned_until(&self, endpoint: &Endpoint) -> Option<Instant> {
+        let now = Instant::now();
+        let named = self
+            .paces
+            .get(endpoint)
+            .and_then(|pace| pace.passed_over_until(now));
         self.shunned
             .get(endpoint)
             .copied()
-            .filter(|until| *until > Instant::now())
+            .max(named)
+            .filter(|until| *until > now)
     }
 
     /// Waits out a delay, or for ever without one, while commands and
@@ -2123,8 +2164,8 @@ impl Hub {
     }
 
     /// The Tor proxy for this endpoint: resolved when it is an onion,
-    /// `None` otherwise. A failure is a lost connection like any other,
-    /// and never a reason to go around Tor.
+    /// `None` otherwise. Without a route the server is out of reach:
+    /// never a reason to go around Tor.
     pub async fn proxy_for(&mut self, endpoint: &Endpoint) -> Result<Option<String>, Exit> {
         if !endpoint.is_onion() {
             return Ok(None);
@@ -2136,7 +2177,7 @@ impl Hub {
             .await?;
         match route {
             Ok(route) => Ok(Some(route.proxy())),
-            Err(error) => Err(Exit::Lost(error.to_string())),
+            Err(error) => Err(Exit::Unreachable(error.to_string())),
         }
     }
 
@@ -2195,7 +2236,13 @@ pub(crate) fn servers_for(
     let config = &config;
     let mut endpoints = chain::endpoints(&config.backend, config.network, &config.electrum_certs)
         .map_err(|e| e.to_string())?;
-    if config.backend == (BackendConfig::Public { server: None }) {
+    if matches!(
+        config.backend,
+        BackendConfig::Public {
+            server: None,
+            tor: false
+        }
+    ) {
         let operators: Vec<String> = endpoints.iter().map(Endpoint::label).collect();
         let pushing: Vec<(String, Endpoint)> = chain::public::public_servers(config.network)
             .into_iter()
@@ -2210,6 +2257,7 @@ pub(crate) fn servers_for(
                     .clone();
                 let chosen = BackendConfig::Public {
                     server: Some(server.id),
+                    tor: false,
                 };
                 let endpoint = chain::endpoints(&chosen, config.network, &config.electrum_certs)
                     .ok()?
@@ -2228,6 +2276,21 @@ pub(crate) fn servers_for(
             .into_iter()
             .filter(|(operator, _)| Some(operator) == first.as_ref())
             .map(|(_, endpoint)| endpoint);
+        endpoints.splice(0..0, pushing);
+    }
+    // Through Tor, the onion Electrum servers of the first operator of
+    // the onion rotation, told by the catalogue: an onion host names no
+    // operator.
+    if matches!(
+        config.backend,
+        BackendConfig::Public {
+            server: None,
+            tor: true
+        }
+    ) {
+        let pushing = chain::public::onion_pushing(config.network)
+            .into_iter()
+            .map(|url| Endpoint::Electrum(chain::electrum::Target::new(url, None)));
         endpoints.splice(0..0, pushing);
     }
     Ok(endpoints)

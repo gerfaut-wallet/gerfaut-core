@@ -161,6 +161,13 @@ pub(crate) fn has_proof_of_work(network: Network, height: u32, header: &Header) 
     target <= easiest && target.is_met_by(header.block_hash())
 }
 
+/// Whether the work of a header at `height` proves anything on
+/// `network`: where it does not, [`has_proof_of_work`] passes any
+/// header, and reading one only to check it is a request for nothing.
+pub(crate) fn work_proves(network: Network, height: u32) -> bool {
+    easiest_target(network, height).is_some()
+}
+
 /// Whether a header at `height` costs about the work of today's chain
 /// to forge: on mainnet, from the last period with a checkpoint on,
 /// where it carries the target of one of the latest periods of the

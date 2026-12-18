@@ -1,0 +1,20 @@
+{
+  "unlocked": {"kind": "unlocked"},
+  "waiting": {"kind": "waiting"},
+  "locked": {
+    "kind": "locked",
+    "until": {
+      "remaining_blocks": 4320,
+      "remaining_seconds": 2592000,
+      "unlocks_at_unix": 1752592000
+    }
+  },
+  "locked_unknown": {
+    "kind": "locked",
+    "until": {
+      "remaining_blocks": null,
+      "remaining_seconds": null,
+      "unlocks_at_unix": null
+    }
+  }
+}

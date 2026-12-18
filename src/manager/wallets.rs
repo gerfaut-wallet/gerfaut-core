@@ -1,6 +1,8 @@
 //! The wallets: adding, naming, ordering and removing them, and what
 //! the screens read of each one.
 
+use std::collections::HashMap;
+
 use bdk_wallet::bitcoin::address::NetworkUnchecked;
 use bdk_wallet::bitcoin::consensus::encode;
 use bdk_wallet::bitcoin::{Address, OutPoint, Transaction, Txid};
@@ -13,14 +15,17 @@ use crate::input::{ParsedInput, ParsedPayload};
 use crate::network::Network;
 use crate::now_secs;
 use crate::store::WalletRecord;
+use crate::wallet::AddressUtxo;
 use crate::wallet::meta::{WalletIcon, WalletKind, WalletMeta};
 use crate::wallet::policy::{self, PolicySnapshot};
-use crate::wallet::snapshot::{AddressEntry, AddressList, TxDetail, UtxoInfo, WalletSnapshot};
+use crate::wallet::snapshot::{
+    AddressEntry, AddressList, TotalBalance, TxDetail, UtxoInfo, WalletSnapshot,
+};
 use crate::wallet::views;
 
 use super::{
     WalletManager, build_record, ensure_engine, find_record, find_record_mut, find_watched,
-    fresh_meta, merge_changeset,
+    fresh_meta, keep_staged,
 };
 
 impl WalletManager {
@@ -51,13 +56,7 @@ impl WalletManager {
             if !parsed.networks.contains(&network) {
                 return Err(super::network_mismatch(network, &parsed.networks));
             }
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(CoreError::InvalidInput {
-                    kind: "wallet name",
-                    detail: "a wallet needs a name".to_owned(),
-                });
-            }
+            let name = clean_name(name)?;
 
             let kind = match &parsed.payload {
                 ParsedPayload::Descriptors {
@@ -96,13 +95,7 @@ impl WalletManager {
     }
 
     pub async fn rename_wallet(&self, id: &str, name: &str) -> CoreResult<()> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(CoreError::InvalidInput {
-                kind: "wallet name",
-                detail: "a wallet needs a name".to_owned(),
-            });
-        }
+        let name = clean_name(name)?;
         self.state.lock().await.commit(|payload| {
             find_record_mut(payload, id)?.meta.name = name.to_owned();
             Ok(())
@@ -255,6 +248,73 @@ impl WalletManager {
         }
     }
 
+    /// What the wallets of `network` hold together, each coin counted
+    /// once however many of them watch it (see [`TotalBalance`]).
+    pub async fn total_balance(&self, network: Network) -> CoreResult<TotalBalance> {
+        let mut state = self.state.lock().await;
+        let records: Vec<(String, bool, Option<Vec<AddressUtxo>>)> = state
+            .payload
+            .wallets
+            .iter()
+            .filter(|record| record.meta.network == network)
+            .map(|record| {
+                let coins = match record.meta.kind {
+                    WalletKind::Descriptors { .. } => None,
+                    WalletKind::SingleAddress { .. } => Some(
+                        record
+                            .address_state
+                            .as_ref()
+                            .map(|watch| watch.utxos.clone())
+                            .unwrap_or_default(),
+                    ),
+                };
+                (
+                    record.meta.id.clone(),
+                    record.meta.last_sync.is_some(),
+                    coins,
+                )
+            })
+            .collect();
+        let mut coins: HashMap<(String, u32), u64> = HashMap::new();
+        let mut unsynced = 0u32;
+        for (id, synced, address_coins) in &records {
+            if !synced {
+                unsynced += 1;
+                continue;
+            }
+            // A coin both kinds hold keeps the engine's value, whatever the
+            // order of the wallets: the engine read it from a transaction,
+            // a watched address takes the server's word for it.
+            match address_coins {
+                Some(address_coins) => {
+                    for coin in address_coins {
+                        coins
+                            .entry((coin.txid.clone(), coin.vout))
+                            .or_insert(coin.value_sats);
+                    }
+                }
+                None => {
+                    for output in ensure_engine(&mut state, id)?.list_unspent() {
+                        coins.insert(
+                            (output.outpoint.txid.to_string(), output.outpoint.vout),
+                            output.txout.value.to_sat(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(TotalBalance {
+            network,
+            // An address's coins are the server's word: a sum past what
+            // any coin can hold stops at the ceiling, as a balance does.
+            total_sats: coins
+                .values()
+                .fold(0u64, |total, value| total.saturating_add(*value)),
+            wallets: u32::try_from(records.len()).unwrap_or(u32::MAX),
+            unsynced,
+        })
+    }
+
     pub async fn tx_detail(&self, id: &str, txid: &str) -> CoreResult<TxDetail> {
         let mut state = self.state.lock().await;
         let record = find_record(&state.payload, id)?.clone();
@@ -337,24 +397,34 @@ impl WalletManager {
                 let engine = ensure_engine(&mut state, id)?;
                 let entries = views::receive_addresses(engine, lookahead);
                 // Revealing may stage a change set; persist it.
-                let staged = engine.take_staged();
-                if let Some(staged) = staged {
-                    merge_changeset(&mut state, id, staged)?;
+                if keep_staged(&mut state, id)? {
                     let state = &mut *state;
                     state.vault.save(&state.payload)?;
                 }
                 Ok(entries)
             }
-            WalletKind::SingleAddress { address } => Ok(vec![AddressEntry {
-                index: 0,
-                address: address.clone(),
-                used: record
-                    .address_state
-                    .as_ref()
-                    .is_some_and(|s| !s.txs.is_empty()),
-                derivation: None,
-            }]),
+            WalletKind::SingleAddress { address } => {
+                Ok(vec![single_address_entry(&record, address)])
+            }
         }
+    }
+
+    /// Keeps every receive address up to `index` revealed: the receive
+    /// page shows it, so it counts as handed out, a sync watches it, and
+    /// "New address" never offers it again. A single-address wallet has
+    /// nothing to reveal.
+    pub async fn reveal_receive_address(&self, id: &str, index: u32) -> CoreResult<()> {
+        let mut state = self.state.lock().await;
+        let record = find_record(&state.payload, id)?.clone();
+        if let WalletKind::Descriptors { .. } = &record.meta.kind {
+            let engine = ensure_engine(&mut state, id)?;
+            views::reveal_receive_address(engine, index)?;
+            if keep_staged(&mut state, id)? {
+                let state = &mut *state;
+                state.vault.save(&state.payload)?;
+            }
+        }
+        Ok(())
     }
 
     /// Revealed addresses of a wallet, by keychain, with usage and the
@@ -365,15 +435,7 @@ impl WalletManager {
         match &record.meta.kind {
             WalletKind::Descriptors { .. } => {
                 let engine = ensure_engine(&mut state, id)?;
-                let list = views::address_list(engine);
-                // Revealing may stage a change set; persist it.
-                let staged = engine.take_staged();
-                if let Some(staged) = staged {
-                    merge_changeset(&mut state, id, staged)?;
-                    let state = &mut *state;
-                    state.vault.save(&state.payload)?;
-                }
-                Ok(list)
+                Ok(views::address_list(engine))
             }
             WalletKind::SingleAddress { address } => {
                 let (used, balance_sats) = record
@@ -404,6 +466,21 @@ impl WalletManager {
     ) -> CoreResult<ExportResult> {
         let snapshot = self.wallet_snapshot(id).await?;
         Ok(crate::export::transactions_csv(&snapshot.txs, options))
+    }
+}
+
+/// The one address of a single-address wallet, as the receive page
+/// lists it: given out from the start.
+fn single_address_entry(record: &WalletRecord, address: &str) -> AddressEntry {
+    AddressEntry {
+        index: 0,
+        address: address.to_owned(),
+        used: record
+            .address_state
+            .as_ref()
+            .is_some_and(|s| !s.txs.is_empty()),
+        derivation: None,
+        revealed: true,
     }
 }
 
@@ -574,6 +651,34 @@ fn without(value: &str, named: &dyn Fn(&str) -> bool) -> Option<String> {
         }
         Err(_) => None,
     }
+}
+
+/// Characters a wallet's name keeps at most.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// The name a wallet is kept under: the one given, without the spaces
+/// around it, cut after [`MAX_NAME_CHARS`] characters. A longer name is
+/// shortened rather than refused, so that a backup restores whatever
+/// names it holds.
+pub(super) fn bounded_name(name: &str) -> &str {
+    let name = name.trim();
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((cut, _)) => name[..cut].trim_end(),
+        None => name,
+    }
+}
+
+/// [`bounded_name`], which a wallet needs, whether it is added, renamed
+/// or restored.
+pub(super) fn clean_name(name: &str) -> CoreResult<&str> {
+    let name = bounded_name(name);
+    if name.is_empty() {
+        return Err(CoreError::InvalidInput {
+            kind: "wallet name",
+            detail: "a wallet needs a name".to_owned(),
+        });
+    }
+    Ok(name)
 }
 
 #[cfg(test)]

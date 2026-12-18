@@ -1294,7 +1294,13 @@ async fn rotating(
     let stand_in = crate::chain::public::stand_in(urls, &[]);
     let manager = manager(dir).await;
     manager
-        .set_backend(Network::Regtest, BackendConfig::Public { server: None })
+        .set_backend(
+            Network::Regtest,
+            BackendConfig::Public {
+                server: None,
+                tor: false,
+            },
+        )
         .await
         .unwrap();
     (stand_in, manager)

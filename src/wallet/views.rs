@@ -2,11 +2,10 @@
 //! [`crate::wallet::snapshot`], and into the facts syncs and the live
 //! watch read from it: what the wallet already holds, which scripts to
 //! watch, what moved. No I/O. Two of them change the engine:
-//! `address_list` and `receive_addresses` reveal addresses, a change
-//! set the caller persists.
+//! `receive_addresses` and `reveal_receive_address` reveal addresses, a
+//! change set the caller persists.
 
 use bdk_wallet::KeychainKind;
-use bdk_wallet::bitcoin::address::Address;
 use bdk_wallet::bitcoin::{Script, Txid};
 use bdk_wallet::chain::ChainPosition;
 
@@ -49,12 +48,6 @@ fn summary(
         confirmations: depth(&status, tip),
         status,
     }
-}
-
-fn address_of(script: &Script, network: Network) -> Option<String> {
-    Address::from_script(script, network.to_bitcoin())
-        .ok()
-        .map(|a| a.to_string())
 }
 
 // --- descriptor wallets (BDK engine) -----------------------------------
@@ -481,6 +474,13 @@ pub(crate) fn held(
             .floating_txouts()
             .map(|(outpoint, _)| outpoint)
             .collect(),
+        ours: wallet
+            .spk_index()
+            .inner()
+            .all_spks()
+            .values()
+            .cloned()
+            .collect(),
         ..Held::default()
     };
     held.sats = held
@@ -803,7 +803,7 @@ pub(crate) fn tx_detail(
             // have it draw a transaction that does not exist.
             let outpoint = (!txin.previous_output.is_null()).then_some(txin.previous_output);
             TxIo {
-                address: previous.and_then(|p| address_of(&p.script_pubkey, network)),
+                address: previous.and_then(|p| network.address_of(&p.script_pubkey)),
                 value_sats: previous.map(|p| p.value.to_sat()),
                 is_mine: previous.is_some_and(|p| wallet.is_mine(p.script_pubkey.clone())),
                 prev_txid: outpoint.map(|o| o.txid.to_string()),
@@ -816,7 +816,7 @@ pub(crate) fn tx_detail(
         .output
         .iter()
         .map(|txout| TxIo {
-            address: address_of(&txout.script_pubkey, network),
+            address: network.address_of(&txout.script_pubkey),
             value_sats: Some(txout.value.to_sat()),
             is_mine: wallet.is_mine(txout.script_pubkey.clone()),
             change: matches!(
@@ -859,7 +859,7 @@ pub(crate) fn utxos(wallet: &bdk_wallet::Wallet, network: Network) -> Vec<UtxoIn
             UtxoInfo {
                 txid: output.outpoint.txid.to_string(),
                 vout: output.outpoint.vout,
-                address: address_of(&output.txout.script_pubkey, network),
+                address: network.address_of(&output.txout.script_pubkey),
                 value_sats: output.txout.value.to_sat(),
                 confirmations: depth(&status, tip),
                 status,
@@ -902,10 +902,12 @@ pub(crate) fn coins(wallet: &bdk_wallet::Wallet) -> Vec<Coin> {
 pub(crate) const ADDRESS_LIST_CAP: usize = 200;
 
 /// Revealed addresses of both keychains, ascending, with usage and the
-/// balance currently sitting on each. Reveals the next unused external
-/// address when every revealed one is used, the first one included:
-/// the caller must persist the staged change set afterwards.
-pub(crate) fn address_list(wallet: &mut bdk_wallet::Wallet) -> AddressList {
+/// balance currently sitting on each. When every revealed external
+/// address is used, the first one included, the next one is listed too,
+/// peeked and not revealed: revealing is the receive page's alone, which
+/// shows that address in full and tells it apart from one shown before
+/// ([`receive_addresses`]). Reveals nothing, so nothing to persist.
+pub(crate) fn address_list(wallet: &bdk_wallet::Wallet) -> AddressList {
     // Balance per (keychain, index) from the unspent set.
     let mut balances: std::collections::HashMap<(KeychainKind, u32), u64> =
         std::collections::HashMap::new();
@@ -914,9 +916,12 @@ pub(crate) fn address_list(wallet: &mut bdk_wallet::Wallet) -> AddressList {
             .entry((output.keychain, output.derivation_index))
             .or_default() += output.txout.value.to_sat();
     }
-
-    // Guarantee at least one visible external address.
-    let _ = wallet.next_unused_address(KeychainKind::External);
+    let row = |keychain: KeychainKind, index: u32| AddressRow {
+        index,
+        address: wallet.peek_address(keychain, index).address.to_string(),
+        used: wallet.spk_index().is_used(keychain, index),
+        balance_sats: balances.get(&(keychain, index)).copied().unwrap_or(0),
+    };
 
     let mut truncated = false;
     let mut rows = |keychain: KeychainKind| -> Vec<AddressRow> {
@@ -928,16 +933,23 @@ pub(crate) fn address_list(wallet: &mut bdk_wallet::Wallet) -> AddressList {
             truncated = true;
         }
         (0..count.min(ADDRESS_LIST_CAP) as u32)
-            .map(|index| AddressRow {
-                index,
-                address: wallet.peek_address(keychain, index).address.to_string(),
-                used: wallet.spk_index().is_used(keychain, index),
-                balance_sats: balances.get(&(keychain, index)).copied().unwrap_or(0),
-            })
+            .map(|index| row(keychain, index))
             .collect()
     };
-    let external = rows(KeychainKind::External);
+    let mut external = rows(KeychainKind::External);
     let internal = rows(KeychainKind::Internal);
+
+    // At least one visible external address: the next unused one. A
+    // descriptor with no wildcard has no next one past its first.
+    let wildcard = wallet
+        .public_descriptor(KeychainKind::External)
+        .has_wildcard();
+    if external.len() < ADDRESS_LIST_CAP
+        && external.iter().all(|r| r.used)
+        && (wildcard || external.is_empty())
+    {
+        external.push(row(KeychainKind::External, external.len() as u32));
+    }
     AddressList {
         external,
         internal,
@@ -959,18 +971,24 @@ const MAX_INDEX: u32 = (1 << 31) - 1;
 /// found past addresses nobody paid, is skipped rather than offered
 /// again. A descriptor with no wildcard has one address, given once.
 ///
+/// Each entry says whether it was revealed before this call: the first
+/// one that was not is an address nobody has been given yet.
+///
 /// Reveals the next unused address if needed: the caller must persist
 /// the staged change set afterwards.
 pub(crate) fn receive_addresses(
     wallet: &mut bdk_wallet::Wallet,
     lookahead: u32,
 ) -> Vec<AddressEntry> {
+    let last_revealed = wallet.derivation_index(KeychainKind::External);
+    let revealed = |index: u32| last_revealed.is_some_and(|last| index <= last);
     let next = wallet.next_unused_address(KeychainKind::External);
     let mut entries = vec![AddressEntry {
         index: next.index,
         address: next.address.to_string(),
         used: false,
         derivation: derivation_path(wallet, next.index),
+        revealed: revealed(next.index),
     }];
     if !wallet
         .public_descriptor(KeychainKind::External)
@@ -997,9 +1015,43 @@ pub(crate) fn receive_addresses(
             address: peeked.address.to_string(),
             used: false,
             derivation: derivation_path(wallet, peeked.index),
+            revealed: revealed(peeked.index),
         });
     }
     entries
+}
+
+/// Reveals every receive address up to `index`, the one the receive
+/// page shows: shown, an address counts as handed out, a sync watches
+/// it, and [`receive_addresses`] says so from then on. An address
+/// already revealed changes nothing.
+///
+/// Refuses an index [`receive_addresses`] could not have handed out:
+/// past the last revealed one by more than its reach, or any index but
+/// 0 for a descriptor with no wildcard.
+///
+/// The caller must persist the staged change set afterwards.
+pub(crate) fn reveal_receive_address(
+    wallet: &mut bdk_wallet::Wallet,
+    index: u32,
+) -> CoreResult<()> {
+    let wildcard = wallet
+        .public_descriptor(KeychainKind::External)
+        .has_wildcard();
+    let next = wallet
+        .derivation_index(KeychainKind::External)
+        .map_or(0, |last| last.saturating_add(1));
+    let reach = next.saturating_add(MAX_LOOKAHEAD).min(MAX_INDEX);
+    if (!wildcard && index != 0) || index > reach {
+        return Err(CoreError::InvalidInput {
+            kind: "receive address",
+            detail: format!("index {index} is past the addresses the receive page shows"),
+        });
+    }
+    // Revealed as soon as it is called: the addresses it yields are not
+    // needed.
+    let _ = wallet.reveal_addresses_to(KeychainKind::External, index);
+    Ok(())
 }
 
 /// Absolute derivation path of one external address, when the
@@ -1237,6 +1289,90 @@ mod tests {
         .create_wallet_no_persist()
         .unwrap();
         assert_eq!(receive_addresses(&mut single, 5).len(), 1);
+    }
+
+    /// The page starts at the oldest unused address, often one handed
+    /// out long ago; the first address past all those handed out is
+    /// told apart, for an address nobody has been given yet.
+    #[test]
+    fn receive_addresses_tell_the_ones_handed_out_before() {
+        use bdk_wallet::bitcoin::hashes::Hash;
+        use bdk_wallet::bitcoin::{
+            Amount, OutPoint, Transaction, TxIn, TxOut, absolute, transaction,
+        };
+
+        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
+            .network(bdk_wallet::bitcoin::Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap();
+        // A first visit: the address it shows was never shown before.
+        let first = receive_addresses(&mut wallet, 1);
+        assert_eq!(first[0].index, 0);
+        assert!(!first[0].revealed);
+        // The next visit shows it again, now as handed out.
+        assert!(receive_addresses(&mut wallet, 0)[0].revealed);
+
+        // Indexes 1 and 3 are paid, 0 and 2 stay empty.
+        let payments = [1u32, 3].map(|index| Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([index as u8; 32]), 0),
+                ..TxIn::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: wallet
+                    .peek_address(KeychainKind::External, index)
+                    .script_pubkey(),
+            }],
+        });
+        wallet.apply_unconfirmed_txs(payments.map(|tx| (tx, 1_700_000_000)));
+
+        let entries = receive_addresses(&mut wallet, 3);
+        let seen: Vec<(u32, bool)> = entries.iter().map(|e| (e.index, e.revealed)).collect();
+        assert_eq!(seen, [(0, true), (2, true), (4, false), (5, false)]);
+    }
+
+    /// The receive page offers the first address nobody paid, shown
+    /// before or not: once a payment to it shows up, still in the
+    /// mempool, it is no longer offered at all.
+    #[test]
+    fn the_address_on_offer_gives_way_to_a_mempool_payment() {
+        use bdk_wallet::bitcoin::hashes::Hash;
+        use bdk_wallet::bitcoin::{
+            Amount, OutPoint, Transaction, TxIn, TxOut, absolute, transaction,
+        };
+
+        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
+            .network(bdk_wallet::bitcoin::Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap();
+        let shown = receive_addresses(&mut wallet, 1);
+        reveal_receive_address(&mut wallet, 1).unwrap();
+        // Shown before, so told apart, but still the one on offer.
+        let again = receive_addresses(&mut wallet, 1);
+        assert_eq!((again[0].index, again[0].revealed), (0, true));
+
+        let payment = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([9; 32]), 0),
+                ..TxIn::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: wallet
+                    .peek_address(KeychainKind::External, 0)
+                    .script_pubkey(),
+            }],
+        };
+        wallet.apply_unconfirmed_txs([(payment, 1_700_000_000)]);
+
+        let after = receive_addresses(&mut wallet, 3);
+        assert_eq!((after[0].index, after[0].revealed), (1, true));
+        assert!(after.iter().all(|e| e.address != shown[0].address));
     }
 
     /// A payment is worth two words: when it shows up, and when a block

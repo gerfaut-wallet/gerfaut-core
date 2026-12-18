@@ -57,6 +57,7 @@ async fn every_public_signet_server_can_sync_a_wallet() {
                 Network::Signet,
                 BackendConfig::Public {
                     server: Some(server.id.clone()),
+                    tor: false,
                 },
             )
             .await

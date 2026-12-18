@@ -88,8 +88,8 @@ use crate::wallet::meta::WalletKind;
 use crate::wallet::snapshot::SyncReport;
 use crate::wallet::views;
 use crate::watch::{
-    ChangeReason, LiveWatch, Proven, Timings, WatchConfig, WatchEvent, WatchEvents, WatchLimits,
-    WatchStatus, WatchedScript, WatchedWallet,
+    ChangeReason, LiveWatch, Proven, ProvenTip, Timings, WatchConfig, WatchEvent, WatchEvents,
+    WatchLimits, WatchStatus, WatchedScript, WatchedWallet,
 };
 
 pub(crate) mod news;
@@ -427,6 +427,27 @@ fn config_of(state: &ManagerState) -> WatchConfig {
     }
 }
 
+/// The highest tip the syncs of a mainnet wallet proved, and when: the
+/// last sync of each wallet proved the height of the tip it kept. The
+/// latest of two stamps at the same height. `None` on another network,
+/// whose tips nothing binds to their height, and before any sync.
+fn proven_tip_of(state: &ManagerState, network: Network) -> Option<ProvenTip> {
+    if network != Network::Mainnet {
+        return None;
+    }
+    state
+        .payload
+        .wallets
+        .iter()
+        .filter(|record| record.meta.network == network)
+        .filter_map(|record| record.meta.last_sync.as_ref())
+        .map(|stamp| ProvenTip {
+            height: stamp.tip_height,
+            at: stamp.at,
+        })
+        .max_by_key(|tip| (tip.height, tip.at))
+}
+
 /// The wallets of a network as the watcher takes them, each listed up
 /// to what a watch under the network's backend takes of one wallet.
 fn list_of(state: &mut ManagerState, network: Network) -> Vec<WatchedWallet> {
@@ -587,9 +608,10 @@ impl WalletManager {
         // pass opens before the watch exists, and the reading below takes
         // the lock a sync may be holding.
         let _starting = Starting::begin(&self.live_starting);
-        let (config, wallets, applied) = self.watch_setup().await;
+        let (config, wallets, applied, proven_tip) = self.watch_setup().await;
         let pace = timings.unwrap_or_else(|| Timings::of(&config));
         let (watch, changes) = LiveWatch::start_with(config.clone(), wallets.clone(), timings);
+        watch.set_proven_tip(proven_tip);
         let (halt, halted) = watch::channel(false);
         let (events, receiver) = mpsc::channel(EVENT_QUEUE);
         let (offers, offered) = mpsc::unbounded_channel();
@@ -666,7 +688,7 @@ impl WalletManager {
         if self.live_slot().is_none() {
             return;
         }
-        let (config, wallets, reading) = self.watch_setup().await;
+        let (config, wallets, reading, proven_tip) = self.watch_setup().await;
         let mut slot = self.live_slot();
         let Some(running) = slot.as_mut() else {
             return;
@@ -675,6 +697,7 @@ impl WalletManager {
             return;
         }
         running.applied = reading;
+        running.watch.set_proven_tip(proven_tip);
         if config != running.config {
             running.config = config.clone();
             running.wallets = wallets.clone();
@@ -701,13 +724,15 @@ impl WalletManager {
     }
 
     /// The configuration and the list together, read under one lock,
-    /// with the rank of that reading.
-    async fn watch_setup(&self) -> (WatchConfig, Vec<WatchedWallet>, u64) {
+    /// with the rank of that reading and the highest tip a sync of the
+    /// network proved.
+    async fn watch_setup(&self) -> (WatchConfig, Vec<WatchedWallet>, u64, Option<ProvenTip>) {
         let mut state = self.state.lock().await;
         let reading = self.watch_setups.fetch_add(1, Ordering::SeqCst) + 1;
         let config = config_of(&state);
         let wallets = list_of(&mut state, config.network);
-        (config, wallets, reading)
+        let proven_tip = proven_tip_of(&state, config.network);
+        (config, wallets, reading, proven_tip)
     }
 
     /// What the syncs of `report.wallet_id` found worth announcing and

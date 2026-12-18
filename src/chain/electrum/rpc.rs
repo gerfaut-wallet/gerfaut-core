@@ -36,6 +36,9 @@ const WINDOW: usize = 32;
 /// Lines that answer nothing asked, in a row, before the server is
 /// taken for one that does not speak the protocol.
 const MAX_STRAY: usize = 1_000;
+/// The longest error an answer may carry, in bytes of JSON: what is
+/// shown of one is a line of words, and one longer is not read.
+const ERROR_MAX: usize = 64 << 10;
 
 /// Why a call came back without its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,16 +112,17 @@ struct Outgoing<'a> {
     params: &'a Value,
 }
 
-/// One answer as it comes off the wire: the result is kept as its text
-/// until the caller says what it should be.
+/// One answer as it comes off the wire: the result and the error are
+/// kept as their text, the result until the caller says what it should
+/// be, the error until the answer is one a request waits for.
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(default)]
     id: Option<u64>,
     #[serde(borrow, default)]
     result: Option<&'a RawValue>,
-    #[serde(default)]
-    error: Option<Value>,
+    #[serde(borrow, default)]
+    error: Option<&'a RawValue>,
 }
 
 pub(crate) struct Connection {
@@ -290,13 +294,15 @@ impl Connection {
 
     /// The next answer to one of the requests `waiting` for one. Lines
     /// that answer nothing asked, notifications among them, are read
-    /// and dropped.
+    /// and dropped, within the time the answer has: lines that answer
+    /// nothing take from it as much as silence does.
     async fn receive<T: DeserializeOwned>(
         &mut self,
         waiting: &HashMap<u64, usize>,
     ) -> Result<(u64, Result<T, CallError>), CallError> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
         for _ in 0..MAX_STRAY {
-            let line = match tokio::time::timeout(self.timeout, self.reader.next_line()).await {
+            let line = match tokio::time::timeout_at(deadline, self.reader.next_line()).await {
                 Err(_) => {
                     return Err(CallError::Failed(Fault::outage(format!(
                         "timed out after {} s",
@@ -331,11 +337,20 @@ impl Connection {
             let Some(id) = envelope.id.filter(|id| waiting.contains_key(id)) else {
                 continue;
             };
-            if let Some(error) = envelope.error.filter(|error| !error.is_null()) {
-                if super::out_of_budget(&error) {
-                    return Ok((id, Err(CallError::Busy(words(&error)))));
+            if let Some(error) = envelope.error {
+                if error.get().len() > ERROR_MAX {
+                    return Ok((
+                        id,
+                        Err(CallError::Failed(Fault::other("unexpected response"))),
+                    ));
                 }
-                return Ok((id, Err(CallError::refused(words(&error)))));
+                let error: Value = serde_json::from_str(error.get()).unwrap_or(Value::Null);
+                if !error.is_null() {
+                    if super::out_of_budget(&error) {
+                        return Ok((id, Err(CallError::Busy(words(&error)))));
+                    }
+                    return Ok((id, Err(CallError::refused(words(&error)))));
+                }
             }
             let text = envelope.result.map_or("null", RawValue::get);
             let result = serde_json::from_str::<T>(text)
@@ -352,6 +367,72 @@ impl Connection {
 mod tests {
     use super::*;
     use crate::testkit::FakeElectrum;
+
+    /// A connection to a server that sends each of `lines` after its
+    /// wait, whatever it is asked, then stays open.
+    fn scripted(lines: Vec<(Duration, String)>, timeout: Duration) -> Connection {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            for (wait, line) in lines {
+                tokio::time::sleep(wait).await;
+                if server
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let mut asked = [0u8; 1024];
+            while matches!(server.read(&mut asked).await, Ok(read) if read > 0) {}
+        });
+        Connection::over(Box::new(client), timeout)
+    }
+
+    /// Lines that answer nothing, sent each well within the time an
+    /// answer has, do not keep a call waiting past that time.
+    #[tokio::test]
+    async fn lines_that_answer_nothing_take_from_the_time_of_an_answer() {
+        let stray = (Duration::from_millis(300), r#"{"method":"x"}"#.to_owned());
+        let mut lines = vec![stray; 10];
+        lines.push((Duration::ZERO, r#"{"id":0,"result":5}"#.to_owned()));
+        let mut connection = scripted(lines, Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let answer = connection
+            .call::<Value>("blockchain.transaction.get", json!(["00"]))
+            .await;
+        assert_eq!(
+            answer.unwrap_err(),
+            CallError::Failed(Fault::outage("timed out after 1 s"))
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A JSON-RPC error reads as a refusal in its words, a null one as
+    /// none, and one longer than an error may be as no answer.
+    #[tokio::test]
+    async fn an_error_is_read_in_its_words_up_to_its_cap() {
+        let answer = |line: String| async move {
+            let mut connection = scripted(vec![(Duration::ZERO, line)], TIMEOUT);
+            connection
+                .call::<Value>("blockchain.transaction.get", json!(["00"]))
+                .await
+        };
+        let refusal =
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":1,"message":"no such transaction"}}"#;
+        assert_eq!(
+            answer(refusal.to_owned()).await.unwrap_err(),
+            CallError::refused("no such transaction")
+        );
+        let none = r#"{"jsonrpc":"2.0","id":0,"error":null,"result":5}"#;
+        assert_eq!(answer(none.to_owned()).await.unwrap(), json!(5));
+        let long = format!(r#"{{"id":0,"error":[{}0]}}"#, "0,".repeat(ERROR_MAX));
+        assert_eq!(
+            answer(long).await.unwrap_err(),
+            CallError::Failed(Fault::other("unexpected response"))
+        );
+    }
 
     /// A connection reads so much in all, every answer together, and no
     /// more: a server that keeps sending fails the call instead of

@@ -250,7 +250,6 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, target: &Target) -> 
     });
     let proxy = match hub.proxy_for(endpoint).await {
         Ok(proxy) => proxy,
-        Err(Exit::Lost(detail)) => return Exit::Unreachable(detail),
         Err(exit) => return exit,
     };
     let budget = hub.connect_budget(endpoint);
@@ -1254,16 +1253,27 @@ async fn open(
 /// operator runs, in their order: through Tor when it is, in the clear
 /// when it is not. One runs the other when its host is the other's, or
 /// one under it ([`crate::chain::same_operator`]), as the watch picks the Electrum
-/// servers of an operator of the rotation.
+/// servers of an operator of the rotation; two onions of the catalogue,
+/// whose hosts say nothing of who runs them, when the catalogue gives
+/// them the same operator.
 pub(super) fn siblings(candidates: Vec<Endpoint>, endpoint: &Endpoint) -> Vec<(Endpoint, Target)> {
     let ours = endpoint.label();
     candidates
         .into_iter()
         .filter(|other| other != endpoint && other.is_onion() == endpoint.is_onion())
         .filter(|other| {
-            let theirs = other.label();
-            crate::chain::same_operator(&theirs, &ours)
-                || crate::chain::same_operator(&ours, &theirs)
+            match (
+                crate::chain::onion_operator(other),
+                crate::chain::onion_operator(endpoint),
+            ) {
+                // Onions of the catalogue: the operator it names them by.
+                (Some(theirs), Some(ours)) => theirs == ours,
+                _ => {
+                    let theirs = other.label();
+                    crate::chain::same_operator(&theirs, &ours)
+                        || crate::chain::same_operator(&ours, &theirs)
+                }
+            }
         })
         .filter_map(|other| match &other {
             Endpoint::Electrum(target) => {

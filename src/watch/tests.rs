@@ -2031,6 +2031,44 @@ async fn one_impossible_height_does_not_hide_later_blocks() {
     );
 }
 
+/// On mainnet, a height far past what the chain can have grown since
+/// the tip a sync proved is not read either, though the clock alone
+/// would allow it: the blocks after it are heard.
+#[tokio::test]
+async fn a_height_far_past_the_proven_tip_does_not_hide_later_blocks() {
+    let server = FakeMempool::start(false, 0).await;
+    server.state.lock().unwrap().genesis = Some(bdk_wallet::bitcoin::Network::Bitcoin);
+    let mainnet = WatchConfig {
+        network: Network::Mainnet,
+        ..config(server.backend())
+    };
+    let (watch, mut events) = LiveWatch::start_with(
+        mainnet,
+        vec![wallet("a", &[1, 2], &[2], true)],
+        Some(timings()),
+    );
+    watch.set_proven_tip(Some(ProvenTip {
+        height: 500,
+        at: crate::now_secs(),
+    }));
+    until(&watch, "polling", |s| s.state == WatchState::Polling).await;
+    reported(&mut events, &["a"], ChangeReason::Started).await;
+
+    let far = 5_000_000;
+    assert!(far <= crate::chain::height_limit(Network::Mainnet, crate::now_secs()));
+    server.state.lock().unwrap().tip = far;
+    no_event(&mut events, Duration::from_millis(300)).await;
+    server.state.lock().unwrap().tip = 501;
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 501 }
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::NewBlock, false)
+    );
+}
+
 /// Another backend: the old connection is closed, the new one opened,
 /// and nothing of the old baseline is compared with the new server.
 #[tokio::test]
@@ -2152,6 +2190,7 @@ fn the_automatic_backend_prefers_a_server_that_pushes() {
     // A chosen server is the only one, whatever it speaks.
     let chosen = config(BackendConfig::Public {
         server: Some("blockstream.info".to_owned()),
+        tor: false,
     });
     assert_eq!(
         candidates(&chosen).unwrap(),
@@ -2159,6 +2198,65 @@ fn the_automatic_backend_prefers_a_server_that_pushes() {
             "https://blockstream.info/signet/api".to_owned()
         )]
     );
+}
+
+/// The automatic backend through Tor: the onion Electrum servers of one
+/// operator of the onion rotation, then the very onions a sync is sent
+/// to, in their order, and nothing in the clear. A sync that follows
+/// the watch finds its server among them, and stays with its operator.
+#[test]
+fn the_automatic_backend_through_tor_watches_onions_only() {
+    let over_tor = BackendConfig::Public {
+        server: None,
+        tor: true,
+    };
+    let certs = crate::chain::TrustedCerts::new();
+    for network in [Network::Mainnet, Network::Signet, Network::Testnet4] {
+        let watched = servers_for(&over_tor, network, &certs).unwrap();
+        let synced = crate::chain::endpoints(&over_tor, network, &certs).unwrap();
+        assert!(watched.iter().all(Endpoint::is_onion), "{watched:?}");
+        let (pushing, rotating): (Vec<Endpoint>, Vec<Endpoint>) = watched
+            .into_iter()
+            .partition(|endpoint| matches!(endpoint, Endpoint::Electrum(_)));
+        assert_eq!(rotating, synced, "{network}");
+        let operators: std::collections::BTreeSet<_> = pushing
+            .iter()
+            .map(|endpoint| crate::chain::onion_operator(endpoint).expect("in the catalogue"))
+            .collect();
+        assert!(operators.len() <= 1, "{network}: {operators:?}");
+        for operator in operators {
+            assert!(
+                synced
+                    .iter()
+                    .any(|endpoint| crate::chain::onion_operator(endpoint) == Some(operator))
+            );
+        }
+    }
+
+    // Mainnet: Blockstream's two onion Electrum servers first, each the
+    // other's sibling for the tip of a stale one.
+    let mainnet = servers_for(&over_tor, Network::Mainnet, &certs).unwrap();
+    assert_eq!(
+        mainnet
+            .iter()
+            .map(|endpoint| crate::chain::onion_operator(endpoint).unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "blockstream.info",
+            "blockstream.info",
+            "mempool.space",
+            "blockstream.info",
+            "mempool.emzy.de"
+        ]
+    );
+    assert!(matches!(mainnet[0], Endpoint::Electrum(_)));
+    assert!(matches!(mainnet[1], Endpoint::Electrum(_)));
+    let found: Vec<Endpoint> = electrum::siblings(mainnet.clone(), &mainnet[0])
+        .into_iter()
+        .map(|(other, _)| other)
+        .collect();
+    assert_eq!(found, [mainnet[1].clone()]);
+    assert!(servers_for(&over_tor, Network::Regtest, &certs).is_err());
 }
 
 /// Wallets each below what a watch takes of one, together past what it
@@ -2554,7 +2652,10 @@ fn the_verdict_says_why_scripts_are_left_out_and_the_way_out() {
         WalletCoverage::of("a".to_owned(), 3, 57, 7),
         WalletCoverage::of("b".to_owned(), 2, 0, 0),
     ];
-    let public = BackendConfig::Public { server: None };
+    let public = BackendConfig::Public {
+        server: None,
+        tor: false,
+    };
     let custom = |own_node| BackendConfig::CustomElectrum {
         url: "ssl://node.example.org:50002".to_owned(),
         own_node,
@@ -2659,7 +2760,10 @@ fn the_verdict_reads_as_the_apps_expect() {
 /// cut for cost left is kept for the configuration.
 #[test]
 fn a_learned_limit_runs_out() {
-    let timings = Timings::of(&config(BackendConfig::Public { server: None }));
+    let timings = Timings::of(&config(BackendConfig::Public {
+        server: None,
+        tor: false,
+    }));
     let learned = SystemTime::now();
     let after = |secs: u64| learned + Duration::from_secs(secs);
     let mut refusals = Refusals {
@@ -2999,6 +3103,22 @@ fn a_server_that_limits_the_rate_is_polled_less_often() {
     let past = now + Duration::from_secs(3_600);
     around(pace.wait(every, past), every);
     assert_eq!(poll::Pace::default().first_wait(now), Duration::ZERO);
+}
+
+/// A server that names a wait longer than the slowest pace is passed
+/// over until that wait is down to the slowest pace; one that names a
+/// shorter wait is waited for.
+#[test]
+fn a_server_that_names_a_long_wait_is_passed_over_meanwhile() {
+    let now = Instant::now();
+    let mut pace = poll::Pace::default();
+    pace.limited(Duration::from_secs(600), now);
+    assert_eq!(pace.passed_over_until(now), None);
+    let day = Duration::from_secs(24 * 60 * 60);
+    pace.limited(day, now);
+    let until = now + day - Duration::from_secs(600);
+    assert_eq!(pace.passed_over_until(now), Some(until));
+    assert_eq!(pace.passed_over_until(until), None);
 }
 
 /// The pace of the rounds is the server's, not a session's: a session
@@ -3494,9 +3614,11 @@ async fn live_the_three_transports_see_signet_move() {
     }
     let websocket = config(BackendConfig::Public {
         server: Some("mempool.emzy.de".to_owned()),
+        tor: false,
     });
     let polling = config(BackendConfig::Public {
         server: Some("blockstream.info".to_owned()),
+        tor: false,
     });
 
     let started = std::time::Instant::now();

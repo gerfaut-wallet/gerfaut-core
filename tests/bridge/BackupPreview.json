@@ -41,8 +41,16 @@
       }
     ],
     "has_settings": true,
-    "backends": [{"network": "mainnet", "backend": "electrum.example.org"}],
-    "electrum_hosts": ["electrum.example.org:50002"]
+    "backends": [
+      {
+        "network": "mainnet",
+        "backend": "electrum.example.org",
+        "cleartext": false
+      },
+      {"network": "signet", "backend": "umbrel.local", "cleartext": true}
+    ],
+    "electrum_hosts": ["electrum.example.org:50002"],
+    "gap_limit": 35
   },
   "wallets_only": {
     "created_at": 1749913600,
@@ -87,6 +95,7 @@
     ],
     "has_settings": false,
     "backends": [],
-    "electrum_hosts": []
+    "electrum_hosts": [],
+    "gap_limit": null
   }
 }

@@ -1,0 +1,24 @@
+{
+  "unlocked": {
+    "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+    "state": {"kind": "unlocked"},
+    "tone": "confirmed"
+  },
+  "waiting": {
+    "outpoint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+    "state": {"kind": "waiting"},
+    "tone": "neutral"
+  },
+  "locked": {
+    "outpoint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+    "state": {
+      "kind": "locked",
+      "until": {
+        "remaining_blocks": 319,
+        "remaining_seconds": 191400,
+        "unlocks_at_unix": 1750191400
+      }
+    },
+    "tone": "pending"
+  }
+}

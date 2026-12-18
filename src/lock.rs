@@ -199,9 +199,14 @@ impl LockAttempts {
     }
 
     pub fn succeed(&mut self) -> LockVerdict {
+        self.succeed_with(|path| std::fs::remove_file(path))
+    }
+
+    /// [`Self::succeed`], the file removed by `remove`.
+    fn succeed_with(&mut self, remove: impl FnOnce(&Path) -> std::io::Result<()>) -> LockVerdict {
         self.failures = 0;
         self.blocked_until = None;
-        self.forget();
+        self.forget(remove);
         LockVerdict {
             unlocked: true,
             failures: 0,
@@ -225,10 +230,20 @@ impl LockAttempts {
         }
     }
 
-    /// Removes the file: a success ends the count.
-    fn forget(&self) {
-        if let Some(path) = &self.path {
-            let _ = std::fs::remove_file(path);
+    /// Removes the file with `remove`: a success ends the count. A file
+    /// that stays is written over with the record as it now stands, so
+    /// that a restart does not read back the count the success ended.
+    fn forget(&self, remove: impl FnOnce(&Path) -> std::io::Result<()>) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        match remove(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                log::warn!("the record of failed unlocks could not be removed: {error}");
+                self.mirror();
+            }
         }
     }
 }
@@ -251,7 +266,7 @@ fn write_through(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 .open(tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        std::fs::rename(tmp, path)
+        crate::store::rename_over(tmp, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(tmp);
@@ -703,6 +718,28 @@ mod tests {
             writer.join().unwrap();
         }
         assert!(LockAttempts::load(path).failures() > 0);
+    }
+
+    /// A success whose record file cannot be removed leaves it holding
+    /// no failure: the next launch opens without a delay.
+    #[test]
+    fn a_success_that_cannot_remove_the_record_empties_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gerfaut.attempts");
+        let now = Instant::now();
+        let mut attempts = LockAttempts::load(path.clone());
+        for _ in 0..FREE_ATTEMPTS + 1 {
+            attempts.fail(now);
+        }
+        assert!(LockAttempts::load(path.clone()).retry_after(Instant::now()) > 0);
+
+        let verdict =
+            attempts.succeed_with(|_| Err(std::io::Error::other("held by another program")));
+        assert!(verdict.unlocked);
+        assert!(path.exists());
+        let again = LockAttempts::load(path);
+        assert_eq!(again.failures(), 0);
+        assert_eq!(again.retry_after(Instant::now()), 0);
     }
 
     #[test]

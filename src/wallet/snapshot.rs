@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::network::Network;
 use crate::wallet::meta::WalletMeta;
 use crate::wallet::tx_extras::{OpReturnData, TxExtras};
 
@@ -41,6 +42,22 @@ pub struct BalanceSnapshot {
     /// zero while the total has already dropped.
     #[serde(default)]
     pub pending_net_sats: Option<i64>,
+}
+
+/// What the wallets of one network hold together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotalBalance {
+    pub network: Network,
+    /// Every unspent coin of these wallets, confirmed or not, each
+    /// counted once: two wallets that watch the same coin (an address
+    /// also watched on its own, an account imported twice) hold it once.
+    /// Without such a coin, the sum of the wallets' totals.
+    pub total_sats: u64,
+    /// How many wallets the network has.
+    pub wallets: u32,
+    /// How many of them never synced: nothing of theirs is in the
+    /// total yet.
+    pub unsynced: u32,
 }
 
 /// Confirmation status of a transaction.
@@ -170,6 +187,11 @@ pub struct AddressEntry {
     /// keychain-relative (`0/5`). None for watched single addresses.
     #[serde(default)]
     pub derivation: Option<String>,
+    /// Handed out before this view: revealed by an earlier Receive page
+    /// or by a sync, used or not. The first address that is not has
+    /// never been shown to anyone. A watched single address always is.
+    #[serde(default)]
+    pub revealed: bool,
 }
 
 /// Home view of a wallet: metadata, balance, transaction list.

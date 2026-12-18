@@ -1,1 +1,12 @@
-{"electrum": {"network": "mainnet", "backend": "electrum.example.org"}}
+{
+  "electrum": {
+    "network": "mainnet",
+    "backend": "electrum.example.org",
+    "cleartext": false
+  },
+  "cleartext": {
+    "network": "signet",
+    "backend": "umbrel.local",
+    "cleartext": true
+  }
+}

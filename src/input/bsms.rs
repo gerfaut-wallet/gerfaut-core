@@ -105,7 +105,8 @@ fn branches(restrictions: &str) -> CoreResult<(u32, u32)> {
             Ok((receive, change))
         }
         _ => Err(bsms_error(format!(
-            "unsupported path restrictions `{restrictions}`; expected `/0/*,/1/*`"
+            "unsupported path restrictions `{}`; expected `/0/*,/1/*`",
+            super::quoted(restrictions)
         ))),
     }
 }

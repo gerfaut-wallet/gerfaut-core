@@ -5,7 +5,7 @@
 
 # gerfaut-core
 
-The Rust library behind [Gerfaut](https://gerfaut-wallet.com), a Bitcoin watch-only wallet. The [desktop app](https://github.com/gerfaut-wallet/gerfaut-desktop) and the [mobile app](https://github.com/gerfaut-wallet/gerfaut-mobile), on Android and soon on iPhone, both call it for everything but their interface, so they read a descriptor, sync a wallet and word a notification the same way.
+The Rust library behind [Gerfaut](https://gerfaut-wallet.com), a Bitcoin watch-only wallet. The [desktop app](https://github.com/gerfaut-wallet/gerfaut-desktop) and the [mobile app](https://github.com/gerfaut-wallet/gerfaut-mobile), on Android, both call it for everything but their interface, so they read a descriptor, sync a wallet and word a notification the same way.
 
 [![CI](https://github.com/gerfaut-wallet/gerfaut-core/actions/workflows/ci.yml/badge.svg)](https://github.com/gerfaut-wallet/gerfaut-core/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
@@ -31,8 +31,6 @@ The crate is not on crates.io. Depend on it through git, pinned to a commit:
 [dependencies]
 gerfaut-core = { git = "https://github.com/gerfaut-wallet/gerfaut-core", rev = "<commit>" }
 ```
-
-With `features = ["embedded-tor"]`, also copy the `[patch.crates-io]` section at the end of this crate's `Cargo.toml` into your root manifest. Cargo only reads that section there, and without it the Tor client hangs on Windows.
 
 Everything goes through `WalletManager`, which owns the encrypted vault. Its API is async, on tokio:
 

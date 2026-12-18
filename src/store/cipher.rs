@@ -166,7 +166,10 @@ pub fn unseal_with(magic: &[u8; 8], file: &[u8], key: &VaultKey) -> Result<Vec<u
         return Err(VaultError::NotAVault);
     }
     let version = file[8];
-    if version != 1 && version != VERSION {
+    // Version 1 is a vault's only: every backup was sealed at version 2
+    // or later.
+    let legacy_vault = version == 1 && magic == MAGIC;
+    if version != VERSION && !legacy_vault {
         return Err(VaultError::UnsupportedVersion(version));
     }
     // The KDF byte names the profile a password is derived under.
@@ -395,6 +398,32 @@ mod tests {
         assert!(matches!(
             unseal(b"", &raw_key(7)),
             Err(VaultError::NotAVault)
+        ));
+    }
+
+    /// A backup is read at version 2 and later only, even one laid out
+    /// as a version 1 vault file under the backup magic.
+    #[test]
+    fn a_backup_is_never_read_at_version_1() {
+        let key = raw_key(7);
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::rng().fill_bytes(&mut salt);
+        rand::rng().fill_bytes(&mut nonce);
+        let derived = key.derive(KDF_RAW, &salt).unwrap();
+        let ciphertext = XChaCha20Poly1305::new(<&Key>::from(&*derived))
+            .encrypt(<&XNonce>::from(&nonce), b"payload".as_slice())
+            .unwrap();
+        let mut file = Vec::new();
+        file.extend_from_slice(BACKUP_MAGIC);
+        file.extend_from_slice(&[1, KDF_RAW]);
+        file.extend_from_slice(&salt);
+        file.extend_from_slice(&nonce);
+        file.extend_from_slice(&ciphertext);
+
+        assert!(matches!(
+            unseal_with(BACKUP_MAGIC, &file, &key),
+            Err(VaultError::UnsupportedVersion(1))
         ));
     }
 

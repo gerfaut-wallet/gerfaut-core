@@ -1,0 +1,5 @@
+{
+  "no_wallet": {
+    "text": "Gerfaut diagnostics\nApp: 0.1.1 (android)\nCore: 0.1.1\nSystem: Android 14 (API 34)\nArchitecture: aarch64\nLanguage: en\nNetwork: mainnet\nConnection: public server\nTor: off, mode auto\nWallets: 0\nRecent errors: none"
+  }
+}

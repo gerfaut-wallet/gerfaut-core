@@ -26,7 +26,7 @@ use crate::error::{CoreError, CoreResult, VaultError};
 use crate::network::Network;
 use crate::store::VaultKey;
 use crate::store::cipher::{self, BACKUP_MAGIC};
-use crate::wallet::meta::{WalletKind, WalletMeta};
+use crate::wallet::meta::{WalletIcon, WalletKind, WalletMeta};
 
 /// Payload schema version written by this build.
 pub const BACKUP_VERSION: u32 = 1;
@@ -79,6 +79,21 @@ pub struct BackupWallet {
     /// with no wallet pinned reads as one written before pinning.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_pinned: bool,
+    /// The icon chosen for it: see [`WalletIcon`]. Left out while it is
+    /// the generic wallet, so such a backup reads as one written before
+    /// icons rode along; a build that does not know the field, or the
+    /// name, restores the generic wallet.
+    #[serde(default, skip_serializing_if = "WalletIcon::is_generic")]
+    pub icon: WalletIcon,
+    /// The index of the last receive address the writing device had
+    /// revealed: shown on its receive page, or found by a sync. A
+    /// restore reveals the wallet up to it, so "New address" never
+    /// offers what that device already handed out. Left out for a
+    /// single address and for a wallet that revealed none; a build that
+    /// does not know the field restores the wallet from its first
+    /// address, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_receive_index: Option<u32>,
 }
 
 /// Everything a backup decrypts to. The settings fields are present
@@ -145,6 +160,11 @@ pub struct BackupPreview {
     /// settings.
     #[serde(default)]
     pub electrum_hosts: Vec<String>,
+    /// The gap limit the settings would put in place, bounded the way
+    /// the restore bounds it, not the raw value of the file. `None`
+    /// when the backup carries no settings, or none for the gap limit.
+    #[serde(default)]
+    pub gap_limit: Option<u32>,
 }
 
 /// One backend a backup would put in place.
@@ -154,6 +174,10 @@ pub struct BackupBackendPreview {
     /// The host, as [`BackendConfig::label`] names it: never a full
     /// URL, which may carry credentials.
     pub backend: String,
+    /// Whether this server would be read in the clear: see
+    /// [`BackendConfig::is_cleartext`]. The host alone does not say it.
+    #[serde(default)]
+    pub cleartext: bool,
 }
 
 /// One wallet of a backup, as the restore screen lists it.
@@ -276,6 +300,10 @@ pub fn open(bytes: &[u8], password: &str) -> CoreResult<BackupPayload> {
     let key = password_key(password);
     let compressed =
         cipher::unseal_with(BACKUP_MAGIC, bytes, &key).map_err(|error| match error {
+            // Older than any backup: no Gerfaut wrote it.
+            VaultError::UnsupportedVersion(0..=1) => {
+                unreadable("this is not a backup any Gerfaut writes")
+            }
             VaultError::UnsupportedVersion(version) => {
                 newer_gerfaut(&format!("file version {version}"))
             }
@@ -403,6 +431,8 @@ mod tests {
                     labels: BTreeMap::from([("addr:tb1q".to_owned(), "rent".to_owned())]),
                     created_at: 1_754_000_000,
                     live_pinned: true,
+                    icon: WalletIcon::default(),
+                    last_receive_index: None,
                 },
                 BackupWallet {
                     name: "Watched".to_owned(),
@@ -414,6 +444,8 @@ mod tests {
                     labels: BTreeMap::new(),
                     created_at: 1_754_000_001,
                     live_pinned: false,
+                    icon: WalletIcon::default(),
+                    last_receive_index: None,
                 },
             ],
             backends: Some(BTreeMap::from([(
@@ -458,6 +490,23 @@ mod tests {
         assert!(!json.contains("backends"), "{json}");
         let opened = open(&seal(&bare, PASSWORD).unwrap(), PASSWORD).unwrap();
         assert_eq!(opened, bare);
+    }
+
+    /// A wallet's chosen icon rides in the backup; the generic one says
+    /// nothing, the way a backup written before icons rode along reads,
+    /// and a name this build does not know restores the generic wallet.
+    #[test]
+    fn an_icon_rides_along_only_when_chosen() {
+        let mut chosen = payload();
+        chosen.wallets[0].icon = WalletIcon::Snowflake;
+        let json = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(json.matches(r#""icon":"snowflake""#).count(), 1, "{json}");
+        assert_eq!(json.matches(r#""icon":"#).count(), 1, "{json}");
+        let read: BackupPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, chosen);
+        let newer = r#"{"name":"New","network":"signet","kind":{"type":"single_address","address":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"},"gap_limit":20,"created_at":1,"icon":"a_device_not_drawn_yet"}"#;
+        let wallet: BackupWallet = serde_json::from_str(newer).unwrap();
+        assert_eq!(wallet.icon, WalletIcon::Wallet);
     }
 
     /// A wallet pinned to the live watch says so in the backup; one that
@@ -555,6 +604,21 @@ mod tests {
     /// refused under that name, with a code of its own, and never as
     /// the wrong-password failure the restore screens word as "wrong
     /// password, or the file is damaged".
+    /// A backup whose envelope says version 1, older than any backup, is
+    /// unreadable: neither newer nor a wrong password.
+    #[test]
+    fn a_backup_at_envelope_version_1_is_unreadable() {
+        let mut sealed = seal(&payload(), PASSWORD).unwrap();
+        sealed[8] = 1;
+        let error = open(&sealed, PASSWORD).unwrap_err();
+        assert!(matches!(error, CoreError::UnreadableBackup(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("not a backup any Gerfaut writes")
+        );
+    }
+
     #[test]
     fn a_file_from_a_newer_gerfaut_is_not_blamed_on_the_password() {
         let sealed = seal(&payload(), PASSWORD).unwrap();

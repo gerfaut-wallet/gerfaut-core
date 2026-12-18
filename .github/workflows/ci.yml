@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+# A pull request pushed again stops its previous run, which nobody will
+# merge. Every other run has a group of its own: GitHub would otherwise
+# drop a pending run on main when a newer one arrives.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Whether the jobs that compile have anything to check. On a pull
   # request whose files are all documentation, listed below, they are
@@ -17,6 +24,7 @@ jobs:
   # them: if this job fails or is cancelled, they still run.
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       code: ${{ steps.paths.outputs.code }}
     steps:
@@ -50,10 +58,13 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install pinned toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -64,22 +75,18 @@ jobs:
       - name: Test
         run: cargo test
 
-      # Cargo only warns when a [patch] no longer matches what the
-      # dependencies ask for, and records it in Cargo.lock: the fork of
-      # saturating-time would stop applying, and the Windows hang it
-      # fixes would come back, with every other step green.
-      - name: Check that every patch applies
-        run: if grep -n '^\[\[patch.unused\]\]' Cargo.lock; then exit 1; fi
-
   # Both apps ship with the Tor client compiled in, and nothing above
   # builds that code. Checking it here keeps the shipped configuration
   # honest without paying for a full arti test run on every push.
   embedded-tor:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install pinned toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -92,10 +99,13 @@ jobs:
   # desktop ships it. ring and secp256k1-sys compile C for
   # the target, so a check from Linux would need a MinGW toolchain;
   # this runs on Windows itself, for the MSVC target the desktop builds.
+  # On the pull request and on demand: the push to main that merges it
+  # would only check the same code again.
   windows:
     runs-on: windows-latest
+    timeout-minutes: 60
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'push' && needs.changes.outputs.code != 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -111,3 +121,14 @@ jobs:
       # on a loopback port, read from the TCP table and a process token.
       - name: Test the loopback owner check
         run: cargo test --lib chain::tor::owner::tests::a_listener_opened_here_belongs_to_this_account -- --exact
+
+  # Every `uses:` names a commit, so a moved tag cannot change what a job
+  # runs.
+  pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: .github/pinned-actions.sh

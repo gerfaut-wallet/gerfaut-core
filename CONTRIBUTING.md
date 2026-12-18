@@ -1,6 +1,6 @@
 # Contributing to Gerfaut
 
-Thank you for your interest in Gerfaut. The project is in early development and moving fast; expect significant changes until the first release.
+Thank you for your interest in Gerfaut. The project is in early development and moving fast; expect significant changes from one release to the next.
 
 ## Before you start
 
@@ -15,7 +15,7 @@ Gerfaut's code is licensed under the GNU Affero General Public License v3.0 (AGP
 By submitting a contribution (pull request, patch, or code suggestion), you agree that:
 
 1. Your contribution is licensed under the AGPL-3.0, like the rest of the project.
-2. You grant Loïc Morel a perpetual, worldwide, irrevocable right to also license your contribution under other terms, for example a commercial license, or the exceptions required for app-store distribution.
+2. You grant Loïc Morel a perpetual, worldwide, irrevocable right to also license your contribution under other terms, for example a commercial license.
 3. You wrote the contribution yourself, or otherwise have the right to submit it under these terms.
 
 Accepted contributions remain published under the AGPL forever. There is no CLA to sign; submitting a pull request constitutes agreement.

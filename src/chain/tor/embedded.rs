@@ -187,7 +187,7 @@ fn config(data_dir: &Path) -> CoreResult<TorClientConfig> {
     // never gets to sleep. The price is somewhat less cover against an
     // observer of the link who counts cells. A desktop keeps the normal
     // level.
-    if cfg!(any(target_os = "android", target_os = "ios")) {
+    if cfg!(target_os = "android") {
         builder.channel().padding(tor_config::PaddingLevel::Reduced);
     }
     // On a phone the data directory already holds the encrypted vault,
@@ -197,7 +197,7 @@ fn config(data_dir: &Path) -> CoreResult<TorClientConfig> {
     // machine shared with other accounts, a directory one of them can
     // write to would let it swap the guards and the directory the client
     // trusts.
-    if cfg!(any(target_os = "android", target_os = "ios")) {
+    if cfg!(target_os = "android") {
         builder.storage().permissions().dangerously_trust_everyone();
     }
     builder

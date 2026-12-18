@@ -1,0 +1,12 @@
+{
+  "off": {"state": "off"},
+  "standby": {"state": "standby"},
+  "connecting_built_in": {"state": "connecting", "percent": 40},
+  "connecting": {"state": "connecting", "percent": null},
+  "on_built_in": {"state": "on", "via": "embedded"},
+  "on_system": {"state": "on", "via": "system"},
+  "failed": {
+    "state": "failed",
+    "error": "no Tor proxy answers at 127.0.0.1:9050"
+  }
+}

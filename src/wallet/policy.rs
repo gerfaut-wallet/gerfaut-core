@@ -344,6 +344,50 @@ pub struct PolicyBranch {
     pub spendable_now: bool,
     /// The tone `state` is shown in, so that no screen decides it.
     pub tone: BranchTone,
+    /// Where each coin stands on this branch, in the order of the
+    /// wallet's coins: the coin-by-coin reading `state` sums up, so
+    /// that the nearest locked coin is `next` and the counts match.
+    /// Every branch with a timelock lists every coin, one held by
+    /// absolute locks alone included, each coin then where the branch
+    /// stands: a screen reads any branch coin by coin. Empty when the
+    /// branch has no timelock, when it needs a hash preimage, which no
+    /// coin has a say in, and when the wallet holds no coin.
+    #[serde(default)]
+    pub coins: Vec<CoinStanding>,
+}
+
+/// Where one coin stands on one branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CoinState {
+    /// The branch can spend this coin now.
+    Unlocked,
+    /// A relative lock has a say and the coin is not confirmed yet, or
+    /// has no block time for a time lock: its count has not started.
+    Waiting,
+    /// The branch can spend this coin once `until` has passed.
+    Locked { until: Remaining },
+}
+
+impl CoinState {
+    /// The tone this state is shown in, by the thresholds of a branch.
+    pub fn tone(&self) -> BranchTone {
+        match self {
+            CoinState::Unlocked => BranchTone::Confirmed,
+            CoinState::Waiting => BranchTone::Neutral,
+            CoinState::Locked { until } => until.tone(),
+        }
+    }
+}
+
+/// One coin as one branch sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoinStanding {
+    /// The coin, `txid:vout`, as the wallet's coins name it.
+    pub outpoint: String,
+    pub state: CoinState,
+    /// The tone `state` is shown in, so that no screen decides it.
+    pub tone: BranchTone,
 }
 
 /// A wallet's policy read against the chain.
@@ -427,6 +471,7 @@ pub fn analyze(input: PolicyInput<'_>) -> CoreResult<PolicySnapshot> {
                 condition: draft.condition,
                 timelocks: draft.timelocks,
                 state: draft.state,
+                coins: draft.coins,
             };
             (place, branch)
         })
@@ -653,6 +698,14 @@ fn is_multisig(policy: &Semantic) -> bool {
             .all(|sub| matches!(sub.as_ref(), Policy::Key(_))),
         _ => false,
     }
+}
+
+/// The shape of the policy of an external descriptor, without the rest
+/// of the analysis: what the diagnostics say of a wallet. `None` when
+/// the descriptor does not lift to a policy.
+pub(crate) fn policy_kind(external_descriptor: &str) -> Option<PolicyKind> {
+    let descriptor = parse_descriptor(external_descriptor).ok()?;
+    Some(kind_of(&lift(&descriptor).ok()?.normalized()))
 }
 
 /// The shape of a policy. A threshold that names one key twice, on two
@@ -987,51 +1040,48 @@ impl AbsoluteLock {
     }
 }
 
-/// Where one coin stands against one relative lock.
-enum CoinLock {
-    Unlocked,
-    /// Unconfirmed, or without the timestamp a time lock needs: the
-    /// count has not started.
-    Waiting,
-    Locked(Remaining),
-}
-
 impl RelativeLock {
-    fn on_coin(self, coin: &Coin, clock: &Clock) -> CoinLock {
+    /// Where one coin stands against this lock. Unconfirmed, or without
+    /// the timestamp a time lock needs, the coin is waiting: its count
+    /// has not started.
+    fn on_coin(self, coin: &Coin, clock: &Clock) -> CoinState {
         let Some(height) = coin.height else {
-            return CoinLock::Waiting;
+            return CoinState::Waiting;
         };
         match self {
             RelativeLock::Blocks { blocks } => {
                 // No coin exists before the first sync; asked about one
                 // all the same, its count is unknown.
                 let Some(tip) = clock.tip else {
-                    return CoinLock::Locked(Remaining::default());
+                    return CoinState::Locked {
+                        until: Remaining::default(),
+                    };
                 };
                 // A coin confirmed at height h has waited tip - h + 1
                 // blocks by the next block, the first one a spend could
                 // land in.
                 let waited = tip.saturating_sub(height).saturating_add(1);
                 if waited >= blocks {
-                    CoinLock::Unlocked
+                    CoinState::Unlocked
                 } else {
-                    CoinLock::Locked(Remaining::blocks(blocks - waited, clock.now))
+                    CoinState::Locked {
+                        until: Remaining::blocks(blocks - waited, clock.now),
+                    }
                 }
             }
             RelativeLock::Seconds { seconds } => {
                 let Some(since) = coin.timestamp else {
-                    return CoinLock::Waiting;
+                    return CoinState::Waiting;
                 };
                 let waited = clock.now.saturating_sub(since);
                 if waited >= seconds {
-                    CoinLock::Unlocked
+                    CoinState::Unlocked
                 } else {
                     // `since` is a server's block time: a date no block
                     // has yet unlocks at the end of time, not in 1970.
-                    CoinLock::Locked(Remaining::seconds(
-                        seconds - waited,
-                        since.saturating_add(seconds),
-                    ))
+                    CoinState::Locked {
+                        until: Remaining::seconds(seconds - waited, since.saturating_add(seconds)),
+                    }
                 }
             }
         }
@@ -1049,15 +1099,15 @@ struct Tally {
 }
 
 impl Tally {
-    fn add(&mut self, state: CoinLock) {
+    fn add(&mut self, state: CoinState) {
         match state {
-            CoinLock::Unlocked => self.unlocked += 1,
-            CoinLock::Waiting => self.waiting += 1,
-            CoinLock::Locked(remaining) => {
+            CoinState::Unlocked => self.unlocked += 1,
+            CoinState::Waiting => self.waiting += 1,
+            CoinState::Locked { until } => {
                 self.locked += 1;
                 self.next = Some(match self.next {
-                    Some(next) => next.sooner(remaining),
-                    None => remaining,
+                    Some(next) => next.sooner(until),
+                    None => until,
                 });
             }
         }
@@ -1206,12 +1256,25 @@ fn estimate(condition: &Condition, lens: &Lens<'_>, clock: &Clock) -> Estimate {
             },
             (Lens::NoCoin(estimate), Lock::Relative(_)) => *estimate,
             (Lens::Coin(coin), Lock::Relative(lock)) => match lock.on_coin(coin, clock) {
-                CoinLock::Unlocked => Estimate::Open,
-                CoinLock::Waiting => Estimate::Waiting,
-                CoinLock::Locked(remaining) => Estimate::Later(remaining),
+                CoinState::Unlocked => Estimate::Open,
+                CoinState::Waiting => Estimate::Waiting,
+                CoinState::Locked { until } => Estimate::Later(until),
             },
         }
     })
+}
+
+/// Where one coin stands on a branch's condition: the branch read with
+/// its relative locks counted on that coin alone.
+fn coin_state(condition: &Condition, coin: &Coin, clock: &Clock) -> CoinState {
+    match estimate(condition, &Lens::Coin(coin), clock) {
+        Estimate::Open => CoinState::Unlocked,
+        Estimate::Later(until) => CoinState::Locked { until },
+        // A preimage branch gets no reading per coin (see `draft`), and
+        // a reading over a coin never values a lock as `NoCoins`: left
+        // is the count that has not started.
+        Estimate::Waiting | Estimate::NoCoins | Estimate::Never => CoinState::Waiting,
+    }
 }
 
 /// The locks of a condition, in the order the policy names them: the
@@ -1327,8 +1390,9 @@ fn distance(condition: &Condition, clock: &Clock) -> u64 {
 }
 
 /// The state of a branch: what its condition still needs, the coins
-/// counted where they have a say.
-fn branch_state(condition: &Condition, coins: &[Coin], clock: &Clock) -> BranchState {
+/// counted where they have a say. `coins` is where each coin stands on
+/// the branch, as [`coin_state`] reads it.
+fn branch_state(condition: &Condition, coins: &[CoinState], clock: &Clock) -> BranchState {
     // Two readings with no coin, the relative locks taken as the worst
     // they can be, then as the best. Every coin falls between the two,
     // so when they agree the coins have no say and the answer is theirs.
@@ -1345,14 +1409,7 @@ fn branch_state(condition: &Condition, coins: &[Coin], clock: &Clock) -> BranchS
     }
     let mut tally = Tally::default();
     for coin in coins {
-        tally.add(match estimate(condition, &Lens::Coin(coin), clock) {
-            Estimate::Open => CoinLock::Unlocked,
-            Estimate::Later(remaining) => CoinLock::Locked(remaining),
-            // Neither comes out of a reading over a coin once the two
-            // readings above have had their say; counted as waiting
-            // rather than trusted.
-            Estimate::Waiting | Estimate::NoCoins | Estimate::Never => CoinLock::Waiting,
-        });
+        tally.add(*coin);
     }
     BranchState::PerCoin {
         unlocked: tally.unlocked,
@@ -1368,6 +1425,7 @@ struct Draft {
     condition: Condition,
     timelocks: Vec<Timelock>,
     state: BranchState,
+    coins: Vec<CoinStanding>,
     has_key: bool,
     /// How far off the branch is, in seconds, when a lock holds it
     /// back; `None` when none does.
@@ -1391,8 +1449,32 @@ fn draft(policy: &Semantic, book: &KeyBook, coins: &[Coin], clock: &Clock) -> Co
         .iter()
         .any(|lock| lock.required)
         .then(|| distance(&condition, clock));
+    // With no lock, every coin stands where the branch does: nothing to
+    // read coin by coin, and the coins have no say in its state either.
+    let per_coin: Vec<CoinState> = if timelocks.is_empty() {
+        Vec::new()
+    } else {
+        coins
+            .iter()
+            .map(|coin| coin_state(&condition, coin, clock))
+            .collect()
+    };
+    let state = branch_state(&condition, &per_coin, clock);
+    let standings = match state {
+        BranchState::NeedsPreimage => Vec::new(),
+        _ => coins
+            .iter()
+            .zip(per_coin)
+            .map(|(coin, state)| CoinStanding {
+                outpoint: coin.outpoint.clone(),
+                tone: state.tone(),
+                state,
+            })
+            .collect(),
+    };
     Ok(Draft {
-        state: branch_state(&condition, coins, clock),
+        state,
+        coins: standings,
         has_key: has_key(&condition),
         timelocks,
         distance,
@@ -2029,6 +2111,179 @@ mod tests {
                 next: None,
             }
         );
+    }
+
+    /// One coin of a branch's `coins`: outpoint, state, tone.
+    type Standing<'a> = (&'a str, CoinState, BranchTone);
+
+    /// What `coins` of a branch says, outpoint by outpoint.
+    fn standings(branch: &PolicyBranch) -> Vec<Standing<'_>> {
+        branch
+            .coins
+            .iter()
+            .map(|coin| (coin.outpoint.as_str(), coin.state, coin.tone))
+            .collect()
+    }
+
+    fn locked(blocks: u32) -> CoinState {
+        CoinState::Locked {
+            until: Remaining::blocks(blocks, NOW),
+        }
+    }
+
+    #[test]
+    fn each_coin_has_its_own_recovery_delay() {
+        let snapshot = wsh(
+            &liana(),
+            vec![
+                // Waited 100,001 blocks: open.
+                coin("aa:0", Some(700_000), Some(NOW - 60_000_000)),
+                // Waited 10,001 blocks: 42,559 to go.
+                coin("bb:0", Some(790_000), Some(NOW - 6_000_000)),
+                // Waited 52,001 blocks: 559 to go, under thirty days.
+                coin("cc:0", Some(748_000), Some(NOW - 31_200_000)),
+                // Waited exactly 52,560 blocks by the next one: open.
+                coin("dd:0", Some(747_441), Some(NOW - 31_535_400)),
+                // In the mempool: the count has not started.
+                coin("ee:0", None, None),
+            ],
+        );
+        let [primary, recovery] = snapshot.branches.as_slice() else {
+            panic!("two branches, got {:?}", snapshot.branches);
+        };
+        assert!(primary.coins.is_empty(), "no lock, nothing per coin");
+        assert_eq!(
+            standings(recovery),
+            vec![
+                ("aa:0", CoinState::Unlocked, BranchTone::Confirmed),
+                ("bb:0", locked(42_559), BranchTone::Neutral),
+                ("cc:0", locked(559), BranchTone::Pending),
+                ("dd:0", CoinState::Unlocked, BranchTone::Confirmed),
+                ("ee:0", CoinState::Waiting, BranchTone::Neutral),
+            ]
+        );
+        // The figure of the whole wallet is its nearest coin's.
+        assert_eq!(
+            recovery.state,
+            BranchState::PerCoin {
+                unlocked: 2,
+                waiting: 1,
+                locked: 2,
+                next: Some(Remaining::blocks(559, NOW)),
+            }
+        );
+    }
+
+    #[test]
+    fn each_recovery_path_reads_every_coin() {
+        let descriptor = format!(
+            "wsh(or_d(multi(2,{A}/0/*,{B}/0/*),or_i(and_v(v:pkh({C}/0/*),older(52560)),or_i(and_v(v:pkh({D}/0/*),older(26280)),and_v(v:multi(2,{C}/1/*,{D}/1/*),older(4320))))))"
+        );
+        let snapshot = wsh(
+            &descriptor,
+            vec![
+                coin("aa:0", Some(740_000), None),
+                coin("bb:0", Some(796_000), None),
+                coin("cc:0", None, None),
+            ],
+        );
+        let read: Vec<(&str, Vec<Standing<'_>>)> = snapshot
+            .branches
+            .iter()
+            .map(|branch| (branch.label.as_str(), standings(branch)))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                ("Primary", vec![]),
+                (
+                    "Recovery",
+                    vec![
+                        ("aa:0", CoinState::Unlocked, BranchTone::Confirmed),
+                        ("bb:0", locked(319), BranchTone::Pending),
+                        ("cc:0", CoinState::Waiting, BranchTone::Neutral),
+                    ]
+                ),
+                (
+                    "Emergency",
+                    vec![
+                        ("aa:0", CoinState::Unlocked, BranchTone::Confirmed),
+                        ("bb:0", locked(22_279), BranchTone::Neutral),
+                        ("cc:0", CoinState::Waiting, BranchTone::Neutral),
+                    ]
+                ),
+                (
+                    "Recovery 3",
+                    vec![
+                        ("aa:0", CoinState::Unlocked, BranchTone::Confirmed),
+                        ("bb:0", locked(48_559), BranchTone::Neutral),
+                        ("cc:0", CoinState::Waiting, BranchTone::Neutral),
+                    ]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_absolute_lock_holds_every_coin_alike() {
+        // Block 801,432: 1,432 blocks off, under thirty days, whatever
+        // the coin.
+        let descriptor = format!("wsh(or_d(pk({A}/0/*),and_v(v:pkh({B}/0/*),after(801432))))");
+        let snapshot = wsh(
+            &descriptor,
+            vec![coin("aa:0", Some(700_000), None), coin("bb:0", None, None)],
+        );
+        let recovery = &snapshot.branches[1];
+        assert_eq!(
+            recovery.state,
+            BranchState::Locked {
+                until: Remaining::blocks(1_432, NOW)
+            }
+        );
+        assert_eq!(
+            standings(recovery),
+            vec![
+                ("aa:0", locked(1_432), BranchTone::Pending),
+                ("bb:0", locked(1_432), BranchTone::Pending),
+            ]
+        );
+    }
+
+    #[test]
+    fn before_the_first_sync_a_coin_has_no_measure() {
+        let snapshot = analyze(PolicyInput {
+            external_descriptor: &liana(),
+            script: ScriptKind::WitnessScript,
+            coins: vec![coin("aa:0", Some(790_000), None)],
+            tip_height: None,
+            now_unix: NOW,
+        })
+        .expect("policy");
+        assert_eq!(
+            standings(&snapshot.branches[1]),
+            vec![(
+                "aa:0",
+                CoinState::Locked {
+                    until: Remaining::default()
+                },
+                BranchTone::Neutral
+            )]
+        );
+    }
+
+    #[test]
+    fn a_branch_no_coin_has_a_say_in_lists_none() {
+        let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let descriptor = format!(
+            "wsh(or_d(pk({A}/0/*),and_v(v:pk({B}/0/*),and_v(v:sha256({hash}),older(144)))))"
+        );
+        let snapshot = wsh(&descriptor, vec![coin("aa:0", Some(700_000), None)]);
+        let secret = &snapshot.branches[1];
+        assert_eq!(secret.state, BranchState::NeedsPreimage);
+        assert!(secret.coins.is_empty(), "a secret, not the coin, decides");
+
+        let empty = wsh(&liana(), Vec::new());
+        assert!(empty.branches.iter().all(|branch| branch.coins.is_empty()));
     }
 
     #[test]

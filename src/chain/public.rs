@@ -308,6 +308,125 @@ impl Entry {
     }
 }
 
+/// An onion service an operator of the automatic rotation publishes for
+/// its own servers. Apart from the entries above: none is offered on
+/// its own, and none is reached but through Tor, for the automatic
+/// backend set to go through it.
+///
+/// An onion address is a key, not a name: nothing tells whom it
+/// belongs to, and a wrong one is a stranger who sees the wallet's
+/// addresses. Each is the operator's own, and is tied to the operator
+/// by the identifier of its Esplora entry in the clear, never by a
+/// host.
+pub(crate) struct Onion {
+    operator: &'static str,
+    protocol: ServerProtocol,
+    url: &'static str,
+}
+
+/// Mainnet: the Esplora instances in the order of the rotation, then
+/// the Electrum servers of Blockstream, the one Blockstream Green
+/// connects to first.
+const ONION_MAINNET: &[Onion] = &[
+    Onion {
+        operator: "mempool.space",
+        protocol: Esplora,
+        url: "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/api",
+    },
+    Onion {
+        operator: "blockstream.info",
+        protocol: Esplora,
+        url: "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api",
+    },
+    Onion {
+        operator: "mempool.emzy.de",
+        protocol: Esplora,
+        url: "http://mempool4t6mypeemozyterviq3i5de4kpoua65r3qkn5i3kknu5l2cad.onion/api",
+    },
+    Onion {
+        operator: "blockstream.info",
+        protocol: Electrum,
+        url: "tcp://btcmxqzlrigojf2sdp6ekwjibucdqifpw34yidjez3x7ecdtbkuzavid.onion:50001",
+    },
+    Onion {
+        operator: "blockstream.info",
+        protocol: Electrum,
+        url: "tcp://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion:110",
+    },
+];
+
+/// Signet and testnet4: mempool.space alone publishes an onion for
+/// them, and no Electrum server answers at one.
+const ONION_SIGNET: &[Onion] = &[Onion {
+    operator: "mempool.space",
+    protocol: Esplora,
+    url: "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/signet/api",
+}];
+
+const ONION_TESTNET4: &[Onion] = &[Onion {
+    operator: "mempool.space",
+    protocol: Esplora,
+    url: "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/testnet4/api",
+}];
+
+fn onions(network: Network) -> &'static [Onion] {
+    match network {
+        Network::Mainnet => ONION_MAINNET,
+        Network::Signet => ONION_SIGNET,
+        Network::Testnet4 => ONION_TESTNET4,
+        Network::Regtest => &[],
+    }
+}
+
+/// The onion Esplora instances the automatic backend through Tor
+/// rotates through, in the order it tries them. Empty where no operator
+/// publishes one: that network has no automatic backend through Tor.
+pub(crate) fn onion_rotation(network: Network) -> Vec<&'static str> {
+    onions(network)
+        .iter()
+        .filter(|onion| onion.protocol == Esplora)
+        .map(|onion| onion.url)
+        .collect()
+}
+
+/// The onion Electrum servers the live watch of the automatic backend
+/// through Tor tries before the rotation: every one of the first
+/// operator of the rotation that runs one, in their order, the same
+/// rule as in the clear.
+pub(crate) fn onion_pushing(network: Network) -> Vec<&'static str> {
+    let rotating: Vec<&str> = onions(network)
+        .iter()
+        .filter(|onion| onion.protocol == Esplora)
+        .map(|onion| onion.operator)
+        .collect();
+    let pushing: Vec<&Onion> = onions(network)
+        .iter()
+        .filter(|onion| onion.protocol == Electrum && rotating.contains(&onion.operator))
+        .collect();
+    let first = rotating
+        .iter()
+        .find(|operator| pushing.iter().any(|onion| onion.operator == **operator))
+        .copied();
+    pushing
+        .into_iter()
+        .filter(|onion| Some(onion.operator) == first)
+        .map(|onion| onion.url)
+        .collect()
+}
+
+/// The operator of an onion host of the catalogue, on any network: the
+/// identifier of its Esplora entry in the clear. `None` for any other
+/// host, a user's own onion among them.
+pub(crate) fn onion_operator(host: &str) -> Option<&'static str> {
+    Network::ALL
+        .into_iter()
+        .flat_map(onions)
+        .find(|onion| {
+            crate::chain::host_of(onion.url).is_some_and(|ours| ours.eq_ignore_ascii_case(host))
+        })
+        .map(|onion| onion.operator)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +512,175 @@ mod tests {
                 .collect();
             assert_eq!(listed, rotation, "{network}");
         }
+    }
+
+    /// Every onion address, as its operator publishes it. An onion
+    /// address is the identity of the server: one wrong character is
+    /// someone else, who would see every address of the wallets.
+    #[test]
+    fn every_onion_is_the_one_its_operator_publishes() {
+        let listed = |network| -> Vec<(&str, ServerProtocol, &str)> {
+            onions(network)
+                .iter()
+                .map(|onion| (onion.operator, onion.protocol, onion.url))
+                .collect()
+        };
+        assert_eq!(
+            listed(Network::Mainnet),
+            [
+                (
+                    "mempool.space",
+                    Esplora,
+                    "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/api"
+                ),
+                (
+                    "blockstream.info",
+                    Esplora,
+                    "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api"
+                ),
+                (
+                    "mempool.emzy.de",
+                    Esplora,
+                    "http://mempool4t6mypeemozyterviq3i5de4kpoua65r3qkn5i3kknu5l2cad.onion/api"
+                ),
+                (
+                    "blockstream.info",
+                    Electrum,
+                    "tcp://btcmxqzlrigojf2sdp6ekwjibucdqifpw34yidjez3x7ecdtbkuzavid.onion:50001"
+                ),
+                (
+                    "blockstream.info",
+                    Electrum,
+                    "tcp://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion:110"
+                ),
+            ]
+        );
+        assert_eq!(
+            listed(Network::Signet),
+            [(
+                "mempool.space",
+                Esplora,
+                "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/signet/api"
+            )]
+        );
+        assert_eq!(
+            listed(Network::Testnet4),
+            [(
+                "mempool.space",
+                Esplora,
+                "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/testnet4/api"
+            )]
+        );
+        assert!(listed(Network::Regtest).is_empty());
+    }
+
+    /// The onion rotation goes to the operators of the rotation in the
+    /// clear, in their order, and to no other: turning Tor on changes
+    /// the road, never who sees the addresses. Every onion Electrum
+    /// server is run by an operator of the onion rotation, which is how
+    /// the live watch and the syncs stay with one operator.
+    #[test]
+    fn the_onions_follow_the_operators_of_the_rotation() {
+        for network in Network::ALL {
+            let clear: Vec<&str> = rotation(network)
+                .into_iter()
+                .map(|url| {
+                    entries(network)
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .expect("the rotation is in the catalogue")
+                        .id
+                })
+                .collect();
+            let onion: Vec<&str> = onions(network)
+                .iter()
+                .filter(|onion| onion.protocol == Esplora)
+                .map(|onion| onion.operator)
+                .collect();
+            let mut following = clear.iter();
+            for operator in &onion {
+                assert!(
+                    following.any(|clear| clear == operator),
+                    "{operator} out of the order of the rotation on {network}"
+                );
+            }
+            if network == Network::Mainnet {
+                assert_eq!(onion, clear, "every operator publishes an onion");
+            }
+            for server in onions(network) {
+                assert!(crate::chain::is_onion(server.url), "{}", server.url);
+                assert!(onion.contains(&server.operator), "{}", server.url);
+                assert_eq!(
+                    onion_operator(&crate::chain::host_of(server.url).unwrap()),
+                    Some(server.operator)
+                );
+            }
+        }
+    }
+
+    /// Reaches every onion of the catalogue through the built-in Tor,
+    /// the way a test of the backend does: an Esplora instance its
+    /// genesis block and the height of its tip, an Electrum server its
+    /// version, genesis block and tip header, each of its own network.
+    /// Each gets a second try. Run on a machine before a release, never
+    /// in CI: an onion that stays silent leaves the catalogue. One that
+    /// answers HTTP 429 was reached all the same, the address being its
+    /// own proof of who answers: it is listed as busy, which the
+    /// rotation already handles by moving on.
+    #[cfg(feature = "embedded-tor")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "bootstraps Tor and talks to every onion of the catalogue"]
+    async fn every_onion_answers_through_tor() {
+        use crate::chain::{BackendCheck, Endpoint, electrum::Target};
+        let dir = tempfile::tempdir().unwrap();
+        let settings = crate::chain::tor::TorSettings {
+            mode: crate::chain::tor::TorMode::Embedded,
+            socks_proxy: None,
+        };
+        let proxy = crate::chain::tor::resolve(&settings, dir.path())
+            .await
+            .unwrap()
+            .proxy();
+        let mut silent = Vec::new();
+        let mut busy = Vec::new();
+        for network in Network::ALL {
+            for onion in onions(network) {
+                let endpoint = match onion.protocol {
+                    Esplora => Endpoint::Esplora(onion.url.to_owned()),
+                    Electrum => Endpoint::Electrum(Target::new(onion.url, None)),
+                };
+                let mut reached = false;
+                let mut limited = false;
+                for attempt in 1..=2 {
+                    let checked = crate::chain::check::check(
+                        std::slice::from_ref(&endpoint),
+                        network,
+                        Some(&proxy),
+                    )
+                    .await;
+                    eprintln!("{network} {} (try {attempt}): {checked:?}", onion.url);
+                    match checked {
+                        BackendCheck::Reached { .. } => {
+                            reached = true;
+                            break;
+                        }
+                        BackendCheck::Failed { ref detail, .. }
+                            if detail.starts_with("HTTP 429") =>
+                        {
+                            limited = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !reached && limited {
+                    busy.push(format!("{network} {}", onion.url));
+                } else if !reached {
+                    silent.push(format!("{network} {}", onion.url));
+                }
+            }
+        }
+        eprintln!("busy, reached but rate limited: {busy:?}");
+        assert!(silent.is_empty(), "silent: {silent:?}");
     }
 
     /// Cross-checks the catalogue against the live network: every

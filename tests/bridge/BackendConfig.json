@@ -1,5 +1,6 @@
 {
   "public_rotation": {"type": "public_esplora"},
+  "public_rotation_tor": {"type": "public_esplora", "tor": true},
   "public_one": {"type": "public_esplora", "server": "mempool.space"},
   "custom_esplora": {
     "type": "custom_esplora",

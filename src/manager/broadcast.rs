@@ -20,7 +20,7 @@ use crate::now_secs;
 use crate::wallet::meta::WalletKind;
 use crate::wallet::views;
 
-use super::sync::{Attempts, sync_failure};
+use super::sync::{Attempts, one_part, sync_failure};
 use super::{WalletManager, ensure_engine, find_record};
 
 impl WalletManager {
@@ -614,7 +614,7 @@ fn broadcast_failure(refusals: Vec<(String, String)>) -> CoreError {
             .join(", "),
         detail: refusals
             .iter()
-            .map(|(host, detail)| format!("{host}: {detail}"))
+            .map(|(host, detail)| format!("{host}: {}", one_part(detail)))
             .collect::<Vec<_>>()
             .join("; "),
     }

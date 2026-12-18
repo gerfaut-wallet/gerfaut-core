@@ -153,6 +153,12 @@ pub struct Shared {
     complete_here: std::sync::Mutex<HashSet<String>>,
     /// The servers the syncs try after the others for a while.
     relegated: std::sync::Mutex<sync::Relegations>,
+    /// The test of a backend under way for each network: see
+    /// [`WalletManager::check_backend`].
+    pub(crate) backend_checks: std::sync::Mutex<settings::BackendChecks>,
+    /// The last quotes and the failing sources, and the turn of the
+    /// price request under way: see [`WalletManager::fetch_price`].
+    pub(crate) prices: price::PriceDesk,
 }
 
 /// The last sync of a wallet to finish, when it started and how far it
@@ -198,6 +204,8 @@ impl WalletManager {
                 sync_board: std::sync::Mutex::new(sync::SyncBoard::default()),
                 complete_here: std::sync::Mutex::new(HashSet::new()),
                 relegated: std::sync::Mutex::new(sync::Relegations::default()),
+                backend_checks: std::sync::Mutex::new(settings::BackendChecks::default()),
+                prices: price::PriceDesk::default(),
             }),
         })
     }
@@ -305,16 +313,100 @@ fn as_descriptor_error(error: CoreError) -> CoreError {
 }
 
 /// The wallet already watching the same material on the same network,
-/// if any. Identity is the material, never the name.
+/// if any ([`Identity`]). Identity is the material, never the name.
 fn find_watched<'a>(
     payload: &'a VaultPayload,
     network: Network,
     kind: &WalletKind,
 ) -> Option<&'a WalletRecord> {
-    payload
-        .wallets
-        .iter()
-        .find(|record| record.meta.network == network && record.meta.kind == *kind)
+    let wanted = Identity::of(network, kind);
+    payload.wallets.iter().find(|record| {
+        record.meta.network == network && Identity::of(network, &record.meta.kind) == wanted
+    })
+}
+
+/// What tells a wallet's material from another's, on its network: its
+/// descriptors read and written back as an import stores them, so one
+/// descriptor written with `h` or `'`, with its checksum or without, is
+/// one wallet; its address as an import stores it, bech32 in lower case.
+/// The script kind, which the descriptors decide, is left out. Material
+/// that does not read is kept as written, and is never taken for
+/// material that reads.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    network: Network,
+    material: Material,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Material {
+    Descriptors {
+        external: Written,
+        internal: Option<Written>,
+    },
+    Address(Written),
+}
+
+/// One piece of material, as it is compared.
+#[derive(Debug, PartialEq, Eq)]
+enum Written {
+    /// Read, and written back in the form an import stores.
+    Read(String),
+    /// As stored: it does not read.
+    Raw(String),
+}
+
+impl Identity {
+    pub(crate) fn of(network: Network, kind: &WalletKind) -> Self {
+        let descriptor = |text: &str| match crate::input::read_descriptor(text) {
+            Ok(descriptor) => Written::Read(descriptor.to_string()),
+            Err(_) => Written::Raw(text.to_owned()),
+        };
+        let material =
+            match kind {
+                WalletKind::Descriptors {
+                    external, internal, ..
+                } => Material::Descriptors {
+                    external: descriptor(external),
+                    internal: internal.as_deref().map(descriptor),
+                },
+                WalletKind::SingleAddress { address } => {
+                    Material::Address(
+                        match address.parse::<bdk_wallet::bitcoin::Address<
+                            bdk_wallet::bitcoin::address::NetworkUnchecked,
+                        >>() {
+                            Ok(read) => Written::Read(read.assume_checked().to_string()),
+                            Err(_) => Written::Raw(address.clone()),
+                        },
+                    )
+                }
+            };
+        Identity { network, material }
+    }
+}
+
+/// The wallets of a vault, each with its [`Identity`], read once for
+/// the many lookups of a restore.
+pub(crate) struct Watched<'a>(Vec<(Identity, &'a WalletRecord)>);
+
+impl<'a> Watched<'a> {
+    pub(crate) fn of(payload: &'a VaultPayload) -> Self {
+        Watched(
+            payload
+                .wallets
+                .iter()
+                .map(|record| (Identity::of(record.meta.network, &record.meta.kind), record))
+                .collect(),
+        )
+    }
+
+    /// The wallet of the vault with this identity, if any.
+    pub(crate) fn find(&self, identity: &Identity) -> Option<&'a WalletRecord> {
+        self.0
+            .iter()
+            .find(|(watched, _)| watched == identity)
+            .map(|(_, record)| *record)
+    }
 }
 
 /// A brand new wallet identity: fresh id, created now, never scanned.
@@ -507,6 +599,20 @@ fn merge_changeset(
     Ok(())
 }
 
+/// Moves what a wallet's loaded engine staged into its stored change set,
+/// and tells whether there was anything to move. The vault is not saved
+/// here: the caller saves once its own change is whole.
+fn keep_staged(state: &mut ManagerState, id: &str) -> CoreResult<bool> {
+    let staged = state
+        .engines
+        .get_mut(id)
+        .and_then(|engine| engine.take_staged());
+    match staged {
+        Some(staged) => merge_changeset(state, id, staged).map(|()| true),
+        None => Ok(false),
+    }
+}
+
 /// Takes every block above `height` out of a wallet's chain: blocks a
 /// lying server put there, which no update can take out, since none
 /// will ever hold a block at their height (see
@@ -524,9 +630,7 @@ fn drop_blocks_above(state: &mut ManagerState, id: &str, height: u32) -> CoreRes
     if above.is_empty() {
         return Ok(());
     }
-    if let Some(staged) = engine.take_staged() {
-        merge_changeset(state, id, staged)?;
-    }
+    keep_staged(state, id)?;
     let mut dropped = bdk_wallet::ChangeSet::default();
     dropped.local_chain.blocks = above;
     merge_changeset(state, id, dropped)?;
@@ -553,9 +657,7 @@ pub(crate) fn store_block(
             ..Default::default()
         })
         .map_err(|e| CoreError::Internal(e.to_string()))?;
-    if let Some(staged) = engine.take_staged() {
-        merge_changeset(state, id, staged)?;
-    }
+    keep_staged(state, id)?;
     state.engines.remove(id);
     Ok(())
 }
@@ -568,4 +670,4 @@ pub(crate) fn stored_tip(state: &mut ManagerState, id: &str) -> CoreResult<u32> 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

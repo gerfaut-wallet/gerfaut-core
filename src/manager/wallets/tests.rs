@@ -145,6 +145,99 @@ async fn receive_addresses_derive_and_persist() {
     assert_eq!(again[0].address, entries[0].address);
 }
 
+/// An address the receive page shows counts as handed out from then on,
+/// after a restart too, whether "Next address" or "New address" brought
+/// it there: the first address not revealed is one nobody was shown.
+#[tokio::test]
+async fn a_shown_receive_address_stays_handed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let meta = manager
+        .add_wallet("Signet cold", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    let first = manager.receive_addresses(&meta.id, 3).await.unwrap();
+    assert_eq!(first[0].index, 0);
+    assert!(!first[2].revealed);
+
+    // The page moved to index 2 and showed it.
+    manager.reveal_receive_address(&meta.id, 2).await.unwrap();
+
+    drop(manager);
+    let manager = WalletManager::open(dir.path(), key()).unwrap();
+    let listed = manager.receive_addresses(&meta.id, 4).await.unwrap();
+    let revealed: Vec<(u32, bool)> = listed.iter().map(|e| (e.index, e.revealed)).collect();
+    assert_eq!(
+        revealed,
+        [(0, true), (1, true), (2, true), (3, false), (4, false)]
+    );
+    // The addresses themselves are the ones shown before.
+    assert_eq!(listed[2].address, first[2].address);
+
+    // Showing one again changes nothing.
+    manager.reveal_receive_address(&meta.id, 1).await.unwrap();
+    let again = manager.receive_addresses(&meta.id, 4).await.unwrap();
+    assert!(!again[3].revealed);
+}
+
+/// The page never shows an index past its reach: one asked for is a
+/// mistake, refused rather than revealing thousands of addresses.
+#[tokio::test]
+async fn a_receive_address_past_the_page_reach_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let meta = manager
+        .add_wallet("Signet cold", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    let _ = manager.receive_addresses(&meta.id, 0).await.unwrap();
+    let err = manager
+        .reveal_receive_address(&meta.id, 5_000)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("past the addresses"), "{err}");
+    let listed = manager.receive_addresses(&meta.id, 1).await.unwrap();
+    assert!(!listed[1].revealed);
+}
+
+#[tokio::test]
+async fn a_watched_address_has_nothing_to_reveal() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let address = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    let parsed = parse_input(address).unwrap();
+    let meta = manager
+        .add_wallet("Watched address", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    manager.reveal_receive_address(&meta.id, 0).await.unwrap();
+    let listed = manager.receive_addresses(&meta.id, 0).await.unwrap();
+    assert_eq!(listed[0].address, address);
+    assert!(listed[0].revealed);
+}
+
+/// The receive page reads its address and the audit list at once, in
+/// either order: the audit list lists the next address without revealing
+/// it, so the receive page still sees one nobody was shown.
+#[tokio::test]
+async fn the_address_list_reveals_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let meta = manager
+        .add_wallet("Signet cold", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    let listed = manager.address_list(&meta.id).await.unwrap();
+    assert_eq!(listed.external[0].index, 0);
+
+    let offered = manager.receive_addresses(&meta.id, 0).await.unwrap();
+    assert_eq!(offered[0].index, 0);
+    assert!(!offered[0].revealed);
+}
+
 #[tokio::test]
 async fn address_list_and_export_read_the_same_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -155,7 +248,7 @@ async fn address_list_and_export_read_the_same_state() {
         .await
         .unwrap();
 
-    // Fresh wallet: one revealed external address, no change yet.
+    // Fresh wallet: the next external address, no change yet.
     let list = manager.address_list(&meta.id).await.unwrap();
     assert_eq!(list.external.len(), 1);
     assert_eq!(list.external[0].index, 0);
@@ -257,6 +350,37 @@ async fn an_address_row_never_overflows() {
 
     let list = manager.address_list(&meta.id).await.unwrap();
     assert_eq!(list.external[0].balance_sats, u64::MAX);
+}
+
+/// A name is kept without the spaces around it, and a wallet is never
+/// left without one, added or renamed.
+#[tokio::test]
+async fn a_name_is_trimmed_and_an_empty_one_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let nameless = manager
+        .add_wallet("   ", &parsed, Network::Signet)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        nameless.to_string(),
+        "invalid wallet name: a wallet needs a name"
+    );
+
+    let meta = manager
+        .add_wallet("  Cold  ", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    assert_eq!(meta.name, "Cold");
+    manager.rename_wallet(&meta.id, " Vault\t").await.unwrap();
+    assert_eq!(manager.list_wallets(None).await[0].name, "Vault");
+    let nameless = manager.rename_wallet(&meta.id, " ").await.unwrap_err();
+    assert_eq!(
+        nameless.to_string(),
+        "invalid wallet name: a wallet needs a name"
+    );
+    assert_eq!(manager.list_wallets(None).await[0].name, "Vault");
 }
 
 #[tokio::test]
@@ -447,6 +571,130 @@ async fn a_pinned_wallet_stays_pinned_and_travels_in_a_backup() {
             .iter()
             .all(|meta| !meta.live_pinned)
     );
+}
+
+/// The total of a network: nothing without a wallet, nothing yet from a
+/// wallet never synced, the sum of the wallets' totals when no coin is
+/// shared, and a coin two wallets watch counted once. Another network's
+/// wallets stay out.
+#[tokio::test]
+async fn the_total_counts_each_coin_of_the_network_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let total =
+        async |manager: &WalletManager| manager.total_balance(Network::Signet).await.unwrap();
+    let empty = total(&manager).await;
+    assert_eq!((empty.total_sats, empty.wallets, empty.unsynced), (0, 0, 0));
+
+    let cold = manager
+        .add_wallet("Cold", &parse_input(MULTIPATH).unwrap(), Network::Signet)
+        .await
+        .unwrap();
+    let one = total(&manager).await;
+    assert_eq!((one.total_sats, one.wallets, one.unsynced), (0, 1, 1));
+
+    let synced = |at: u64| crate::wallet::meta::SyncStamp {
+        at,
+        tip_height: 10,
+        backend: "example.org".to_owned(),
+        server: None,
+    };
+    // A coin of the cold wallet's engine, paid to its first address.
+    let (first, paying) = {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &cold.id).unwrap();
+        let first = engine.reveal_next_address(bdk_wallet::KeychainKind::External);
+        let paying = crate::testkit::transaction(
+            &[crate::testkit::nowhere(1, 0)],
+            &[(first.script_pubkey().to_hex_string().as_str(), 50_000)],
+        );
+        engine.apply_unconfirmed_txs([(paying.clone(), 1_700_000_000)]);
+        find_record_mut(&mut state.payload, &cold.id)
+            .unwrap()
+            .meta
+            .last_sync = Some(synced(1));
+        (first.address.to_string(), paying.compute_txid().to_string())
+    };
+    let alone = total(&manager).await;
+    assert_eq!(
+        (alone.total_sats, alone.wallets, alone.unsynced),
+        (50_000, 1, 0)
+    );
+
+    // A watched address of its own coins, then the cold wallet's first
+    // address watched apart, holding the coin the cold wallet holds.
+    let watch = manager
+        .add_wallet("Watch", &parse_input(ADDRESS).unwrap(), Network::Signet)
+        .await
+        .unwrap();
+    let apart = manager
+        .add_wallet("Apart", &parse_input(&first).unwrap(), Network::Signet)
+        .await
+        .unwrap();
+    let coin = |txid: String, value_sats: u64| crate::wallet::AddressUtxo {
+        txid,
+        vout: 0,
+        value_sats,
+        height: None,
+        timestamp: None,
+    };
+    {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &watch.id).unwrap();
+        record.meta.last_sync = Some(synced(2));
+        record.address_state = Some(AddressWatchState {
+            utxos: vec![coin("aa".repeat(32), 1_000)],
+            ..Default::default()
+        });
+    }
+    let distinct = total(&manager).await;
+    assert_eq!(
+        (distinct.total_sats, distinct.wallets, distinct.unsynced),
+        (51_000, 3, 1),
+        "the wallet watched apart has not synced yet"
+    );
+    let mut sum = 0;
+    for id in [&cold.id, &watch.id] {
+        sum += manager.wallet_snapshot(id).await.unwrap().balance.total;
+    }
+    assert_eq!(distinct.total_sats, sum);
+
+    {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &apart.id).unwrap();
+        record.meta.last_sync = Some(synced(3));
+        record.address_state = Some(AddressWatchState {
+            utxos: vec![coin(paying, 50_000)],
+            ..Default::default()
+        });
+    }
+    let shared = total(&manager).await;
+    assert_eq!(
+        (shared.total_sats, shared.wallets, shared.unsynced),
+        (51_000, 3, 0)
+    );
+    assert_eq!(
+        manager
+            .wallet_snapshot(&apart.id)
+            .await
+            .unwrap()
+            .balance
+            .total,
+        50_000,
+        "each wallet still shows the coin as its own"
+    );
+
+    // The server of the watched address tells the coin's value wrong:
+    // the total keeps what the engine read from the transaction.
+    {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &apart.id).unwrap();
+        record.address_state.as_mut().unwrap().utxos[0].value_sats = 40_000;
+    }
+    assert_eq!(total(&manager).await.total_sats, 51_000);
+
+    let elsewhere = manager.total_balance(Network::Testnet4).await.unwrap();
+    assert_eq!((elsewhere.total_sats, elsewhere.wallets), (0, 0));
 }
 
 /// A wallet removed leaves nothing in the vault that names it: its
@@ -766,4 +1014,25 @@ async fn a_payment_within_the_gap_limit_goes_with_its_wallet() {
     }
     manager.remove_wallet(&cold.id).await.unwrap();
     assert!(manager.recent_broadcasts(Network::Signet).await.is_empty());
+}
+
+/// A long name is cut on a character, not refused, added or renamed.
+#[tokio::test]
+async fn a_long_name_is_cut_after_its_last_kept_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let kept = "é".repeat(MAX_NAME_CHARS);
+    let meta = manager
+        .add_wallet(&format!("{kept}ü and more"), &parsed, Network::Signet)
+        .await
+        .unwrap();
+    assert_eq!(meta.name, kept);
+
+    let spaced = format!("{} b", "a".repeat(MAX_NAME_CHARS - 1));
+    manager.rename_wallet(&meta.id, &spaced).await.unwrap();
+    assert_eq!(
+        manager.list_wallets(None).await[0].name,
+        "a".repeat(MAX_NAME_CHARS - 1)
+    );
 }

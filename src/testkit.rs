@@ -318,6 +318,12 @@ pub(crate) struct ElectrumState {
     pub stale_once: HashMap<u32, bdk_wallet::bitcoin::block::Header>,
     /// Heights whose header is refused.
     pub refused_headers: std::collections::HashSet<u32>,
+    /// Transactions whose merkle branch is refused.
+    pub refused_branches: std::collections::HashSet<Txid>,
+    /// A method answered out of order: an answer to it waits for the
+    /// next answer, to any method, and goes out right after it, or alone
+    /// 100 ms later when none comes. Not meant to be mixed with `hold`.
+    pub out_of_order: Option<&'static str>,
     /// The tip the server moves to once it has given its tip once: blocks
     /// that come in while a client reads.
     pub tip_later: Option<u32>,
@@ -490,10 +496,28 @@ impl FakeElectrum {
         // What was written, the first kilobyte of which goes out at once
         // so that the handshake is not held back.
         let mut written = 0usize;
+        let out_of_order = state.lock().unwrap().out_of_order;
+        // The answer of `out_of_order` waiting for the next one to go out
+        // before it, and when it came: it goes out alone a moment later
+        // when no other comes, so a request asked by itself is answered.
+        let mut parked: Option<(tokio::time::Instant, Vec<u8>)> = None;
         loop {
+            if let Some((at, _)) = &parked
+                && at.elapsed() >= std::time::Duration::from_millis(100)
+                && let Some((_, bytes)) = parked.take()
+            {
+                if writer.write_all(&bytes).await.is_err() {
+                    return;
+                }
+                written += bytes.len();
+                last_write = tokio::time::Instant::now();
+            }
             let flush_at = hold
                 .filter(|_| !held.is_empty())
-                .map(|(_, wait)| last_write + wait);
+                .map(|(_, wait)| last_write + wait)
+                .or(parked
+                    .as_ref()
+                    .map(|(at, _)| *at + std::time::Duration::from_millis(100)));
             tokio::select! {
                 () = async {
                     match flush_at {
@@ -501,6 +525,11 @@ impl FakeElectrum {
                         None => std::future::pending().await,
                     }
                 } => {
+                    if held.is_empty() {
+                        // The parked answer's moment: written at the top
+                        // of the loop.
+                        continue;
+                    }
                     let bytes = std::mem::take(&mut held);
                     held_answers = 0;
                     state.lock().unwrap().timed_flushes += 1;
@@ -579,6 +608,14 @@ impl FakeElectrum {
                         }
                         Answer::Flood(size) => vec![b'x'; size],
                         Answer::Nothing => continue,
+                    };
+                    let bytes = match parked.take() {
+                        Some((_, first)) => [bytes, first].concat(),
+                        None if out_of_order == Some(method.as_str()) => {
+                            parked = Some((tokio::time::Instant::now(), bytes));
+                            continue;
+                        }
+                        None => bytes,
                     };
                     let Some(bytes) = hold_back(hold, &mut held, written, bytes) else {
                         held_answers += 1;
@@ -698,6 +735,9 @@ impl FakeElectrum {
             "blockchain.transaction.get_merkle" => {
                 let height = request["params"][1].as_i64().unwrap_or(0);
                 let txid = param.as_str().and_then(|txid| txid.parse::<Txid>().ok());
+                if txid.is_some_and(|txid| state.refused_branches.contains(&txid)) {
+                    return refusal("tx not in block");
+                }
                 let (merkle, pos) = match txid.and_then(|txid| state.branches.get(&txid)) {
                     Some(set) => set.clone(),
                     None => {

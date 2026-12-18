@@ -54,6 +54,14 @@ pub enum BackendConfig {
     Public {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server: Option<String>,
+        /// Whether the automatic rotation is reached through Tor, at the
+        /// onion addresses its operators publish ([`public::onion_rotation`]),
+        /// never in the clear. Only without a chosen server
+        /// ([`Self::canonical`]). Off unless set, and left out of the
+        /// stored form while off, so a vault or a backup written before
+        /// it existed reads and writes back the same.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tor: bool,
     },
     /// The user's own Esplora-compatible HTTP endpoint.
     CustomEsplora {
@@ -74,7 +82,10 @@ pub enum BackendConfig {
 
 impl Default for BackendConfig {
     fn default() -> Self {
-        BackendConfig::Public { server: None }
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        }
     }
 }
 
@@ -83,7 +94,16 @@ impl BackendConfig {
     /// the host, never a full URL with potential credentials.
     pub fn label(&self, network: Network) -> String {
         match self {
-            BackendConfig::Public { server } => server
+            // Through Tor, the onion first tried: never a host in the
+            // clear, which nothing of it reaches.
+            BackendConfig::Public {
+                server: None,
+                tor: true,
+            } => public::onion_rotation(network)
+                .first()
+                .and_then(|url| host_of(url))
+                .unwrap_or_else(|| "public esplora over tor".to_owned()),
+            BackendConfig::Public { server, .. } => server
                 .as_deref()
                 .and_then(|id| public::find(network, id))
                 .map(|entry| entry.label().to_owned())
@@ -106,7 +126,10 @@ impl BackendConfig {
     /// protocol it was told by left out, cut to one line a screen may
     /// show. `None` for any other configuration.
     pub fn retired_server(&self, network: Network) -> Option<String> {
-        let BackendConfig::Public { server: Some(id) } = self else {
+        let BackendConfig::Public {
+            server: Some(id), ..
+        } = self
+        else {
             return None;
         };
         if public::find(network, id).is_some() {
@@ -132,6 +155,25 @@ impl BackendConfig {
         }
     }
 
+    /// Whether what this server is asked, and what it answers, travels
+    /// unencrypted: an Electrum server over `tcp://` or an Esplora over
+    /// `http://`. Not a `.onion`, which Tor carries encrypted whatever
+    /// the scheme, and never a public server, which all speak TLS. Read
+    /// on the address as a sync reads it ([`Self::canonical`]): an older
+    /// spelling, `host:50001:t` or `electrum://`, is plain TCP all the
+    /// same. An address that cannot be read reaches no server at all.
+    pub fn is_cleartext(&self) -> bool {
+        let Ok(canonical) = self.clone().canonical() else {
+            return false;
+        };
+        let (url, plain) = match &canonical {
+            BackendConfig::Public { .. } => return false,
+            BackendConfig::CustomEsplora { url, .. } => (url, "http://"),
+            BackendConfig::CustomElectrum { url, .. } => (url, "tcp://"),
+        };
+        url.starts_with(plain) && !is_onion(url)
+    }
+
     /// The configuration with a custom address in the form the settings
     /// store it in ([`connect::stored_form`]), or the reason the address
     /// cannot be read. Everything that takes a configuration from
@@ -152,8 +194,39 @@ impl BackendConfig {
                 url: connect::stored_form(Electrum, &url)?,
                 own_node,
             },
+            BackendConfig::Public {
+                server: Some(_),
+                tor: true,
+            } => {
+                return Err(CoreError::InvalidInput {
+                    kind: "backend",
+                    detail: "Tor is only for the automatic public servers".to_owned(),
+                });
+            }
             public @ BackendConfig::Public { .. } => public,
         })
+    }
+
+    /// [`Self::canonical`], and refused on a network where it reaches no
+    /// server: the automatic public servers through Tor exist only where
+    /// their operators publish onion addresses. What the settings store
+    /// and what a restore puts in place both come through here.
+    pub fn canonical_on(self, network: Network) -> CoreResult<Self> {
+        let config = self.canonical()?;
+        if matches!(
+            config,
+            BackendConfig::Public {
+                server: None,
+                tor: true
+            }
+        ) && public::onion_rotation(network).is_empty()
+        {
+            return Err(CoreError::InvalidInput {
+                kind: "backend",
+                detail: format!("no public server over Tor on {network}"),
+            });
+        }
+        Ok(config)
     }
 }
 
@@ -240,6 +313,18 @@ pub(crate) const IMPOSSIBLE_TIP: &str = "the server claims a block height no cha
 /// refused with.
 pub(crate) const UNWORKED_TIP: &str = "the server's tip is a header no one mined";
 
+/// What a server that puts, in place of a block of the wallet, a header
+/// without the work of its height ([`has_proof_of_work`]) is refused
+/// with: below its latest blocks, the block it names there goes into the
+/// wallet's chain as it is.
+pub(crate) const UNWORKED_BLOCK: &str =
+    "the server replaces a block of the wallet with a header no one mined";
+
+/// What an attempt fails with when the server no longer has a block it
+/// named a request before: a reorganisation moved its chain in between.
+/// Not a refusal of the server; the next sync reads the chain again.
+pub(crate) const CHAIN_MOVED: &str = "the server's chain moved while it was read";
+
 /// The tip a server announced over Electrum, `height` and its `header`,
 /// checked as the sync of a descriptor wallet checks it: no higher than
 /// any chain of `network` can have reached ([`height_limit`]), and with
@@ -275,19 +360,63 @@ pub(crate) const SERVER_WORDS_MAX: usize = 200;
 
 /// What a server wrote, a refusal or an error, kept to what a screen may
 /// show it as: one line of 200 characters at most, an ellipsis past them,
-/// without the control characters that break a line or the marks that
+/// without the control characters that break a line, the marks that
 /// turn the text around them
-/// ([`crate::wallet::tx_extras::is_bidi_control`]). Anyone who runs a
-/// server writes them, and they end up on a screen beside amounts.
+/// ([`crate::wallet::tx_extras::is_bidi_control`]), or the characters
+/// that show nothing or stack on the one before them
+/// ([`is_unseen_or_stacked`]). Anyone who runs a server writes them, and
+/// they end up on a screen beside amounts.
 pub(crate) fn server_words(text: &str) -> String {
-    let mut kept = text
-        .chars()
-        .filter(|c| !c.is_control() && !crate::wallet::tx_extras::is_bidi_control(*c));
+    let mut kept = text.chars().filter(|c| {
+        !c.is_control()
+            && !crate::wallet::tx_extras::is_bidi_control(*c)
+            && !is_unseen_or_stacked(*c)
+    });
     let mut short: String = kept.by_ref().take(SERVER_WORDS_MAX).collect();
     if kept.next().is_some() {
         short.push('\u{2026}');
     }
     short
+}
+
+/// The characters that format text without showing (soft hyphen,
+/// zero-width spaces and joiners, invisible operators, byte-order mark,
+/// tags), and the marks that combine with the character before them,
+/// which a server can pile up past the line it is shown on.
+const UNSEEN_OR_STACKED: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0300}', '\u{036F}'),
+    ('\u{0483}', '\u{0489}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180B}', '\u{180F}'),
+    ('\u{1AB0}', '\u{1AFF}'),
+    ('\u{1DC0}', '\u{1DFF}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{206A}', '\u{206F}'),
+    ('\u{20D0}', '\u{20FF}'),
+    ('\u{FE00}', '\u{FE0F}'),
+    ('\u{FE20}', '\u{FE2F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0000}', '\u{E007F}'),
+    ('\u{E0100}', '\u{E01EF}'),
+];
+
+/// Whether a character is one of [`UNSEEN_OR_STACKED`].
+fn is_unseen_or_stacked(c: char) -> bool {
+    UNSEEN_OR_STACKED
+        .iter()
+        .any(|(first, last)| (*first..=*last).contains(&c))
 }
 
 /// What every HTTP client of the core is built from: one that takes no
@@ -356,16 +485,23 @@ pub(crate) fn takes_a_proxy(client: &reqwest::Client) -> bool {
 /// clear, or an onion name to the system's resolver.
 pub(crate) fn redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        let same = attempt
-            .previous()
-            .first()
-            .is_some_and(|first| first.origin() == attempt.url().origin());
-        if same && attempt.url().scheme() == "https" && attempt.previous().len() <= 5 {
+        if follows(attempt.previous(), attempt.url()) {
             attempt.follow()
         } else {
             attempt.stop()
         }
     })
+}
+
+/// Whether a request that went through `previous` (the URLs it asked
+/// so far, the first being the one the client was given) follows a
+/// redirection to `next`: the rule of [`redirects`], apart from the
+/// client that applies it.
+fn follows(previous: &[Url], next: &Url) -> bool {
+    let same = previous
+        .first()
+        .is_some_and(|first| first.origin() == next.origin());
+    same && next.scheme() == "https" && previous.len() <= 5
 }
 
 /// What one sync may keep of the transactions it reads, those the wallet
@@ -453,6 +589,32 @@ pub(crate) fn height_limit(network: Network, now: u64) -> u32 {
     u32::try_from(elapsed / FASTEST_BLOCK_SECS).unwrap_or(u32::MAX)
 }
 
+/// The least time a tip proven at a moment is given to grow from it,
+/// in seconds: a year. The moment is the device's clock at the sync
+/// that proved it, and a clock may have been ahead then, or set back
+/// since: a year of blocks at one a minute is some ten years of the
+/// real chain.
+const PROVEN_TIP_SLACK_SECS: u64 = 365 * 24 * 3_600;
+
+/// The highest block a chain of `network` can have reached at `now`,
+/// knowing that a sync proved `height` its tip at `at`, both in unix
+/// seconds: one block a minute since then, ten times any pace there
+/// is, and never less than a year of them ([`PROVEN_TIP_SLACK_SECS`]),
+/// so that a device left off for months, or a clock gone wrong, still
+/// reads the blocks found meanwhile. Never above [`height_limit`].
+/// Mainnet alone binds a tip to its height ([`proof::height`]): on the
+/// other networks the tip of a sync is a server's word, and the limit
+/// stays [`height_limit`].
+pub(crate) fn height_limit_from(network: Network, height: u32, at: u64, now: u64) -> u32 {
+    let limit = height_limit(network, now);
+    if network != Network::Mainnet {
+        return limit;
+    }
+    let elapsed = now.saturating_sub(at).max(PROVEN_TIP_SLACK_SECS);
+    let margin = u32::try_from(elapsed / FASTEST_BLOCK_SECS).unwrap_or(u32::MAX);
+    height.saturating_add(margin).min(limit)
+}
+
 pub(crate) use proof::has_proof_of_work;
 
 /// Whether a backend URL points at a Tor hidden service. Onion hosts
@@ -463,6 +625,12 @@ pub(crate) use proof::has_proof_of_work;
 /// for a clearnet host would hand its name to the resolver.
 pub(crate) fn is_onion(url: &str) -> bool {
     host_of(url).is_some_and(|host| is_onion_host(&host))
+}
+
+/// What a connection that would leave without Tor is refused with when
+/// `host` is a hidden service.
+pub(crate) fn onion_needs_tor(host: &str) -> String {
+    format!("{host} is an onion address and needs Tor")
 }
 
 /// Whether a bare host name is a hidden service, in whatever case it
@@ -618,7 +786,9 @@ pub(crate) fn endpoints(
     match config {
         // A chosen operator is the only endpoint: the point of picking
         // one is that no other host sees these addresses.
-        BackendConfig::Public { server: Some(id) } => match public::find(network, id) {
+        BackendConfig::Public {
+            server: Some(id), ..
+        } => match public::find(network, id) {
             Some(entry) => Ok(vec![match entry.protocol() {
                 public::ServerProtocol::Esplora => Endpoint::Esplora(entry.url().to_owned()),
                 public::ServerProtocol::Electrum => Endpoint::Electrum(electrum::Target::new(
@@ -631,7 +801,14 @@ pub(crate) fn endpoints(
             // ([`BackendConfig::retired_server`]).
             None => automatic_endpoints(network),
         },
-        BackendConfig::Public { server: None } => automatic_endpoints(network),
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        } => automatic_endpoints(network),
+        BackendConfig::Public {
+            server: None,
+            tor: true,
+        } => onion_endpoints(network),
         BackendConfig::CustomEsplora { url, .. } => Ok(vec![Endpoint::Esplora(url.clone())]),
         BackendConfig::CustomElectrum { url, .. } => Ok(vec![Endpoint::Electrum(
             electrum::Target::new(url.clone(), pin_for(certs, url)),
@@ -653,6 +830,29 @@ fn automatic_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
         .iter()
         .map(|url| Endpoint::Esplora((*url).to_owned()))
         .collect())
+}
+
+/// The public Esplora rotation through Tor: the onion addresses of its
+/// operators, and nothing in the clear, even when no onion is listed
+/// for the network.
+fn onion_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
+    let urls = public::onion_rotation(network);
+    if urls.is_empty() {
+        return Err(CoreError::BackendUnavailable(format!(
+            "no public server over Tor exists for {network}"
+        )));
+    }
+    Ok(urls
+        .iter()
+        .map(|url| Endpoint::Esplora((*url).to_owned()))
+        .collect())
+}
+
+/// The operator of an onion endpoint of the catalogue, which its host
+/// does not tell: see [`public::onion_operator`]. `None` for any other
+/// endpoint.
+pub(crate) fn onion_operator(endpoint: &Endpoint) -> Option<&'static str> {
+    host_of(endpoint.url()).and_then(|host| public::onion_operator(&host))
 }
 
 /// How long a whole sync attempt against one endpoint may take, every
@@ -718,6 +918,14 @@ pub(crate) struct Plan {
 pub(crate) struct Scan {
     pub keychain: KeychainKind,
     pub spks: Box<dyn Iterator<Item = (u32, ScriptBuf)> + Send>,
+    /// The last index of the keychain the wallet revealed, when the walk
+    /// starts at or below it: the gap counts from there at the least. A
+    /// routine sync reads every revealed script and walks on from the
+    /// next one; a walk from the first script, which stops a gap past
+    /// the last one paid, would otherwise leave out an address handed
+    /// out further, by "New address" or on the device a backup came
+    /// from, and what was paid past it.
+    pub revealed: Option<u32>,
 }
 
 /// How much of each script an Esplora server is asked for. Either way
@@ -749,6 +957,11 @@ pub(crate) struct Held {
     /// What the wallet holds for each script it revealed, and each
     /// script of the plan.
     pub scripts: HashMap<ScriptBuf, ScriptFacts>,
+    /// Every script the wallet counts as its own: the ones it revealed,
+    /// and the ones past them it looks ahead to. A coin on one of them
+    /// is a coin of the wallet's, and what a transaction spending it
+    /// sends.
+    pub ours: HashSet<ScriptBuf>,
     /// Every output of the graph's transactions and every coin it holds
     /// alone, added up: see [`check_amounts`].
     pub sats: u64,
@@ -1074,11 +1287,17 @@ pub(crate) fn send_order(
     };
     endpoints.retain(|endpoint| *endpoint != live);
     let live_host = host_of(live.url());
+    let live_operator = onion_operator(&live);
     let web = endpoints.iter().position(|endpoint| {
         matches!(endpoint, Endpoint::Esplora(_))
-            && live_host
-                .as_deref()
-                .is_some_and(|host| same_operator(host, &endpoint.label()))
+            && match live_operator {
+                // An onion of the catalogue: its operator's onion web
+                // API, which no host would tell.
+                Some(operator) => onion_operator(endpoint) == Some(operator),
+                None => live_host
+                    .as_deref()
+                    .is_some_and(|host| same_operator(host, &endpoint.label())),
+            }
     });
     let web = web.map(|position| endpoints.remove(position));
     let first: Vec<Endpoint> = match (purpose, web) {
@@ -1415,6 +1634,36 @@ pub(crate) async fn fetch_address_history(
 mod tests {
     use super::*;
 
+    /// A server's words lose what shows nothing and what stacks on the
+    /// character before it, and keep the letters around them, accented
+    /// ones written as one character included.
+    #[test]
+    fn a_servers_words_keep_only_what_shows_on_its_line() {
+        let unseen = [
+            '\u{00AD}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{FEFF}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ];
+        for c in unseen {
+            assert_eq!(server_words(&format!("a{c}b")), "ab", "{:X}", c as u32);
+        }
+        let stacked = [
+            '\u{0300}', '\u{036F}', '\u{1AB0}', '\u{1DC0}', '\u{20D0}', '\u{FE20}', '\u{FE0F}',
+        ];
+        for c in stacked {
+            let piled: String = std::iter::repeat_n(c, 50).collect();
+            assert_eq!(server_words(&format!("Z{piled}!")), "Z!", "{:X}", c as u32);
+        }
+        assert_eq!(server_words("café déjà"), "café déjà");
+    }
+
     /// What tells a client that reads the environment's proxy from one
     /// that does not, whatever this machine's environment holds.
     #[test]
@@ -1424,6 +1673,50 @@ mod tests {
             "reqwest's default does"
         );
         assert!(!takes_a_proxy(&http_client().build().unwrap()));
+    }
+
+    /// Plain TCP to an Electrum server and plain HTTP to an Esplora are
+    /// in the clear; TLS, a hidden service and every public server of
+    /// the catalogue are not.
+    #[test]
+    fn a_server_is_in_the_clear_without_tls_outside_tor() {
+        const ONION: &str = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567";
+        let electrum = |url: &str| BackendConfig::CustomElectrum {
+            url: url.to_owned(),
+            own_node: false,
+        };
+        let esplora = |url: &str| BackendConfig::CustomEsplora {
+            url: url.to_owned(),
+            own_node: false,
+        };
+        assert!(electrum("tcp://node.example:50001").is_cleartext());
+        assert!(electrum("TCP://192.168.1.10:50001").is_cleartext());
+        assert!(esplora("http://node.example/api").is_cleartext());
+        // Older spellings a vault may still hold are plain TCP too.
+        assert!(electrum("umbrel.local:50001:t").is_cleartext());
+        assert!(electrum(" tcp://node.example:50001 ").is_cleartext());
+        assert!(!electrum(&format!(" tcp://{ONION}.onion:50001")).is_cleartext());
+        assert!(!electrum("ssl://node.example:50002").is_cleartext());
+        assert!(!esplora("https://node.example/api").is_cleartext());
+        assert!(!electrum(&format!("tcp://{ONION}.onion:50001")).is_cleartext());
+        assert!(!esplora(&format!("http://{ONION}.onion/api")).is_cleartext());
+        assert!(
+            !BackendConfig::Public {
+                server: None,
+                tor: false,
+            }
+            .is_cleartext()
+        );
+        // What makes the public backend never in the clear.
+        for network in Network::ALL {
+            for server in public::public_servers(network) {
+                assert!(
+                    server.url.starts_with("https://") || server.url.starts_with("ssl://"),
+                    "{} is a public server without TLS",
+                    server.url
+                );
+            }
+        }
     }
 
     /// A hidden service is one whatever case its name was read in: a QR
@@ -1592,7 +1885,8 @@ mod tests {
         );
         assert_eq!(
             BackendConfig::Public {
-                server: Some("electrum:electrum.blockstream.info".to_owned())
+                server: Some("electrum:electrum.blockstream.info".to_owned()),
+                tor: false,
             }
             .label(Network::Mainnet),
             "electrum.blockstream.info:50002"
@@ -1612,6 +1906,7 @@ mod tests {
         );
         let chosen = BackendConfig::Public {
             server: Some("blockstream.info".to_owned()),
+            tor: false,
         };
         assert_eq!(
             serde_json::to_string(&chosen).unwrap(),
@@ -1624,6 +1919,49 @@ mod tests {
             .unwrap(),
             chosen
         );
+    }
+
+    /// The automatic backend through Tor shows in the stored form only
+    /// once turned on, and reads back the same; off, it is the shape
+    /// every earlier vault carries.
+    #[test]
+    fn the_tor_switch_is_stored_only_when_on() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        let stored = r#"{"type":"public_esplora","tor":true}"#;
+        assert_eq!(serde_json::to_string(&over_tor).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_str::<BackendConfig>(stored).unwrap(),
+            over_tor
+        );
+        assert_eq!(over_tor.clone().canonical().unwrap(), over_tor);
+        let off = BackendConfig::Public {
+            server: None,
+            tor: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&off).unwrap(),
+            r#"{"type":"public_esplora"}"#
+        );
+    }
+
+    /// Tor goes with the automatic rotation only: a chosen server
+    /// through Tor is refused, from the settings as from a backup, and
+    /// never reached.
+    #[test]
+    fn a_chosen_server_through_tor_is_refused() {
+        let stored = r#"{"type":"public_esplora","server":"blockstream.info","tor":true}"#;
+        let config: BackendConfig = serde_json::from_str(stored).unwrap();
+        assert!(matches!(
+            config.clone().canonical(),
+            Err(CoreError::InvalidInput {
+                kind: "backend",
+                ..
+            })
+        ));
+        assert!(endpoints(&config, Network::Mainnet, &TrustedCerts::new()).is_err());
     }
 
     /// A custom backend stored before the switch existed reads as a
@@ -1668,6 +2006,7 @@ mod tests {
         let none = TrustedCerts::new();
         let esplora = BackendConfig::Public {
             server: Some("mempool.emzy.de".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&esplora, Network::Testnet4, &none).unwrap(),
@@ -1677,6 +2016,7 @@ mod tests {
         );
         let electrum = BackendConfig::Public {
             server: Some("electrum:blackie.c3-soft.com".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&electrum, Network::Testnet4, &none).unwrap(),
@@ -1700,6 +2040,7 @@ mod tests {
         let pinned = certs.values().next().cloned();
         let catalogue = BackendConfig::Public {
             server: Some("electrum:blackie.c3-soft.com".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&catalogue, Network::Testnet4, &certs).unwrap(),
@@ -1794,6 +2135,7 @@ mod tests {
         for gone in ["gone.example.org", "electrum:frigate.2140.dev"] {
             let retired = BackendConfig::Public {
                 server: Some(gone.to_owned()),
+                tor: false,
             };
             assert_eq!(
                 endpoints(&retired, Network::Mainnet, &none).unwrap(),
@@ -1995,6 +2337,40 @@ mod tests {
             assert!(height_limit(network, 0) > 1_000_000, "{network}");
         }
         assert_eq!(height_limit(Network::Regtest, now), u32::MAX);
+    }
+
+    /// From a mainnet tip a sync proved, the highest tip is a year of
+    /// blocks at one a minute past it, more the longer since, and never
+    /// past what the clock alone allows. Elsewhere, the clock alone.
+    #[test]
+    fn a_proven_tip_bounds_the_tips_after_it() {
+        const YEAR: u64 = 365 * 24 * 3600;
+        let now = 1_790_812_800 + YEAR;
+        let tip = 950_000;
+        let bound = height_limit_from(Network::Mainnet, tip, now, now);
+        assert_eq!(bound, tip + 525_600);
+        assert!(bound < 9_000_000);
+        // Off for two years: more room, two years of blocks a minute.
+        let later = height_limit_from(Network::Mainnet, tip, now, now + 2 * YEAR);
+        assert_eq!(later, tip + 2 * 525_600);
+        // Proven by a clock far ahead, now set right: still a year.
+        assert_eq!(
+            height_limit_from(Network::Mainnet, tip, now + 5 * YEAR, now),
+            tip + 525_600
+        );
+        // A stamp written before heights were proven is no tighter than
+        // the clock.
+        assert_eq!(
+            height_limit_from(Network::Mainnet, u32::MAX, now, now),
+            height_limit(Network::Mainnet, now)
+        );
+        for network in [Network::Signet, Network::Testnet4, Network::Regtest] {
+            assert_eq!(
+                height_limit_from(network, tip, now, now),
+                height_limit(network, now),
+                "{network}"
+            );
+        }
     }
 
     /// A mainnet header is held to the work its target asks for; a signet
@@ -2468,6 +2844,56 @@ mod tests {
         );
     }
 
+    /// Through Tor, the operator of the watch's onion server is the one
+    /// the catalogue names, which no onion host tells: Blockstream's
+    /// onion web API goes with its onion Electrum server, and nothing
+    /// sent leaves the onions.
+    #[test]
+    fn what_is_sent_through_tor_goes_to_the_operator_of_the_watch_first() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        let rotation = endpoints(&over_tor, Network::Mainnet, &TrustedCerts::new()).unwrap();
+        let live = Endpoint::Electrum(electrum::Target::new(
+            "tcp://btcmxqzlrigojf2sdp6ekwjibucdqifpw34yidjez3x7ecdtbkuzavid.onion:50001",
+            None,
+        ));
+        let web = Endpoint::Esplora(
+            "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api".to_owned(),
+        );
+        let preview = send_order(rotation.clone(), Some(live.clone()), Purpose::Preview);
+        assert_eq!(preview[..2], [web.clone(), live.clone()]);
+        let broadcast = send_order(rotation.clone(), Some(live.clone()), Purpose::Broadcast);
+        assert_eq!(broadcast[..2], [live.clone(), web.clone()]);
+        for sent in [preview, broadcast] {
+            assert_eq!(sent.len(), rotation.len() + 1);
+            assert!(sent.iter().all(Endpoint::is_onion), "{sent:?}");
+        }
+    }
+
+    /// The automatic backend through Tor syncs from the onions of its
+    /// operators and from nothing in the clear; where no operator
+    /// publishes one, from nothing at all, never the rotation in the
+    /// clear.
+    #[test]
+    fn the_automatic_backend_through_tor_reaches_onions_only() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        for network in [Network::Mainnet, Network::Signet, Network::Testnet4] {
+            let reached = endpoints(&over_tor, network, &TrustedCerts::new()).unwrap();
+            assert!(!reached.is_empty(), "{network}");
+            assert!(reached.iter().all(Endpoint::is_onion), "{reached:?}");
+            assert!(needs_tor(&reached));
+        }
+        assert!(matches!(
+            endpoints(&over_tor, Network::Regtest, &TrustedCerts::new()),
+            Err(CoreError::BackendUnavailable(_))
+        ));
+    }
+
     /// The node's words for a transaction it already holds, in its
     /// mempool or in a block, whichever server passes them on; any other
     /// refusal is not that.
@@ -2553,5 +2979,85 @@ mod tests {
         // The words are the node's, cut to a line a screen holds.
         let long = node_verdict(&format!("bad-txns-{}", "x".repeat(1 << 20))).unwrap();
         assert_eq!(long.chars().count(), 201);
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    /// A service that moves a path on its own host is followed.
+    #[test]
+    fn a_redirection_within_the_same_origin_is_followed() {
+        let first = [url("https://esplora.example/api/blocks/tip/height")];
+        assert!(follows(&first, &url("https://esplora.example/v2/tip")));
+        // The default port written out is the same origin.
+        assert!(follows(&first, &url("https://esplora.example:443/v2/tip")));
+        let custom = [url("https://esplora.example:8443/api")];
+        assert!(follows(&custom, &url("https://esplora.example:8443/v2")));
+    }
+
+    /// Another host is another service, whose route was never checked.
+    #[test]
+    fn a_redirection_to_another_host_is_refused() {
+        let first = [url("https://esplora.example/api")];
+        assert!(!follows(&first, &url("https://elsewhere.example/api")));
+        assert!(!follows(&first, &url("https://sub.esplora.example/api")));
+    }
+
+    /// Another port on the same host is another service too.
+    #[test]
+    fn a_redirection_to_another_port_is_refused() {
+        let first = [url("https://esplora.example/api")];
+        assert!(!follows(&first, &url("https://esplora.example:8443/api")));
+        let custom = [url("https://esplora.example:8443/api")];
+        assert!(!follows(&custom, &url("https://esplora.example/api")));
+    }
+
+    /// A step from HTTPS down to HTTP sends the request in the clear.
+    #[test]
+    fn a_redirection_from_https_to_http_is_refused() {
+        let first = [url("https://esplora.example/api")];
+        assert!(!follows(&first, &url("http://esplora.example/api")));
+        assert!(!follows(&first, &url("http://esplora.example:443/api")));
+    }
+
+    /// Even within one origin, a redirection followed only over HTTPS:
+    /// a client given a plain `http` URL does not follow one more.
+    #[test]
+    fn a_redirection_over_plain_http_is_refused() {
+        let first = [url("http://esplora.example/api")];
+        assert!(!follows(&first, &url("http://esplora.example/v2")));
+    }
+
+    /// Later in a chain, a redirection is still held to the origin of the
+    /// URL the client was given, never to that of the step before it.
+    #[test]
+    fn the_origin_is_the_one_the_client_was_given() {
+        let chain = [
+            url("https://esplora.example/api"),
+            url("https://esplora.example/v2"),
+        ];
+        assert!(follows(&chain, &url("https://esplora.example/v3")));
+        assert!(!follows(&chain, &url("https://elsewhere.example/v3")));
+        // Were the step before the one off the origin, its own origin
+        // would still not be the client's.
+        let strayed = [
+            url("https://esplora.example/api"),
+            url("https://elsewhere.example/v2"),
+        ];
+        assert!(!follows(&strayed, &url("https://elsewhere.example/v3")));
+    }
+
+    /// Five redirections are followed, the sixth ends the request.
+    #[test]
+    fn the_sixth_redirection_is_refused() {
+        let hop = |n: usize| url(&format!("https://esplora.example/hop/{n}"));
+        let asked: Vec<Url> = (0..=6).map(hop).collect();
+        // `previous` holds what was asked so far: the redirection to
+        // hop `n` comes after n URLs.
+        for n in 1..=5 {
+            assert!(follows(&asked[..n], &hop(n)), "redirection {n}");
+        }
+        assert!(!follows(&asked[..6], &hop(6)), "redirection 6");
     }
 }

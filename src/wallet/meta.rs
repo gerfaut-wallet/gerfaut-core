@@ -13,6 +13,11 @@ use crate::wallet::snapshot::BalanceSnapshot;
 /// addresses after which scanning stops.
 pub const DEFAULT_GAP_LIMIT: u32 = 20;
 
+/// The gap limits a user may set: a setting outside them is refused, and a
+/// backup that carries one is brought back inside.
+pub const MIN_GAP_LIMIT: u32 = 1;
+pub const MAX_GAP_LIMIT: u32 = 500;
+
 /// What a wallet is made of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -145,6 +150,13 @@ pub enum WalletIcon {
     #[default]
     #[serde(other)]
     Wallet,
+}
+
+impl WalletIcon {
+    /// Whether this is the generic wallet, the icon nobody chose.
+    pub fn is_generic(&self) -> bool {
+        *self == WalletIcon::Wallet
+    }
 }
 
 /// A wallet's identity as the apps read it: what the vault keeps of it

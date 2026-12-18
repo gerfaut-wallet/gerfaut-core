@@ -237,6 +237,9 @@ impl WalletManager {
 /// vault is not written for it; a new one is saved as any chain state
 /// is: a save that fails keeps it in memory, and a later save writes it.
 pub(crate) fn keep_sync_failure(state: &mut ManagerState, id: &str, error: &CoreError) {
+    // Every sync that fails comes through here, whoever asked for it: the
+    // diagnostics keep its code.
+    crate::diagnostic::note(error.code());
     let Ok(record) = find_record_mut(&mut state.payload, id) else {
         return;
     };

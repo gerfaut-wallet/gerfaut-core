@@ -32,6 +32,18 @@ use crate::network::Network;
 /// kilobytes; anything larger is not wallet material.
 const MAX_INPUT_LEN: usize = 64 * 1024;
 
+/// Characters of a file's own text an error message quotes at most.
+const MAX_QUOTED_CHARS: usize = 80;
+
+/// A piece of the imported text, as an error message quotes it: the
+/// first [`MAX_QUOTED_CHARS`] characters, then `…` when there is more.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(MAX_QUOTED_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
 /// Script type of a wallet, kept explicit next to the descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -313,7 +325,7 @@ fn parse_bsms_record(input: &str) -> CoreResult<ParsedInput> {
                 kind: "bsms",
                 detail: format!(
                     "the first address in the record ({}) is not the one this descriptor derives ({derived}); the file may be altered or belong to another network",
-                    record.first_address
+                    quoted(&record.first_address)
                 ),
             });
         }
@@ -864,7 +876,16 @@ fn check_pair(
     external: &Descriptor<DescriptorPublicKey>,
     internal: &Descriptor<DescriptorPublicKey>,
 ) -> CoreResult<()> {
-    pair_holds(external, internal, true)
+    pair_holds(external, internal, true)?;
+    if external.has_wildcard() && !internal.has_wildcard() {
+        return Err(CoreError::InvalidInput {
+            kind: "descriptor",
+            detail: "the change descriptor has no wildcard (`/*`): every payment's change \
+                     would go to one address"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// [`check_pair`] for a pair that reaches the engine without the
@@ -1421,7 +1442,20 @@ fn classify_address(
     }
     // Canonical form: bech32 lowercased, base58 unchanged. The network
     // itself was validated just above.
-    let canonical = address.assume_checked().to_string();
+    let address = address.assume_checked();
+    // An address watched alone pays a key or a script someone holds:
+    // a witness program of a version or length no standard gives
+    // meaning to, or the keyless anchor, is not one.
+    use bdk_wallet::bitcoin::AddressType;
+    if matches!(address.address_type(), None | Some(AddressType::P2a)) {
+        return Err(CoreError::InvalidInput {
+            kind: "address",
+            detail: "this address is not tied to any key: outputs sent to it can be spent by \
+                     anyone, so it cannot be watched as a wallet"
+                .to_owned(),
+        });
+    }
+    let canonical = address.to_string();
     Ok(ParsedInput {
         kind: RecognizedKind::Address,
         networks,
@@ -1504,8 +1538,9 @@ fn parse_json_export(input: &str) -> CoreResult<ParsedInput> {
             && !derives_first(&parsed, first)
         {
             return Err(export_error(format!(
-                "the first address of `{account_key}` ({first}) is not the one its key \
-                 derives; the file may be altered"
+                "the first address of `{account_key}` ({}) is not the one its key \
+                 derives; the file may be altered",
+                quoted(first)
             )));
         }
         parsed.kind = RecognizedKind::WalletExport;
@@ -2159,8 +2194,7 @@ mod tests {
 
     /// A change descriptor that is one receive address, named by the
     /// last step of its key's path or of its origin, is refused: every
-    /// change would land there. A fixed change address that is no
-    /// receive address is left alone, as is a pair of ranged branches.
+    /// change would land there. A pair of ranged branches is left alone.
     #[test]
     fn a_change_that_is_a_receive_address_is_refused() {
         let receive = format!("wpkh({TPUB}/0/*)");
@@ -2175,12 +2209,11 @@ mod tests {
              change needs a path of its own"
         );
         assert!(refused(&format!("wpkh({TPUB}/0/0)")).contains("at index 0"));
-        // A fixed change address of the same key elsewhere: no proof.
+        // A fixed change address of the same key elsewhere is no receive
+        // address, and is refused at adding for having no wildcard.
         let other = format!("{receive}\nwpkh({TPUB}/1/0)");
-        assert_eq!(
-            parse_input(&other).unwrap().kind,
-            RecognizedKind::DescriptorPair
-        );
+        let error = parse_input(&other).unwrap_err().to_string();
+        assert!(error.contains("no wildcard"), "{error}");
         // And a backup holding such a pair is refused alike.
         let stored = |internal: &str| {
             check_stored_pair(&receive.parse().unwrap(), &internal.parse().unwrap())
@@ -2722,6 +2755,49 @@ mod tests {
         assert!(error.contains("another script type"), "{error}");
     }
 
+    #[test]
+    fn quoted_text_stops_at_eighty_characters() {
+        assert_eq!(quoted("tb1qshort"), "tb1qshort");
+        let exact = "é".repeat(MAX_QUOTED_CHARS);
+        assert_eq!(quoted(&exact), exact);
+        let long = format!("{exact}é");
+        assert_eq!(quoted(&long), format!("{exact}…"));
+    }
+
+    /// A file's own line in an error message is cut short, whichever of
+    /// the three checks quotes it.
+    #[test]
+    fn errors_quote_a_long_line_of_the_file_cut_short() {
+        let long = format!("tb1q{}", "x".repeat(4000));
+        let cut = format!("{}…", &long[..MAX_QUOTED_CHARS]);
+        let template = format!(
+            "wsh(sortedmulti(1,[9a6a2580/48'/1'/0'/2']{TPUB}/**,[00000000/48'/1'/0'/2']{TPUB}/**))"
+        );
+
+        let record = format!("BSMS 1.0\n{template}\n/0/*,/1/*\n{long}\n");
+        let error = parse_input(&record).unwrap_err().to_string();
+        assert!(error.contains(&format!("({cut})")), "{error}");
+        assert!(error.len() < 400, "{error}");
+
+        let restrictions = format!("/0/*,{long}");
+        let record = format!("BSMS 1.0\n{template}\n{restrictions}\ntb1q\n");
+        let error = parse_input(&record).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("`{}…`", &restrictions[..MAX_QUOTED_CHARS])),
+            "{error}"
+        );
+        assert!(error.len() < 400, "{error}");
+
+        let export = format!(
+            "{{\"chain\": \"XTN\", \"xfp\": \"0F056943\", \"bip84\": {{\"name\": \"p2wpkh\", \
+             \"xfp\": \"DEADBEEF\", \"deriv\": \"m/84h/1h/0h\", \"xpub\": \"{TPUB}\", \
+             \"first\": \"{long}\"}}}}"
+        );
+        let error = parse_input(&export).unwrap_err().to_string();
+        assert!(error.contains(&format!("({cut})")), "{error}");
+        assert!(error.len() < 400, "{error}");
+    }
+
     /// A hardened step after an extended key, or a hardened wildcard,
     /// asks a public key for a child only the private key can derive,
     /// and miniscript panics when asked for its address. Every way a
@@ -2981,6 +3057,47 @@ mod tests {
         check_stored_pair(&raw(XPUB, 0), &raw(XPUB, 1)).unwrap();
         assert!(check_stored_pair(&raw(XPUB, 0), &raw(XPUB_C, 1)).is_err());
         assert!(check_pair(&raw(XPUB, 0), &raw(XPUB, 1)).is_err());
+    }
+
+    /// An address that pays no key nor script anyone holds is refused at
+    /// adding; a taproot address, a witness version 1 program of 32
+    /// bytes, still reads.
+    #[test]
+    fn an_address_tied_to_no_key_is_refused() {
+        use bdk_wallet::bitcoin::{Address, KnownHrp, WitnessProgram, WitnessVersion};
+        let address = |version: WitnessVersion, len: usize| {
+            let program = WitnessProgram::new(version, &vec![7u8; len]).unwrap();
+            Address::from_witness_program(program, KnownHrp::Mainnet).to_string()
+        };
+        for input in [
+            address(WitnessVersion::V1, 20),
+            address(WitnessVersion::V2, 32),
+            address(WitnessVersion::V16, 2),
+            "bc1pfeessrawgf".to_owned(),
+        ] {
+            let error = parse_input(&input).unwrap_err().to_string();
+            assert!(error.contains("not tied to any key"), "{input}: {error}");
+        }
+        let taproot = parse_input(&address(WitnessVersion::V1, 32)).unwrap();
+        assert_eq!(taproot.kind, RecognizedKind::Address);
+    }
+
+    /// A pair whose receive descriptor ranges over addresses takes a
+    /// change descriptor that does too; read back from a vault or a
+    /// backup, such a pair still loads.
+    #[test]
+    fn a_change_descriptor_without_a_wildcard_is_refused() {
+        let error = parse_input(&format!("wpkh({XPUB}/0/*)\nwpkh({XPUB}/1/0)"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no wildcard"), "{error}");
+
+        let parsed = parse_input(&format!("wpkh({XPUB}/0/*)\nwpkh({XPUB}/1/*)")).unwrap();
+        assert_eq!(parsed.kind, RecognizedKind::DescriptorPair);
+
+        let receive = read_descriptor(&format!("wpkh({XPUB}/0/*)")).unwrap();
+        let change = read_descriptor(&format!("wpkh({XPUB}/1/0)")).unwrap();
+        check_stored_pair(&receive, &change).unwrap();
     }
 
     #[test]

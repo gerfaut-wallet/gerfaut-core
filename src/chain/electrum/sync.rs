@@ -39,7 +39,7 @@ use crate::chain::proof::{
 };
 use crate::chain::{
     ANOTHER_NETWORK, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Scan, Synced, TIP_LAG_MAX,
-    follows_far_below, has_proof_of_work, height_limit,
+    UNWORKED_BLOCK, follows_far_below, has_proof_of_work, height_limit,
 };
 use crate::network::Network;
 
@@ -121,41 +121,64 @@ pub(crate) fn run(client: &impl ElectrumApi, plan: Plan) -> Result<Synced, Error
 
     let mut last_active = BTreeMap::new();
     let gap = (stop_gap as usize).max(1);
-    for Scan { keychain, mut spks } in scans {
+    for Scan {
+        keychain,
+        spks,
+        revealed,
+    } in scans
+    {
+        let mut spks = spks.peekable();
         let mut unused = 0usize;
         'scan: loop {
-            let batch: Vec<(u32, ScriptBuf)> = spks
-                .by_ref()
-                .take(walk_batch(stop_gap, gap - unused))
-                .collect();
+            // Up to the last address revealed, the batches are as long as
+            // a routine sync's: it asks for every one of them already, so
+            // the server learns nothing a short batch would keep from it.
+            let size = match (revealed, spks.peek()) {
+                (Some(last), Some((index, _))) if *index <= last => {
+                    usize::try_from(last - index).map_or(LIST_BATCH, |n| (n + 1).min(LIST_BATCH))
+                }
+                _ => walk_batch(stop_gap, gap - unused),
+            };
+            let batch: Vec<(u32, ScriptBuf)> = spks.by_ref().take(size).collect();
             if batch.is_empty() {
                 break;
             }
             let histories = super::patiently(|| {
                 client.batch_script_get_history(batch.iter().map(|(_, s)| s.as_script()))
             })?;
+            let mut walked = Vec::with_capacity(batch.len());
             for ((index, script), history) in batch.iter().zip(histories) {
+                let history = stood_by(client, told, &held, script, history)?;
+                if let Some(history) = &history {
+                    pass.take(script, history, &chain);
+                }
+                covered.insert(script.clone());
+                walked.push((index, script, history));
+            }
+            // The transactions listed are read now rather than at the end:
+            // whether a script was paid is theirs to say.
+            pass.fetch_missing(client)?;
+            for (index, script, history) in walked {
                 // Set aside, it holds something the wallet holds: it is
                 // used, the scan goes on past it, and the wallet reveals
                 // it.
-                let Some(history) = stood_by(client, told, &held, script, history)? else {
-                    covered.insert(script.clone());
+                let Some(history) = history else {
                     set_aside = true;
                     unused = 0;
                     last_active.insert(keychain, *index);
                     continue;
                 };
-                if history.is_empty() {
+                if pass.paid(script, &history) {
+                    unused = 0;
+                    last_active.insert(keychain, *index);
+                } else if revealed.is_some_and(|last| *index <= last) {
+                    unused = 0;
+                } else {
                     unused = unused.saturating_add(1);
                     if unused >= gap {
                         break 'scan;
                     }
-                } else {
-                    unused = 0;
-                    last_active.insert(keychain, *index);
                 }
-                pass.take(script, &history, &chain);
-                covered.insert(script.clone());
             }
         }
     }
@@ -279,7 +302,9 @@ impl Chain {
     ///
     /// A block of the wallet that holds a confirmation, in `confirmed`,
     /// and that the server replaces below its latest blocks, is replaced
-    /// on proof alone ([`prove_below_the_latest`]).
+    /// on proof alone ([`prove_below_the_latest`]); any other the server
+    /// replaces there, with a header that carries the work of its height
+    /// ([`worked_in_place`]).
     fn read(
         client: &impl ElectrumApi,
         local: &CheckPoint,
@@ -338,6 +363,7 @@ impl Chain {
                     });
                 }
                 same_network(client, &local, &mut network_checked)?;
+                worked_in_place(network, at, &header)?;
             }
             return Err(Error::Message(
                 "the server's chain never meets the wallet's".to_owned(),
@@ -361,14 +387,16 @@ impl Chain {
         let mut agreement = None;
         for checkpoint in local.iter() {
             let at = checkpoint.height();
-            let hash = match hashes.get(&at) {
-                Some(hash) => *hash,
+            // A header read here, below the latest blocks, which were
+            // checked already.
+            let (hash, read) = match hashes.get(&at) {
+                Some(hash) => (*hash, None),
                 None => {
                     let header = client.block_header(at as usize)?;
                     let hash = header.block_hash();
                     hashes.insert(at, hash);
                     headers.insert(at, header);
-                    hash
+                    (hash, Some(header))
                 }
             };
             if hash == checkpoint.hash() {
@@ -376,6 +404,9 @@ impl Chain {
                 break;
             }
             same_network(client, &local, &mut network_checked)?;
+            if let Some(header) = read {
+                worked_in_place(network, at, &header)?;
+            }
         }
         let agreement = agreement.ok_or_else(|| {
             Error::Message("the server's chain never meets the wallet's".to_owned())
@@ -507,6 +538,18 @@ fn prove_below_the_latest(
     Ok(())
 }
 
+/// Refuses a header the server puts at `at` in place of the wallet's
+/// block without the work `network` asks for there
+/// ([`has_proof_of_work`]): it goes into the wallet's chain as the block
+/// of that height, a confirmation there or not.
+fn worked_in_place(network: Network, at: u32, header: &Header) -> Result<(), Error> {
+    if has_proof_of_work(network, at, header) {
+        Ok(())
+    } else {
+        Err(Error::Message(UNWORKED_BLOCK.to_owned()))
+    }
+}
+
 /// Refuses a server of another network, once its chain and the
 /// wallet's have disagreed on a block: their genesis blocks differ, and
 /// walking down to it would take a request for every block the wallet
@@ -583,6 +626,28 @@ impl Pass<'_> {
         }
     }
 
+    /// Whether a script walked past what the wallet knows was paid: a
+    /// transaction its history lists, held or read and so hashed to its
+    /// txid, pays it, or the wallet already holds a transaction on it. A
+    /// history the server lists is its word alone, and paying a script
+    /// takes knowing it, where the server is only given its hash: a walk
+    /// goes no further than what was paid, and the server learns of no
+    /// more than the gap past the last address paid. The transactions
+    /// listed are to be read first ([`Pass::fetch_missing`]).
+    fn paid(&self, script: &ScriptBuf, history: &[GetHistoryRes]) -> bool {
+        self.held
+            .scripts
+            .get(script)
+            .is_some_and(|facts| !facts.expected.is_empty())
+            || history.iter().any(|entry| {
+                self.held
+                    .txs
+                    .get(&entry.tx_hash)
+                    .or_else(|| self.fetched.get(&entry.tx_hash))
+                    .is_some_and(|tx| tx.output.iter().any(|out| out.script_pubkey == *script))
+            })
+    }
+
     /// Asks for the transactions the wallet lacks.
     fn fetch_missing(&mut self, client: &impl ElectrumApi) -> Result<(), Error> {
         let wanted = std::mem::take(&mut self.wanted);
@@ -647,7 +712,7 @@ impl Pass<'_> {
         missing.sort_unstable();
         missing.dedup();
         for heights in missing.chunks(LIST_BATCH) {
-            match client.batch_block_header(heights.iter().copied()) {
+            match batch_headers(client, heights) {
                 Ok(headers) if headers.len() == heights.len() => {
                     for (height, header) in heights.iter().zip(headers) {
                         chain.headers.insert(*height, header);
@@ -804,8 +869,17 @@ fn branches(
     client: &impl ElectrumApi,
     batch: &[(Txid, u32)],
 ) -> Result<Vec<Option<electrum_client::GetMerkleRes>>, Error> {
-    let asked = batch.iter().map(|(txid, height)| (*txid, *height as usize));
-    match client.batch_transaction_get_merkle(asked) {
+    let mut asked = Batch::default();
+    for (txid, height) in batch {
+        asked.transaction_get_merkle(&(*txid, *height as usize));
+    }
+    let proofs = answers(client, &asked).and_then(|answers| {
+        answers
+            .into_iter()
+            .map(|answer| serde_json::from_value(answer).map_err(Error::JSON))
+            .collect::<Result<Vec<electrum_client::GetMerkleRes>, Error>>()
+    });
+    match proofs {
         Ok(proofs) if proofs.len() == batch.len() => Ok(proofs.into_iter().map(Some).collect()),
         Ok(_) => Err(super::raised(Fault::false_proof())),
         Err(error) if refused(&error) => batch
@@ -923,7 +997,7 @@ pub(crate) fn prove_heights(
             Err(error) => return Err(error),
         };
         let txids: Vec<Txid> = found.iter().map(|found| found.tx_hash).collect();
-        let coinbases = match super::patiently(|| client.batch_transaction_get(txids.iter())) {
+        let coinbases = match super::patiently(|| batch_txs(client, &txids)) {
             Ok(coinbases) => coinbases,
             Err(error) if refused(&error) => {
                 one_by_one(&mut verdicts)?;
@@ -959,8 +1033,7 @@ fn coinbase_positions(
             ],
         );
     }
-    client
-        .batch_call(&batch)?
+    answers(client, &batch)?
         .into_iter()
         .map(|answer| serde_json::from_value(answer).map_err(Error::JSON))
         .collect()
@@ -990,7 +1063,7 @@ pub(crate) fn chains_from(
                 vec![Param::Usize(*from as usize), Param::Usize(*count as usize)],
             );
         }
-        let answers = match super::patiently(|| client.batch_call(&asked)) {
+        let answers = match super::patiently(|| answers(client, &asked)) {
             Ok(answers) if answers.len() == batch.len() => answers,
             Ok(_) => return Err(Error::Message("unexpected response".to_owned())),
             Err(error) if refused(&error) => {
@@ -1067,6 +1140,61 @@ fn refused(error: &Error) -> bool {
         Error::AllAttemptsErrored(errors) => errors.last().is_some_and(refused),
         _ => false,
     }
+}
+
+/// The answers to `batch`, in its order, for a caller that asks each
+/// request alone when the batch is refused. The client of BDK reads the
+/// error of an answer only when it is the one it waits for: the refusal
+/// of a later request, from a server that answers out of order, reaches
+/// it as a `null` result, which no method asked here answers. A `null`
+/// is taken for the refusal it stands for.
+fn answers(client: &impl ElectrumApi, batch: &Batch) -> Result<Vec<serde_json::Value>, Error> {
+    let answers = client.batch_call(batch)?;
+    if answers.iter().any(serde_json::Value::is_null) {
+        return Err(Error::Protocol(serde_json::Value::String(
+            "a request of the batch was refused".to_owned(),
+        )));
+    }
+    Ok(answers)
+}
+
+/// The headers at `heights`, in one batch: see [`answers`].
+fn batch_headers(client: &impl ElectrumApi, heights: &[u32]) -> Result<Vec<Header>, Error> {
+    let mut batch = Batch::default();
+    for height in heights {
+        batch.block_header(*height);
+    }
+    answers(client, &batch)?
+        .iter()
+        .map(|answer| {
+            let hex = answer
+                .as_str()
+                .ok_or_else(|| Error::InvalidResponse(answer.clone()))?;
+            Ok(bdk_wallet::bitcoin::consensus::deserialize(
+                &Vec::<u8>::from_hex(hex)?,
+            )?)
+        })
+        .collect()
+}
+
+/// The transactions `txids` name, in one batch: see [`answers`]. Each
+/// is taken as sent; the caller checks what it is.
+fn batch_txs(client: &impl ElectrumApi, txids: &[Txid]) -> Result<Vec<Transaction>, Error> {
+    let mut batch = Batch::default();
+    for txid in txids {
+        batch.transaction_get(txid);
+    }
+    answers(client, &batch)?
+        .iter()
+        .map(|answer| {
+            let hex = answer
+                .as_str()
+                .ok_or_else(|| Error::InvalidResponse(answer.clone()))?;
+            Ok(bdk_wallet::bitcoin::consensus::deserialize(
+                &Vec::<u8>::from_hex(hex)?,
+            )?)
+        })
+        .collect()
 }
 
 /// Asks for transactions by txid, a batch at a time, and refuses one
