@@ -39,6 +39,13 @@
         "name": "Handed over",
         "reason": "descriptor error: the change descriptor does not spend under the receive descriptor's keys and conditions: change would go to another wallet"
       }
+    ],
+    "caught_up": [
+      {
+        "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13",
+        "name": "Travel",
+        "last_receive_index": 9
+      }
     ]
   }
 }

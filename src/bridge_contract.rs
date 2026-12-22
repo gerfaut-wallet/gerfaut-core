@@ -44,7 +44,7 @@ use serde::Serialize;
 
 use crate::backup::{
     self, BackupBackendPreview, BackupBundle, BackupOptions, BackupPreview, BackupWalletPreview,
-    ImportChoices, ImportReport, RefusedWallet,
+    CaughtUpWallet, ImportChoices, ImportReport, RefusedWallet,
 };
 use crate::broadcast::{
     self, BroadcastReport, BroadcastStanding, BroadcastStatus, DecodedInput, DecodedTx,
@@ -2011,6 +2011,7 @@ fn files() -> Vec<Fixture> {
             kind: descriptors_kind(),
             already_watched: false,
             refused: None,
+            last_receive_index: Some(4),
         },
         BackupWalletPreview {
             index: 1,
@@ -2021,6 +2022,7 @@ fn files() -> Vec<Fixture> {
             },
             already_watched: true,
             refused: None,
+            last_receive_index: None,
         },
         BackupWalletPreview {
             index: 2,
@@ -2029,17 +2031,36 @@ fn files() -> Vec<Fixture> {
             kind: handed_over.clone(),
             already_watched: false,
             refused: Some(handed_over_refusal.clone()),
+            last_receive_index: None,
+        },
+        BackupWalletPreview {
+            index: 3,
+            name: "Travel".to_owned(),
+            network: Network::Signet,
+            kind: descriptors_kind(),
+            already_watched: true,
+            refused: None,
+            last_receive_index: Some(9),
         },
     ];
     let backend = BackupBackendPreview {
         network: Network::Mainnet,
         backend: "electrum.example.org".to_owned(),
         cleartext: false,
+        own_node: false,
+        leaves_tor: true,
     };
     let cleartext = BackupBackendPreview {
         network: Network::Signet,
         backend: "umbrel.local".to_owned(),
         cleartext: true,
+        own_node: true,
+        leaves_tor: false,
+    };
+    let caught_up = CaughtUpWallet {
+        wallet_id: SAVINGS.to_owned(),
+        name: "Travel".to_owned(),
+        last_receive_index: 9,
     };
 
     vec![
@@ -2078,6 +2099,7 @@ fn files() -> Vec<Fixture> {
                 ("new", previews[0].clone()),
                 ("already_watched", previews[1].clone()),
                 ("refused", previews[2].clone()),
+                ("catching_up", previews[3].clone()),
             ],
         ),
         fixture(
@@ -2140,9 +2162,11 @@ fn files() -> Vec<Fixture> {
                         name: "Handed over".to_owned(),
                         reason: handed_over_refusal.clone(),
                     }],
+                    caught_up: vec![caught_up.clone()],
                 },
             )],
         ),
+        fixture("CaughtUpWallet", vec![("moved_forward", caught_up)]),
         fixture(
             "RefusedWallet",
             vec![(

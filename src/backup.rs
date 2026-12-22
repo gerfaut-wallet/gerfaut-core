@@ -178,6 +178,15 @@ pub struct BackupBackendPreview {
     /// [`BackendConfig::is_cleartext`]. The host alone does not say it.
     #[serde(default)]
     pub cleartext: bool,
+    /// Whether the backup marks this server as the person's own node: see
+    /// [`BackendConfig::is_own_node`]. The live watch then follows every
+    /// address there, with no limit.
+    #[serde(default)]
+    pub own_node: bool,
+    /// Whether this network goes through Tor on this device today, and
+    /// would no longer with this server in place.
+    #[serde(default)]
+    pub leaves_tor: bool,
 }
 
 /// One wallet of a backup, as the restore screen lists it.
@@ -200,6 +209,15 @@ pub struct BackupWalletPreview {
     /// takes, and for one already watched, which a restore skips anyway.
     #[serde(default)]
     pub refused: Option<String>,
+    /// The index of the last receive address the wallet has revealed
+    /// after a restore, when the restore reveals any: the addresses the
+    /// backup's device handed out, never offered as new again. For a
+    /// wallet this vault watches already, set only when the restore
+    /// moves it further than it stands, which it does whichever wallets
+    /// are chosen ([`ImportReport::caught_up`]). `None` when the wallet
+    /// starts from its first address, or stays where it is.
+    #[serde(default)]
+    pub last_receive_index: Option<u32>,
 }
 
 /// What to restore out of a backup.
@@ -224,6 +242,21 @@ pub struct ImportReport {
     /// watch them, as the preview marked them: not in `skipped`.
     #[serde(default)]
     pub refused: Vec<RefusedWallet>,
+    /// Wallets watched already that the restore moved forward, to the
+    /// receive addresses the backup's device had handed out. Each is
+    /// counted in `skipped` too: nothing else of it changed.
+    #[serde(default)]
+    pub caught_up: Vec<CaughtUpWallet>,
+}
+
+/// A wallet watched already that a restore moved forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaughtUpWallet {
+    pub wallet_id: String,
+    /// Its name in this vault, which may not be the backup's.
+    pub name: String,
+    /// The index of the last receive address it now has revealed.
+    pub last_receive_index: u32,
 }
 
 /// A wallet of a backup a restore left out because it cannot watch it.
