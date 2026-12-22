@@ -1779,6 +1779,108 @@ mod servers {
         server
     }
 
+    /// A mainnet wallet whose block at `height`, far below the latest and
+    /// holding no confirmation, is none of the chain's.
+    fn with_a_block_of_its_own(height: u32) -> Plan {
+        let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
+        let tip = CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        })
+        .extend([BlockId {
+            height,
+            hash: BlockHash::from_byte_array([0x11; 32]),
+        }])
+        .unwrap();
+        Plan {
+            tip,
+            ..plan(Network::Mainnet)
+        }
+    }
+
+    /// The block a server puts in place of one of the wallet's, far below
+    /// the latest, is the one of that height: the real block 702,861 is
+    /// taken there, and refused a block higher, where the work of its
+    /// period holds and its coinbase does not, over Electrum and Esplora.
+    /// It used to stay in the wallet's chain at that height. A server that
+    /// cannot show the coinbase is not followed, nor taken for a liar.
+    #[tokio::test]
+    async fn a_block_replaced_below_the_latest_is_the_one_of_its_height() {
+        let _one_at_a_time = COINBASE_BLOCK.lock().await;
+        let hash: BlockHash = CB_HASH.parse().unwrap();
+        let branch: Vec<String> = CB_BRANCH.iter().map(|hash| hash.to_string()).collect();
+        let coinbase: Transaction = deserialize_hex(CB_TX).unwrap();
+        for (height, shows, told) in [
+            (CB_HEIGHT, true, None),
+            (CB_HEIGHT + 1, true, Some(FALSE_PROOF)),
+            (CB_HEIGHT, false, Some(height::UNPROVEN_BLOCK)),
+        ] {
+            let electrum = mainnet().await;
+            {
+                let mut state = electrum.state.lock().unwrap();
+                state.served.insert(height, header(CB_HEADER));
+                if shows {
+                    state
+                        .from_pos
+                        .insert(height, (CB_TXID.parse().unwrap(), branch.clone()));
+                } else {
+                    state.refuse.insert(
+                        "blockchain.transaction.id_from_pos",
+                        "no such block".to_owned(),
+                    );
+                }
+            }
+            electrum.add_tx(&coinbase);
+            let esplora = mainnet_mempool(10).await;
+            {
+                let mut state = esplora.state.lock().unwrap();
+                state.served.insert(height, header(CB_HEADER));
+                if shows {
+                    state
+                        .first_txids
+                        .insert(CB_HASH.to_owned(), CB_TXID.to_owned());
+                    state.raw.insert(
+                        CB_TXID.to_owned(),
+                        bdk_wallet::bitcoin::consensus::encode::serialize(&coinbase),
+                    );
+                    state.proofs.insert(
+                        CB_TXID.to_owned(),
+                        serde_json::json!({
+                            "block_height": height, "merkle": branch, "pos": 0,
+                        }),
+                    );
+                }
+            }
+            // Each from what it asks its own server, not from what the
+            // other proved for the session.
+            height::forget(hash);
+            let target = Target::new(format!("tcp://{}", electrum.address), None);
+            let over_electrum = crate::chain::electrum::sync(
+                &target,
+                with_a_block_of_its_own(height),
+                None,
+                Duration::from_secs(30),
+            )
+            .await;
+            height::forget(hash);
+            let over_esplora = esplora_sync(&esplora, with_a_block_of_its_own(height)).await;
+            height::forget(hash);
+            for synced in [over_electrum, over_esplora] {
+                match told {
+                    None => {
+                        let chain = synced.unwrap().update.chain.unwrap();
+                        assert_eq!(chain.get(height).unwrap().hash(), hash);
+                    }
+                    Some(told) => {
+                        let refused = refusal(synced);
+                        assert!(refused.contains(told), "{height}: {refused}");
+                        assert_eq!(refused.is_false_proof(), shows, "{refused}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A plan for a mainnet wallet whose chain holds the block of `top`
     /// at its height and one a few blocks above: the server, at `top`, is
     /// behind it, and sends no latest blocks.

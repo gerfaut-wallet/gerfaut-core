@@ -304,7 +304,7 @@ impl Chain {
     /// and that the server replaces below its latest blocks, is replaced
     /// on proof alone ([`prove_below_the_latest`]); any other the server
     /// replaces there, with a header that carries the work of its height
-    /// ([`worked_in_place`]).
+    /// ([`proven_in_place`]).
     fn read(
         client: &impl ElectrumApi,
         local: &CheckPoint,
@@ -363,7 +363,7 @@ impl Chain {
                     });
                 }
                 same_network(client, &local, &mut network_checked)?;
-                worked_in_place(network, at, &header)?;
+                proven_in_place(client, network, at, &header)?;
             }
             return Err(Error::Message(
                 "the server's chain never meets the wallet's".to_owned(),
@@ -405,7 +405,7 @@ impl Chain {
             }
             same_network(client, &local, &mut network_checked)?;
             if let Some(header) = read {
-                worked_in_place(network, at, &header)?;
+                proven_in_place(client, network, at, &header)?;
             }
         }
         let agreement = agreement.ok_or_else(|| {
@@ -540,14 +540,20 @@ fn prove_below_the_latest(
 
 /// Refuses a header the server puts at `at` in place of the wallet's
 /// block without the work `network` asks for there
-/// ([`has_proof_of_work`]): it goes into the wallet's chain as the block
-/// of that height, a confirmation there or not.
-fn worked_in_place(network: Network, at: u32, header: &Header) -> Result<(), Error> {
-    if has_proof_of_work(network, at, header) {
-        Ok(())
-    } else {
-        Err(Error::Message(UNWORKED_BLOCK.to_owned()))
+/// ([`has_proof_of_work`]), or without the proof that it is the block of
+/// that very height ([`height::replacement_proven`]): it goes into the
+/// wallet's chain as that block, a confirmation there or not.
+fn proven_in_place(
+    client: &impl ElectrumApi,
+    network: Network,
+    at: u32,
+    header: &Header,
+) -> Result<(), Error> {
+    if !has_proof_of_work(network, at, header) {
+        return Err(Error::Message(UNWORKED_BLOCK.to_owned()));
     }
+    let proof = prove_height(client, network, at, header)?;
+    height::replacement_proven(at, proof).map_err(super::raised)
 }
 
 /// Refuses a server of another network, once its chain and the

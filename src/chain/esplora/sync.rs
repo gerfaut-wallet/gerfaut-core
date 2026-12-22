@@ -1188,8 +1188,8 @@ impl Meeting {
     /// genesis block checked: one of another network would otherwise
     /// cost a request for every block the wallet holds. A block the
     /// server puts in place of the wallet's below its latest blocks
-    /// carries the work of its height, its header read for it, or the
-    /// server is refused.
+    /// carries the work of its height, its header read for it, and is
+    /// proven to be the block of that height, or the server is refused.
     async fn find(
         client: &Client,
         network: Network,
@@ -1230,6 +1230,9 @@ impl Meeting {
                 if !has_proof_of_work(network, local.height(), &header) {
                     return Err(Fault::other(UNWORKED_BLOCK));
                 }
+                // The work says its period, its coinbase its height.
+                let proof = prove_height(client, network, local.height(), &header).await?;
+                height::replacement_proven(local.height(), proof)?;
             }
             conflicts.push(BlockId {
                 height: local.height(),
