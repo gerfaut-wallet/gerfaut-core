@@ -148,15 +148,21 @@ async fn state_in_rounds_of(
         .call("blockchain.scripthash.listunspent", json!([hash]))
         .await?;
     let (round, cursor) = round_of(&history, None, per_round)?;
+    let listed_ids = listed_txids(&history);
+    let listed = first_heights(&history);
+    // After the round, the older ones to read again: past the cursor,
+    // where the wallet tells them from the round.
+    let mut picked = round.clone();
+    picked.extend(misread_past(&round, held, &listed, &listed_ids, per_round));
     let kept = Kept::up_to(KEEP_MAX);
     let mut txs = read(
         &mut connection,
-        &round,
+        &picked,
         &ours,
         network,
         &kept,
         held,
-        &listed_txids(&history),
+        &listed_ids,
     )
     .await?;
     let unproven = unproven(&round, held);
@@ -166,7 +172,6 @@ async fn state_in_rounds_of(
         .iter()
         .filter_map(|tx| Some((tx.height?, tx.timestamp?)))
         .collect();
-    let listed = first_heights(&history);
     let (mut past, unread) =
         past_the_round(network, &target.url, &ours, &unspent, &listed, &round, held);
     // The blocks to prove in first, those of the coins past the round
@@ -276,6 +281,43 @@ async fn history_in_rounds_of(
             .map(|header| u64::from(header.time));
     }
     Ok(HistoryRound { txs, cursor })
+}
+
+/// Whether a transaction the wallet holds was read without the value of
+/// a coin it spends, that coin being of a transaction the server lists
+/// for the address: the coin may be the address's own, and the spend
+/// was then counted as the receipt of its change. A sync refuses such a
+/// reading since ([`fetch_outputs`]); an earlier version kept it. A coin
+/// of a transaction off the history is not the address's, and only
+/// leaves the fee unknown: nothing to read again.
+fn misread(tx: &AddressTx, listed: &HashSet<Txid>) -> bool {
+    tx.inputs.iter().any(|input| {
+        input.value_sats.is_none()
+            && input
+                .prev_txid
+                .as_ref()
+                .and_then(|txid| txid.parse::<Txid>().ok())
+                .is_some_and(|txid| listed.contains(&txid))
+    })
+}
+
+/// The transactions held past the round that are to be read again
+/// ([`misread`]), where the server still lists them at the height held:
+/// `at_most` a sync, each one right for good once read.
+fn misread_past(
+    round: &[Picked],
+    held: &[AddressTx],
+    listed: &HashMap<Txid, Option<u32>>,
+    listed_ids: &HashSet<Txid>,
+    at_most: usize,
+) -> Vec<Picked> {
+    let in_round: HashSet<Txid> = round.iter().map(|(txid, _)| *txid).collect();
+    held.iter()
+        .filter(|tx| tx.height.is_some() && misread(tx, listed_ids))
+        .filter_map(|tx| Some((tx.txid.parse().ok()?, tx.height)))
+        .filter(|(txid, height)| !in_round.contains(txid) && listed.get(txid) == Some(height))
+        .take(at_most)
+        .collect()
 }
 
 /// Every transaction a history names.
@@ -404,9 +446,10 @@ fn decode(hex: &str, expected: Txid) -> Result<Transaction, CallError> {
 
 /// The transactions of a round, as the wallet keeps them, each counted
 /// in `kept`. One of `held`, what the wallet holds, at the height the
-/// server lists it now, is kept as it is: a sync reads only what is new
-/// or moved, and the transactions its inputs spend. `listed` is every
-/// transaction of the history the server sent for the address.
+/// server lists it now, is kept as it is, unless it was read wrong
+/// ([`misread`]) and reads right now ([`reread`]): a sync reads only what
+/// is new or moved, and the transactions its inputs spend. `listed` is
+/// every transaction of the history the server sent for the address.
 async fn read(
     connection: &mut Connection,
     round: &[Picked],
@@ -442,11 +485,15 @@ async fn read(
     let held: HashMap<&str, &AddressTx> = held.iter().map(|tx| (tx.txid.as_str(), tx)).collect();
     let mut read: Vec<Option<AddressTx>> = vec![None; round.len()];
     let mut fresh: Vec<(usize, Picked)> = Vec::new();
+    let mut wrong: Vec<(usize, Txid)> = Vec::new();
     for (at, (txid, height)) in round.iter().enumerate() {
         match held.get(txid.to_string().as_str()) {
             Some(tx) if tx.height == *height => {
                 kept.add(crate::chain::held_by(tx))?;
                 read[at] = Some((*tx).clone());
+                if misread(tx, listed) {
+                    wrong.push((at, *txid));
+                }
             }
             _ => fresh.push((at, (*txid, *height))),
         }
@@ -489,7 +536,77 @@ async fn read(
             read[*at] = Some(tx);
         }
     }
+    for picked in wrong.chunks(TXS_AT_ONCE) {
+        let txids: Vec<Txid> = picked.iter().map(|(_, txid)| *txid).collect();
+        for (tx, (at, _)) in reread(connection, &txids, &paid_to_us)
+            .await?
+            .into_iter()
+            .zip(picked)
+        {
+            let (Some((tx, prevouts)), Some(held)) = (tx, &mut read[*at]) else {
+                continue;
+            };
+            let better = to_address_tx(&tx, held.height, &prevouts, ours, network);
+            if !misread(&better, listed) {
+                // Its block has not moved: the time proven with it holds.
+                let timestamp = held.timestamp;
+                *held = AddressTx {
+                    timestamp,
+                    ..better
+                };
+            }
+        }
+    }
     Ok(read.into_iter().flatten().collect())
+}
+
+/// Transactions the wallet holds, read again with the outputs they
+/// spend, those of `known` not asked for. One the server refuses, or
+/// whose funds it refuses, is not worth the sync: the wallet has done
+/// without it so far, and asks again at the next one.
+async fn reread(
+    connection: &mut Connection,
+    txids: &[Txid],
+    known: &HashMap<OutPoint, TxOut>,
+) -> Result<Vec<Option<(Transaction, HashMap<OutPoint, TxOut>)>>, Fault> {
+    let mut found: Vec<Option<(Transaction, HashMap<OutPoint, TxOut>)>> = vec![None; txids.len()];
+    connection
+        .batch::<String>(
+            "blockchain.transaction.get",
+            txids.iter().map(|txid| json!([txid.to_string()])).collect(),
+            |index, answer| {
+                match answer {
+                    Ok(hex) => found[index] = Some((decode(&hex, txids[index])?, HashMap::new())),
+                    Err(CallError::Refused { .. }) => {}
+                    Err(other) => return Err(other),
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    let mut wanted: HashMap<Txid, Vec<u32>> = HashMap::new();
+    let spent: Vec<OutPoint> = found
+        .iter()
+        .flatten()
+        .flat_map(|(tx, _)| tx.input.iter().map(|input| input.previous_output))
+        .collect();
+    for outpoint in spent
+        .iter()
+        .filter(|outpoint| !known.contains_key(*outpoint))
+    {
+        wanted.entry(outpoint.txid).or_default().push(outpoint.vout);
+    }
+    let mut read = HashMap::new();
+    fetch_outputs(connection, wanted, &HashSet::new(), &mut read).await?;
+    for (tx, prevouts) in found.iter_mut().flatten() {
+        for input in &tx.input {
+            let outpoint = input.previous_output;
+            if let Some(output) = known.get(&outpoint).or_else(|| read.get(&outpoint)) {
+                prevouts.insert(outpoint, output.clone());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Transactions by txid, in the order asked. One the server does not
@@ -1610,6 +1727,130 @@ mod tests {
         .await
         .unwrap_err();
         assert!(moved.contains("changed since the last sync"), "{moved}");
+    }
+
+    /// What an earlier version kept of a spend whose own coin it could not
+    /// read: the coin without its value, the change as a receipt.
+    fn read_wrong(spend: &AddressTx) -> AddressTx {
+        let mut wrong = spend.clone();
+        for input in &mut wrong.inputs {
+            input.value_sats = None;
+            input.is_mine = false;
+        }
+        wrong.net_sats = 19_500;
+        wrong.fee_sats = None;
+        wrong
+    }
+
+    /// A server that will not send what a wrong reading needs to be
+    /// corrected does not fail the sync, which went through without it:
+    /// the reading stays, and is corrected by the next server that will.
+    /// Its time, proven with its block, is not read again from a header.
+    #[tokio::test]
+    async fn a_reading_that_cannot_be_corrected_yet_stays_as_it_was() {
+        let server = FakeElectrum::start().await;
+        let (_, payment, spend) = story();
+        let newer = transaction(&[nowhere(3, 0)], &[(OURS, 1_000)]);
+        server.add_tx(&spend);
+        server.add_tx(&newer);
+        server.set_history(
+            OURS,
+            &[
+                (payment.compute_txid(), 90),
+                (spend.compute_txid(), 95),
+                (newer.compute_txid(), 99),
+            ],
+        );
+        server.set_unspent(OURS, &[]);
+        let sync = |held: Vec<AddressTx>| {
+            let target = target(&server);
+            async move {
+                state_in_rounds_of(&target, ADDRESS, Network::Signet, None, 1, &held, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .txs
+            }
+        };
+        let prevouts = HashMap::from([(
+            OutPoint::new(payment.compute_txid(), 0),
+            payment.output[0].clone(),
+        )]);
+        let ours = ScriptBuf::from_hex(OURS).unwrap();
+        let mut right = to_address_tx(&spend, Some(95), &prevouts, &ours, Network::Signet);
+        right.timestamp = Some(1_700_000_000);
+        let wrong = read_wrong(&right);
+
+        assert_eq!(sync(vec![wrong.clone()]).await[1], wrong);
+        server.add_tx(&payment);
+        assert_eq!(sync(vec![wrong]).await[1], right);
+    }
+
+    /// A spend an earlier version read as the receipt of its change is
+    /// read again at the next sync, in the round and past it, at the
+    /// height it was held at all along, and then no more. A transaction
+    /// whose funds are not the address's, its fee unknown for good, is
+    /// not read again.
+    #[tokio::test]
+    async fn a_spend_kept_as_the_receipt_of_its_change_is_read_again() {
+        let server = FakeElectrum::start().await;
+        let (parent, payment, spend) = story();
+        let newer = transaction(&[nowhere(3, 0)], &[(OURS, 1_000)]);
+        for tx in [&parent, &payment, &spend, &newer] {
+            server.add_tx(tx);
+        }
+        let listed = [
+            (payment.compute_txid(), 90),
+            (spend.compute_txid(), 95),
+            (newer.compute_txid(), 99),
+        ];
+        server.set_history(OURS, &listed);
+        server.set_unspent(OURS, &[]);
+        let sync = |per_round: usize, held: Vec<AddressTx>| {
+            let target = target(&server);
+            async move {
+                state_in_rounds_of(
+                    &target,
+                    ADDRESS,
+                    Network::Signet,
+                    None,
+                    per_round,
+                    &held,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .txs
+            }
+        };
+        let gets = || {
+            let state = server.state.lock().unwrap();
+            let get = "blockchain.transaction.get";
+            state.asked.iter().filter(|asked| *asked == get).count()
+        };
+
+        let right = sync(10, Vec::new()).await;
+        assert_eq!(right[1].txid, spend.compute_txid().to_string());
+        assert_eq!(right[1].net_sats, 19_500 - 50_000);
+        let mut held = right.clone();
+        held[1] = read_wrong(&right[1]);
+
+        // In the round, then past it: only the newest is in a round of
+        // one, and the spend comes after it.
+        assert_eq!(sync(10, held.clone()).await, right);
+        let past = sync(1, held).await;
+        assert_eq!(past, right[..2]);
+
+        // Right, it is not read again, nor the payment, whose own funds
+        // are of a transaction the address has no part in.
+        let mut held = right.clone();
+        held[2].inputs[0].value_sats = None;
+        held[2].fee_sats = None;
+        let before = gets();
+        sync(1, held.clone()).await;
+        assert_eq!(sync(10, held.clone()).await, held);
+        assert_eq!(gets(), before);
     }
 
     /// The payment that funded a spend of the address, listed in its

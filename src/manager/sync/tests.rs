@@ -45,6 +45,52 @@ fn deep_history_survives_a_sync() {
     );
 }
 
+/// An older transaction the sync read again past its round takes the
+/// place of the one held, where it was, and the rounds loaded before are
+/// all kept.
+#[test]
+fn an_older_transaction_read_again_replaces_the_one_held() {
+    let tx = |txid: &str, height: u32, net_sats: i64| AddressTx {
+        txid: txid.to_owned(),
+        net_sats,
+        fee_sats: None,
+        height: Some(height),
+        timestamp: None,
+        vsize: 100,
+        inputs: vec![],
+        outputs: vec![],
+        extras: None,
+    };
+    let previous = AddressWatchState {
+        txs: vec![
+            tx("aa", 900, 10),
+            tx("bb", 500, 50_000),
+            tx("cc", 300, 19_500),
+            tx("dd", 100, 5),
+        ],
+        history_cursor: Some("dd".to_owned()),
+        truncated: true,
+        ..Default::default()
+    };
+    let mut fresh = AddressWatchState {
+        txs: vec![tx("aa", 900, 10), tx("cc", 300, -30_500)],
+        history_cursor: Some("aa".to_owned()),
+        truncated: true,
+        ..Default::default()
+    };
+    keep_older_history(&mut fresh, &previous);
+    let kept: Vec<(&str, i64)> = fresh
+        .txs
+        .iter()
+        .map(|tx| (tx.txid.as_str(), tx.net_sats))
+        .collect();
+    assert_eq!(
+        kept,
+        [("aa", 10), ("bb", 50_000), ("cc", -30_500), ("dd", 5)]
+    );
+    assert_eq!(fresh.history_cursor.as_deref(), Some("dd"));
+}
+
 #[test]
 fn a_replaced_transaction_is_not_resurrected() {
     let tx = |txid: &str, height: Option<u32>| AddressTx {

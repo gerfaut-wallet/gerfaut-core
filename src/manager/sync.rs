@@ -1081,7 +1081,17 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// block are kept: that part of the chain is settled, while anything
 /// inside the fresh window is authoritative in `watch` (a replacement or
 /// a reorg must not be resurrected).
+///
+/// The round ends at its cursor. What `watch` holds past it are older
+/// transactions the sync read again, an earlier version having read them
+/// wrong: each takes the place of the one held.
 fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchState) {
+    let round = watch
+        .history_cursor
+        .as_ref()
+        .and_then(|cursor| watch.txs.iter().rposition(|tx| tx.txid == *cursor))
+        .map_or(watch.txs.len(), |last| last + 1);
+    let reread = watch.txs.split_off(round);
     let Some(oldest_fresh) = watch.txs.iter().filter_map(|tx| tx.height).min() else {
         return;
     };
@@ -1092,7 +1102,13 @@ fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchStat
         .iter()
         .filter(|tx| tx.height.is_some_and(|height| height < oldest_fresh))
         .filter(|tx| !known.contains(tx.txid.as_str()))
-        .cloned()
+        .map(|held| {
+            reread
+                .iter()
+                .find(|tx| tx.txid == held.txid)
+                .unwrap_or(held)
+                .clone()
+        })
         .collect();
     if older.is_empty() {
         return;
