@@ -513,11 +513,17 @@ fn traces_of(state: &mut super::ManagerState, id: &str) -> CoreResult<(Network, 
         } => match ensure_engine(state, id) {
             Ok(engine) => engine_traces(engine, gap_limit, &mut traces),
             Err(error) => {
-                log::warn!("a removed wallet's history could not be read: {error}");
+                log::warn!(
+                    "a removed wallet's history could not be read: {}",
+                    error.code()
+                );
                 match super::create_engine(external, internal.as_deref(), network) {
                     Ok(engine) => engine_traces(&engine, gap_limit, &mut traces),
                     Err(error) => {
-                        log::warn!("a removed wallet's scripts could not be read: {error}");
+                        log::warn!(
+                            "a removed wallet's scripts could not be read: {}",
+                            error.code()
+                        );
                     }
                 }
             }
