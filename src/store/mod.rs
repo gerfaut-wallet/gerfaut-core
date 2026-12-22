@@ -467,7 +467,8 @@ impl Vault {
                 && let Err(error) = vault.save(&payload)
             {
                 log::warn!(
-                    "the vault could not be written back without its retired fields: {error}"
+                    "the vault could not be written back without its retired fields: {}",
+                    error.code()
                 );
             }
             Ok((vault, payload))

@@ -108,9 +108,13 @@ fn recent() -> std::sync::MutexGuard<'static, Recent> {
 }
 
 /// Keeps the code of a failure for the diagnostics, in memory only. The
-/// message is never kept: it can quote an address or a server.
+/// message is never kept: it can quote an address or a server. A private
+/// key refused is not kept at all: it tells nothing about a fault, and
+/// tells whoever reads the report that a key was typed into the app.
 pub fn note(code: ErrorCode) {
-    recent().note(code, Instant::now());
+    if code != ErrorCode::PrivateMaterial {
+        recent().note(code, Instant::now());
+    }
 }
 
 /// The family of a code, the word before it in the diagnostics.
@@ -192,7 +196,8 @@ impl Filtered {
 
     /// A system's version number: one to three groups of one to four
     /// digits, `24.04`, `15.1`, `14`. A word, a build of one's own or a
-    /// snapshot's date (`20261120`) does not pass.
+    /// date in one piece (`20261120`) does not pass; a dotted one reads as
+    /// the version it is written as.
     fn version_number(raw: &str) -> Option<String> {
         let raw = raw.trim();
         let groups: Vec<&str> = raw.split('.').collect();
@@ -477,7 +482,6 @@ const DISTRIBUTIONS: &[(&str, &str)] = &[
     ("endeavouros", "EndeavourOS"),
     ("fedora", "Fedora"),
     ("gentoo", "Gentoo"),
-    ("kali", "Kali"),
     ("linuxmint", "Linux Mint"),
     ("manjaro", "Manjaro"),
     ("nixos", "NixOS"),
@@ -486,7 +490,6 @@ const DISTRIBUTIONS: &[(&str, &str)] = &[
     ("pop", "Pop OS"),
     ("rhel", "RHEL"),
     ("rocky", "Rocky Linux"),
-    ("tails", "Tails"),
     ("ubuntu", "Ubuntu"),
     ("void", "Void"),
     ("zorin", "Zorin OS"),

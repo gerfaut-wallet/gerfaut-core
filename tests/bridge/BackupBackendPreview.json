@@ -2,11 +2,15 @@
   "electrum": {
     "network": "mainnet",
     "backend": "electrum.example.org",
-    "cleartext": false
+    "cleartext": false,
+    "own_node": false,
+    "leaves_tor": true
   },
   "cleartext": {
     "network": "signet",
     "backend": "umbrel.local",
-    "cleartext": true
+    "cleartext": true,
+    "own_node": true,
+    "leaves_tor": false
   }
 }

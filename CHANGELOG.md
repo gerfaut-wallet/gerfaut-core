@@ -9,10 +9,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Each `PolicyBranch` carries `coins`, where every coin of the wallet stands on that branch: `unlocked`, `waiting` while a relative lock's count has not started, or `locked` with the `Remaining` figures, each with its tone. The branch's `state` sums up the same reading, so its `next` is the nearest locked coin. A branch held by absolute locks alone lists every coin too, each where the branch stands. The list is empty for a branch with no timelock, one that needs a hash preimage, and a wallet that holds no coin.
+- `BackupWalletPreview` carries `last_receive_index`, the last receive address a restore counts as handed out. A wallet the device already watches has one only when the restore would move it further than it stands. `ImportReport` lists the wallets moved that way in `caught_up`, each a `CaughtUpWallet` with its name and the index reached. A restore already moved them, without saying so.
+- `BackupBackendPreview` carries `own_node`, set when the backup marks the server as the person's own node, and `leaves_tor`, set when the network goes through Tor today and would not with the backup's settings.
+
+### Changed
+
+- The built-in Tor is arti 0.49, which brings SQLite 3.54.
+- `diagnostic` no longer keeps the code of a private key that was refused, and names Tails and Kali as another Linux system.
+- `total_balance` counts a wallet that cannot be read among the `unsynced`. Before, one such wallet made the whole call fail.
+- A sync, `load_more_history`, `preview_transaction` and `transaction_status` start again when the settings change the way to the servers of their network while they run. `broadcast_transaction` waits for the server it is handing the transaction to, then takes the new way for any other.
 
 ### Removed
 
 - The paths kept for an iOS build: `diagnostic` names the `desktop` or `android` app only, and Tor treats loopback as shared on Android alone.
+
+### Fixed
+
+- Over Electrum, a spend that version 0.1.0 kept as a payment received for its change is read again at the next sync, which corrects its amount. Version 0.1.1 stopped the wrong reading, but left the ones a wallet already held.
+
+### Security
+
+- A sync under way stops as soon as the way to its servers changes, such as when Tor is turned on, and starts again on the new one. So do the preview of a transaction and the check of where it stands. A broadcast waits for the answer of the server it is talking to, which may already have the transaction, and tries no other server on the old way. They all used to finish on the way they had started with.
+- On mainnet, when a server replaces a block the wallet already holds, below its latest blocks, the new block must also prove its height by its coinbase (BIP-34). The work of its header used to be enough.
+- The log lines about a removed wallet that cannot be read, and about a vault that cannot be written back at start, carry the code of the error instead of its message.
 
 ## [0.1.1] - 2026-12-06
 

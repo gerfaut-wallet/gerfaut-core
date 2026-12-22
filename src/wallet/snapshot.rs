@@ -55,8 +55,8 @@ pub struct TotalBalance {
     pub total_sats: u64,
     /// How many wallets the network has.
     pub wallets: u32,
-    /// How many of them never synced: nothing of theirs is in the
-    /// total yet.
+    /// How many of them never synced, or cannot be read: nothing of theirs
+    /// is in the total yet.
     pub unsynced: u32,
 }
 

@@ -85,11 +85,15 @@ async fn the_preview_names_what_the_settings_would_apply() {
                 network: Network::Mainnet,
                 backend: "node.example.org".to_owned(),
                 cleartext: false,
+                own_node: false,
+                leaves_tor: false,
             },
             BackupBackendPreview {
                 network: Network::Signet,
                 backend: "127.0.0.1".to_owned(),
                 cleartext: false,
+                own_node: false,
+                leaves_tor: false,
             },
         ]
     );
@@ -100,7 +104,7 @@ async fn the_preview_names_what_the_settings_would_apply() {
     let json = serde_json::to_string(&preview).unwrap();
     assert!(
         json.contains(
-            r#""backends":[{"network":"mainnet","backend":"node.example.org","cleartext":false}"#
+            r#""backends":[{"network":"mainnet","backend":"node.example.org","cleartext":false,"own_node":false,"leaves_tor":false}"#
         ),
         "{json}"
     );
@@ -342,6 +346,21 @@ async fn handed_out(manager: &WalletManager) -> Vec<(String, Option<u32>)> {
 async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
     let dir = tempfile::tempdir().unwrap();
     let (manager, text, _) = watched_and_further_backup(dir.path()).await;
+    let moves = async || -> Vec<(String, Option<u32>)> {
+        manager
+            .preview_backup(&text, BACKUP_PASSWORD)
+            .await
+            .unwrap()
+            .wallets
+            .into_iter()
+            .map(|wallet| (wallet.name, wallet.last_receive_index))
+            .collect()
+    };
+    let behind_at = |last| [("Behind".to_owned(), last), ("Behind".to_owned(), last)];
+    let others = [("Ahead".to_owned(), None), ("Other".to_owned(), None)];
+    // Both copies say where the wallet will stand, not what each holds.
+    assert_eq!(moves().await, [behind_at(Some(9)), others.clone()].concat());
+
     let only_other = ImportChoices {
         indexes: Some(vec![3]),
         ..ImportChoices::default()
@@ -352,6 +371,20 @@ async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
         .unwrap();
     assert_eq!(report.added.len(), 1);
     assert_eq!(report.skipped, 3);
+    let caught_up: Vec<(&str, u32)> = report
+        .caught_up
+        .iter()
+        .map(|wallet| (wallet.name.as_str(), wallet.last_receive_index))
+        .collect();
+    assert_eq!(caught_up, [("Behind", 9)], "what the preview announced");
+
+    // Restored once more, the backup moves nothing, and says so.
+    assert_eq!(moves().await, [behind_at(None), others].concat());
+    let again = manager
+        .import_backup(&text, BACKUP_PASSWORD, &only_other)
+        .await
+        .unwrap();
+    assert!(again.caught_up.is_empty(), "{:?}", again.caught_up);
 
     // As far as each wallet went, read back from a fresh open of the vault.
     drop(manager);
@@ -450,6 +483,114 @@ async fn a_restore_reveals_nothing_unsaid_and_never_past_the_bound() {
     );
 }
 
+/// What the backup says each wallet handed out is told before the
+/// restore, within what the restore reveals: so much for one wallet, so
+/// much for all of them, whatever a crafted backup claims, and the one
+/// address of a descriptor that has no other.
+#[tokio::test]
+async fn the_preview_says_how_far_each_wallet_starts_and_all_of_them_stay_bounded() {
+    let claims = |name: &str, branch: u32, last: Option<u32>| BackupWallet {
+        last_receive_index: last,
+        ..signet_wallet(name, branch)
+    };
+    let mut fixed = claims("Fixed", 0, Some(4));
+    fixed.kind = WalletKind::Descriptors {
+        external: format!("wpkh({TPUB}/0/7)"),
+        internal: None,
+        script: crate::input::ScriptKind::Segwit,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let starts = async |wallets: Vec<BackupWallet>| -> Vec<Option<u32>> {
+        let payload = BackupPayload {
+            version: BACKUP_VERSION,
+            created_at: 1_756_000_000,
+            wallets,
+            backends: None,
+            electrum_certs: None,
+            gap_limit: None,
+        };
+        let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+        let preview = manager
+            .preview_backup(&text, BACKUP_PASSWORD)
+            .await
+            .unwrap();
+        preview
+            .wallets
+            .into_iter()
+            .map(|wallet| wallet.last_receive_index)
+            .collect()
+    };
+    let honest = vec![
+        claims("Unsaid", 1, None),
+        claims("Used", 2, Some(12)),
+        fixed,
+    ];
+    assert_eq!(starts(honest).await, [None, Some(12), Some(0)]);
+
+    let crafted: Vec<BackupWallet> = (1..=12)
+        .map(|branch| claims("Huge", branch, Some(u32::MAX)))
+        .collect();
+    let starts = starts(crafted).await;
+    let revealed: u32 = starts.iter().flatten().map(|last| last + 1).sum();
+    assert_eq!(revealed, 100_000, "{starts:?}");
+    assert_eq!(starts[0], Some(10_000));
+    assert_eq!(starts[11], None);
+}
+
+/// Restoring settings may hand the wallets to a server the backup marks
+/// as the person's own, or take a network out of Tor: the preview says
+/// both before anything is applied. A network that never went through Tor
+/// here leaves nothing, nor one that goes on through it.
+#[tokio::test]
+async fn the_preview_says_an_own_node_and_a_network_that_leaves_tor() {
+    let over_tor = BackendConfig::Public {
+        server: None,
+        tor: true,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    for network in [Network::Mainnet, Network::Signet] {
+        manager
+            .set_backend(network, over_tor.clone())
+            .await
+            .unwrap();
+    }
+    let onion = "explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion";
+    let payload = settings_only(
+        vec![
+            (Network::Mainnet, electrum(&format!("tcp://{onion}:50001"))),
+            (
+                Network::Signet,
+                BackendConfig::CustomElectrum {
+                    url: "ssl://node.example:50002".to_owned(),
+                    own_node: true,
+                },
+            ),
+            (Network::Testnet4, electrum("ssl://node.example:50002")),
+        ],
+        Vec::new(),
+    );
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let said: Vec<(Network, bool, bool)> = preview
+        .backends
+        .iter()
+        .map(|backend| (backend.network, backend.own_node, backend.leaves_tor))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (Network::Mainnet, false, false),
+            (Network::Signet, true, true),
+            (Network::Testnet4, false, false),
+        ]
+    );
+}
+
 /// A backup carries addresses as the vault that wrote it held
 /// them. One from before addresses were stored in canonical form
 /// lands in that form, and one the settings screen would have
@@ -514,11 +655,15 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
                 network: Network::Mainnet,
                 backend: "esplora.example.org".to_owned(),
                 cleartext: false,
+                own_node: false,
+                leaves_tor: false,
             },
             BackupBackendPreview {
                 network: Network::Testnet4,
                 backend: "mempool.emzy.de".to_owned(),
                 cleartext: false,
+                own_node: false,
+                leaves_tor: false,
             },
         ]
     );

@@ -622,6 +622,17 @@ pub(crate) fn tcp_connect(
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, ConnectError> {
+    tcp_connect_unless(host, port, timeout, || false)
+}
+
+/// [`tcp_connect`], unless its caller gave up while the name resolved,
+/// which can take seconds: nothing is then sent to the server.
+pub(crate) fn tcp_connect_unless(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    given_up: impl FnOnce() -> bool,
+) -> Result<TcpStream, ConnectError> {
     // An onion only ever goes through Tor. Whatever let one get this
     // far, the system resolver never hears its name.
     if crate::chain::is_onion_host(host) {
@@ -632,6 +643,9 @@ pub(crate) fn tcp_connect(
         .map_err(|e| ConnectError::Unreachable(format!("{host} does not resolve: {e}")))?;
     let mut last = None;
     let addresses: Vec<_> = addresses.collect();
+    if given_up() {
+        return Err(ConnectError::Io("the call was abandoned".to_owned()));
+    }
     if !addresses.is_empty() {
         match super::dial::connect(addresses, timeout) {
             Ok(socket) => {
@@ -823,6 +837,18 @@ mod tests {
         let error = tcp_connect("127.0.0.1", port, Duration::from_secs(2)).unwrap_err();
         assert!(matches!(error, ConnectError::Unreachable(_)), "{error}");
         assert!(Fault::from(error).is_outage());
+    }
+
+    /// A caller that gave up while the name resolved opens nothing.
+    #[test]
+    fn a_connection_given_up_on_is_never_opened() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tcp_connect_unless("127.0.0.1", port, Duration::from_secs(2), || true).unwrap_err();
+        std::thread::sleep(Duration::from_millis(100));
+        let error = listener.accept().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     /// An Electrum server in the clear behind a TLS address answers the

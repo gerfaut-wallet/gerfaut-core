@@ -581,6 +581,10 @@ fn a_distribution_is_its_name_and_version() {
     // A distribution off the list goes unnamed, whatever its NAME says.
     let own = "NAME=\"Acme Corp Linux\"\nID=acme\nVERSION_ID=\"3.1\"\n";
     assert_eq!(os_release(own), None);
+    // Nor one that says by itself what its user is up to.
+    for telling in ["ID=tails\nVERSION_ID=\"7.2\"\n", "ID=kali\n"] {
+        assert_eq!(os_release(telling), None, "{telling}");
+    }
     let odd = "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"built on someone-pc\"\n";
     assert_eq!(os_release(odd).as_deref(), Some("Ubuntu"));
     assert_eq!(os_release(""), None);
@@ -636,6 +640,19 @@ fn every_code_has_a_family() {
         let line = format!("Error 1: {}/{code}, under an hour ago", category(*code));
         assert!(known_line(&line), "{line}");
     }
+}
+
+/// A private key typed into the app and refused leaves no trace in a
+/// report meant for someone else.
+#[test]
+fn a_private_key_refused_is_not_kept() {
+    note(ErrorCode::PrivateMaterial);
+    let kept = recent().read(Instant::now());
+    assert!(
+        kept.iter()
+            .all(|(code, _)| *code != ErrorCode::PrivateMaterial),
+        "{kept:?}"
+    );
 }
 
 #[test]

@@ -29,11 +29,20 @@ impl WalletManager {
     /// outputs, ownership) is taken from the watched wallets first and
     /// from the backend second; a backend that does not answer costs a
     /// less complete preview, never an error.
+    ///
+    /// Settings that change the way to the servers meanwhile start it
+    /// again on the new one, as they do a sync
+    /// ([`Self::on_current_route`]).
     pub async fn preview_transaction(
         &self,
         input: &str,
         network: Network,
     ) -> CoreResult<TxPreview> {
+        self.on_current_route(network, || self.preview_on_route(input, network))
+            .await
+    }
+
+    async fn preview_on_route(&self, input: &str, network: Network) -> CoreResult<TxPreview> {
         let decoded = broadcast::decode_transaction(input)?;
         let outpoints = broadcast::outpoints(&decoded);
 
@@ -299,6 +308,11 @@ impl WalletManager {
     /// the server answered with the txid the transaction hashes to, or
     /// said it already held it and handed it over. A transaction the
     /// network took is kept among the [`Self::recent_broadcasts`].
+    ///
+    /// Settings that change the way to the servers meanwhile are followed
+    /// from the next server on. The one it is being handed to is waited
+    /// for: it may have the transaction already, and what it answers is
+    /// the only word that it left.
     pub async fn broadcast_transaction(
         &self,
         network: Network,
@@ -311,34 +325,52 @@ impl WalletManager {
                 detail: "the transaction is not fully signed".to_owned(),
             });
         }
+        'way: loop {
+            let route = self.current_route(network).await;
+            let (endpoints, proxy) = self
+                .on_current_route(network, || self.broadcast_setup(network))
+                .await?;
+            let mut refusals: Vec<(String, String)> = Vec::new();
+            let mut failures: Vec<(&chain::Endpoint, Failure)> = Vec::new();
+            for endpoint in &endpoints {
+                match chain::broadcast(endpoint, &decoded.tx, proxy.as_deref()).await {
+                    Ok(()) => {
+                        self.note_send(endpoint, &failures);
+                        let report = BroadcastReport {
+                            txid: decoded.tx.compute_txid().to_string(),
+                            backend: endpoint.label(),
+                            at: now_secs(),
+                        };
+                        self.remember_broadcast(network, &decoded.tx, &report).await;
+                        return Ok(report);
+                    }
+                    Err(Failure::Transport(detail)) => {
+                        if self.current_route(network).await != route {
+                            continue 'way;
+                        }
+                        refusals.push((endpoint.label(), detail.to_string()));
+                        failures.push((endpoint, Failure::Transport(detail)));
+                    }
+                    Err(Failure::Refused(detail)) => {
+                        refusals.push((endpoint.label(), detail));
+                        break;
+                    }
+                }
+            }
+            return Err(broadcast_failure(refusals));
+        }
+    }
+
+    /// The servers a broadcast is handed to, in order, and the Tor proxy
+    /// they are reached through.
+    async fn broadcast_setup(
+        &self,
+        network: Network,
+    ) -> CoreResult<(Vec<chain::Endpoint>, Option<String>)> {
         let (config, certs) = self.state.lock().await.chain_setup(network);
         let endpoints = self.send_endpoints(network, &config, &certs, Purpose::Broadcast)?;
         let proxy = self.tor_proxy_for(&endpoints).await?;
-        let mut refusals: Vec<(String, String)> = Vec::new();
-        let mut failures: Vec<(&chain::Endpoint, Failure)> = Vec::new();
-        for endpoint in &endpoints {
-            match chain::broadcast(endpoint, &decoded.tx, proxy.as_deref()).await {
-                Ok(()) => {
-                    self.note_send(endpoint, &failures);
-                    let report = BroadcastReport {
-                        txid: decoded.tx.compute_txid().to_string(),
-                        backend: endpoint.label(),
-                        at: now_secs(),
-                    };
-                    self.remember_broadcast(network, &decoded.tx, &report).await;
-                    return Ok(report);
-                }
-                Err(Failure::Transport(detail)) => {
-                    refusals.push((endpoint.label(), detail.to_string()));
-                    failures.push((endpoint, Failure::Transport(detail)));
-                }
-                Err(Failure::Refused(detail)) => {
-                    refusals.push((endpoint.label(), detail));
-                    break;
-                }
-            }
-        }
-        Err(broadcast_failure(refusals))
+        Ok((endpoints, proxy))
     }
 
     /// The endpoints the preview, the broadcast and the standing of a
@@ -460,12 +492,19 @@ impl WalletManager {
     /// itself: Electrum can only look a transaction up through one of
     /// its scripts, and the apps already hold the bytes. Asked in the
     /// order of a broadcast ([`chain::send_order`]): the operator the
-    /// transaction went to, not the head of the rotation.
+    /// transaction went to, not the head of the rotation. Asked again on
+    /// the new way when the settings change it meanwhile
+    /// ([`Self::on_current_route`]).
     pub async fn transaction_status(
         &self,
         network: Network,
         hex: &str,
     ) -> CoreResult<BroadcastStatus> {
+        self.on_current_route(network, || self.status_on_route(network, hex))
+            .await
+    }
+
+    async fn status_on_route(&self, network: Network, hex: &str) -> CoreResult<BroadcastStatus> {
         let decoded = broadcast::decode_transaction(hex)?;
         let txid = decoded.tx.compute_txid();
         let scripts = chain::lookup_scripts(&decoded.tx);

@@ -51,6 +51,7 @@ mod app_lock;
 mod backup;
 mod broadcast;
 mod price;
+mod route;
 mod settings;
 mod sync;
 mod updates;
@@ -80,6 +81,9 @@ pub(crate) struct ManagerState {
     /// The order an Electrum server listed each script's history in, as
     /// the syncs read it: what the statuses handed to the watch hash.
     pub(crate) orders: views::HistoryOrders,
+    /// Told when a change to the settings may lead to the servers of a
+    /// network by another way: see [`WalletManager::on_current_route`].
+    route_moved: tokio::sync::watch::Sender<()>,
 }
 
 impl ManagerState {
@@ -110,7 +114,11 @@ impl ManagerState {
         let mut next = self.payload.clone();
         let value = change(&mut next)?;
         self.vault.save(&next)?;
+        let moved = route::may_differ(&self.payload.settings, &next.settings);
         self.payload = next;
+        if moved {
+            self.route_moved.send_replace(());
+        }
         Ok(value)
     }
 }
@@ -194,6 +202,7 @@ impl WalletManager {
                     engines: HashMap::new(),
                     data_dir,
                     orders: views::HistoryOrders::new(),
+                    route_moved: tokio::sync::watch::Sender::new(()),
                 }),
                 attempts: Mutex::new(attempts),
                 live: std::sync::Mutex::new(None),

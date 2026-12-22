@@ -118,7 +118,7 @@ impl WalletManager {
     async fn run_backend_check(&self, network: Network) -> CoreResult<BackendCheck> {
         let (config, certs) = self.state.lock().await.chain_setup(network);
         let endpoints = chain::endpoints(&config, network, &certs)?;
-        let proxy = match self.tor_proxy_apart(&endpoints).await {
+        let proxy = match self.tor_proxy_for(&endpoints).await {
             Ok(proxy) => proxy,
             Err(error) => {
                 return Ok(BackendCheck::Failed {
@@ -404,20 +404,12 @@ impl WalletManager {
     /// clearnet-only list never probes for Tor, let alone starts it.
     /// The lock is released before resolving: a first bootstrap takes
     /// a while, and reads must not wait on it.
+    ///
+    /// Resolved on a task of its own: a test that is cancelled, or a sync
+    /// whose route changes, while the built-in Tor starts lets it finish
+    /// starting, instead of leaving it half started. That Tor is the
+    /// app's, and the next sync takes it.
     pub(super) async fn tor_proxy_for(&self, endpoints: &[Endpoint]) -> CoreResult<Option<String>> {
-        if !chain::needs_tor(endpoints) {
-            return Ok(None);
-        }
-        let (settings, data_dir) = self.tor_setup().await;
-        let route = tor::resolve(&settings, &data_dir).await?;
-        Ok(Some(route.proxy()))
-    }
-
-    /// [`Self::tor_proxy_for`] on a task of its own: a test that is
-    /// cancelled while the built-in Tor starts lets it finish starting,
-    /// instead of leaving it half started. That Tor is the app's, and
-    /// the syncs take it next.
-    async fn tor_proxy_apart(&self, endpoints: &[Endpoint]) -> CoreResult<Option<String>> {
         if !chain::needs_tor(endpoints) {
             return Ok(None);
         }
@@ -446,21 +438,10 @@ impl WalletManager {
         }
         let state = self.state.lock().await;
         let settings = &state.payload.settings;
-        settings.backends.iter().any(|(network, config)| {
-            match chain::endpoints(config, *network, &settings.electrum_certs) {
-                Ok(endpoints) => chain::needs_tor(&endpoints),
-                // An address kept from before addresses were checked,
-                // which no sync will connect to: if it so much as names
-                // an onion, its owner meant Tor.
-                Err(_) => match config {
-                    BackendConfig::CustomEsplora { url, .. }
-                    | BackendConfig::CustomElectrum { url, .. } => {
-                        url.to_ascii_lowercase().contains(".onion")
-                    }
-                    BackendConfig::Public { tor, .. } => *tor,
-                },
-            }
-        })
+        settings
+            .backends
+            .iter()
+            .any(|(network, config)| meant_through_tor(config, *network))
     }
 
     /// The proxy for a request that is not a sync, the update check and
@@ -521,6 +502,24 @@ struct BackendSlot<'a> {
     manager: &'a WalletManager,
     network: Network,
     id: u64,
+}
+
+/// Whether `config` leads to the servers of `network` through Tor, or
+/// was meant to. Which certificate is accepted changes nothing to it.
+pub(super) fn meant_through_tor(config: &BackendConfig, network: Network) -> bool {
+    match chain::endpoints(config, network, &chain::TrustedCerts::new()) {
+        Ok(endpoints) => chain::needs_tor(&endpoints),
+        // An address kept from before addresses were checked, which no
+        // sync will connect to: if it so much as names an onion, its
+        // owner meant Tor.
+        Err(_) => match config {
+            BackendConfig::CustomEsplora { url, .. }
+            | BackendConfig::CustomElectrum { url, .. } => {
+                url.to_ascii_lowercase().contains(".onion")
+            }
+            BackendConfig::Public { tor, .. } => *tor,
+        },
+    }
 }
 
 impl<'a> BackendSlot<'a> {

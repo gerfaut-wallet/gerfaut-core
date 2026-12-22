@@ -2,6 +2,7 @@
 //! servers of `crate::testkit` where the order of the servers matters.
 
 use super::*;
+use crate::chain::BackendConfig;
 use crate::input::parse_input;
 use crate::manager::tests::support::{MULTIPATH, manager};
 
@@ -43,6 +44,52 @@ fn deep_history_survives_a_sync() {
         Some("cc"),
         "the deeper cursor wins"
     );
+}
+
+/// An older transaction the sync read again past its round takes the
+/// place of the one held, where it was, and the rounds loaded before are
+/// all kept.
+#[test]
+fn an_older_transaction_read_again_replaces_the_one_held() {
+    let tx = |txid: &str, height: u32, net_sats: i64| AddressTx {
+        txid: txid.to_owned(),
+        net_sats,
+        fee_sats: None,
+        height: Some(height),
+        timestamp: None,
+        vsize: 100,
+        inputs: vec![],
+        outputs: vec![],
+        extras: None,
+    };
+    let previous = AddressWatchState {
+        txs: vec![
+            tx("aa", 900, 10),
+            tx("bb", 500, 50_000),
+            tx("cc", 300, 19_500),
+            tx("dd", 100, 5),
+        ],
+        history_cursor: Some("dd".to_owned()),
+        truncated: true,
+        ..Default::default()
+    };
+    let mut fresh = AddressWatchState {
+        txs: vec![tx("aa", 900, 10), tx("cc", 300, -30_500)],
+        history_cursor: Some("aa".to_owned()),
+        truncated: true,
+        ..Default::default()
+    };
+    keep_older_history(&mut fresh, &previous);
+    let kept: Vec<(&str, i64)> = fresh
+        .txs
+        .iter()
+        .map(|tx| (tx.txid.as_str(), tx.net_sats))
+        .collect();
+    assert_eq!(
+        kept,
+        [("aa", 10), ("bb", 50_000), ("cc", -30_500), ("dd", 5)]
+    );
+    assert_eq!(fresh.history_cursor.as_deref(), Some("dd"));
 }
 
 #[test]
@@ -656,10 +703,22 @@ async fn a_sync_of_a_removed_address_forgets_what_it_proved() {
         .add_wallet("Watched", &parse_input(&address).unwrap(), Network::Signet)
         .await
         .unwrap();
-    let stored = find_record(&manager.state.lock().await.payload, &meta.id)
-        .unwrap()
-        .meta
-        .clone();
+    // A server that takes the connection and never answers: the sync is
+    // still under way when the wallet goes.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = BackendConfig::CustomElectrum {
+        url: format!("tcp://{}", silent.local_addr().unwrap()),
+        own_node: true,
+    };
+    manager.set_backend(Network::Signet, backend).await.unwrap();
+    let syncing = tokio::spawn({
+        let (manager, id) = (manager.clone(), meta.id.clone());
+        async move { manager.sync_wallet(&id).await }
+    });
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), silent.accept())
+        .await
+        .expect("the sync connects")
+        .unwrap();
     manager.remove_wallet(&meta.id).await.unwrap();
 
     // What the sync under way proved, after the removal forgot the rest.
@@ -672,14 +731,12 @@ async fn a_sync_of_a_removed_address_forgets_what_it_proved() {
         time: None,
     };
     remember_coin(Network::Signet, server, outpoint, coin.clone());
-    let endpoint = Endpoint::Electrum(crate::chain::electrum::Target::new(server, None));
-    let ended = manager
-        .sync_address_wallet(&stored, &address, &[endpoint], None, Instant::now())
-        .await;
-    assert!(
-        matches!(ended, Err(CoreError::WalletNotFound(_))),
-        "{ended:?}"
-    );
+    drop((socket, silent));
+    let ended = tokio::time::timeout(Duration::from_secs(10), syncing)
+        .await
+        .expect("the sync ends with its server")
+        .unwrap();
+    assert!(ended.is_err(), "{ended:?}");
     assert_eq!(proven_coin(Network::Signet, server, outpoint, &coin), None);
 }
 

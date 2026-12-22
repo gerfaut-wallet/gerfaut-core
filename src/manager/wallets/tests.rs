@@ -697,6 +697,50 @@ async fn the_total_counts_each_coin_of_the_network_once() {
     assert_eq!((elsewhere.total_sats, elsewhere.wallets), (0, 0));
 }
 
+/// A wallet whose engine no longer loads does not take the total of the
+/// others away: theirs is told, and it counts among those missing from
+/// it.
+#[tokio::test]
+async fn a_wallet_that_does_not_load_leaves_the_total_of_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, cold, watch) = seeded(dir.path()).await;
+    {
+        let mut state = manager.state.lock().await;
+        for id in [&cold.id, &watch.id] {
+            find_record_mut(&mut state.payload, id)
+                .unwrap()
+                .meta
+                .last_sync = Some(crate::wallet::meta::SyncStamp {
+                at: 1,
+                tip_height: 10,
+                backend: "example.org".to_owned(),
+                server: None,
+            });
+        }
+        find_record_mut(&mut state.payload, &watch.id)
+            .unwrap()
+            .address_state = Some(AddressWatchState {
+            utxos: vec![crate::wallet::AddressUtxo {
+                txid: "aa".repeat(32),
+                vout: 0,
+                value_sats: 1_000,
+                height: None,
+                timestamp: None,
+            }],
+            ..Default::default()
+        });
+        state.engines.remove(&cold.id);
+        find_record_mut(&mut state.payload, &cold.id)
+            .unwrap()
+            .changeset = None;
+    }
+    let total = manager.total_balance(Network::Signet).await.unwrap();
+    assert_eq!(
+        (total.total_sats, total.wallets, total.unsynced),
+        (1_000, 2, 1)
+    );
+}
+
 /// A wallet removed leaves nothing in the vault that names it: its
 /// record, what was announced of it, the transactions this app
 /// broadcast that touch it, even one that touches another wallet too,

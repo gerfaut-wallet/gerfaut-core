@@ -177,6 +177,26 @@ pub(crate) fn tip_proven(proof: Proof) -> Result<(), crate::chain::Fault> {
     }
 }
 
+/// What a server whose block it cannot prove the height of is refused
+/// with, when it puts that block in place of one of the wallet's.
+pub(crate) const UNPROVEN_BLOCK: &str = "the server could not prove the height of a block it \
+     puts in place of one of the wallet's";
+
+/// What the proof of a block a server puts at `height`, in place of the
+/// wallet's and below its latest ones, is worth. Its work holds it to a
+/// period, not to a height: the real block of another height would pass,
+/// and stay in the wallet's chain. Held as [`tip_proven`] holds a tip,
+/// except below BIP-34, where no coinbase says a height and the work is
+/// all there is.
+pub(crate) fn replacement_proven(height: u32, proof: Proof) -> Result<(), crate::chain::Fault> {
+    match proof {
+        Proof::Holds => Ok(()),
+        Proof::Unsure if height < BIP34_HEIGHT => Ok(()),
+        Proof::Unsure => Err(crate::chain::Fault::other(UNPROVEN_BLOCK)),
+        Proof::False | Proof::Elsewhere => Err(crate::chain::Fault::false_proof()),
+    }
+}
+
 /// Forgets the height proven for `hash`: a test that counts what a
 /// proof costs starts from none.
 #[cfg(test)]

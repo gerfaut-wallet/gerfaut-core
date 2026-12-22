@@ -1,0 +1,122 @@
+[
+  {
+    "id": "1c65eb9d-fd9d-48b0-9b26-c43ed2a7a5fb",
+    "name": "Savings",
+    "icon": "piggy_bank",
+    "network": "signet",
+    "kind": {
+      "type": "descriptors",
+      "external": "wpkh([73c5da0a/84'/1'/0']tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/0/*)#2ag6nxcd",
+      "internal": "wpkh([73c5da0a/84'/1'/0']tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/1/*)#mfdmwng4",
+      "script": "segwit"
+    },
+    "recognized_as": "multipath_descriptor",
+    "created_at": 1797959996,
+    "gap_limit": 35,
+    "scan_gap": 0,
+    "labels": {},
+    "last_sync": null,
+    "cached": {
+      "balance": {
+        "confirmed": 0,
+        "trusted_pending": 0,
+        "untrusted_pending": 0,
+        "immature": 0,
+        "total": 0,
+        "pending_net_sats": null
+      },
+      "tx_count": 0
+    },
+    "live_pinned": true
+  },
+  {
+    "id": "191a19cd-06fd-4704-b6fd-7ec47d01e398",
+    "name": "Vault",
+    "icon": "shield",
+    "network": "signet",
+    "kind": {
+      "type": "descriptors",
+      "external": "wsh(or_d(pk([a5c6b76e/48'/1'/0'/2']tpubDF5861hj6vR3iJr3aPjGJz4rNbqDCRujQ21mczzKT5SiedaQqNVgHC8HT9ceyxvMFRoPMx4P6HAcL3NZrUPhRUbwCyj3TKSa64bAfnE3sLh/0/*),and_v(v:pkh([c477fd13/48'/1'/0'/2']tpubDFn7iPbFqGrTQ2aRACNsUK1MXQR4Z6dYfU2nD1WA9ifSaia642j3Wah4n5pBUEpERNWGJsyv3Dv5qwBabC9TLQrwSboKzukw9wmurGu7XVH/0/*),older(1000))))#ut23w64j",
+      "internal": "wsh(or_d(pk([a5c6b76e/48'/1'/0'/2']tpubDF5861hj6vR3iJr3aPjGJz4rNbqDCRujQ21mczzKT5SiedaQqNVgHC8HT9ceyxvMFRoPMx4P6HAcL3NZrUPhRUbwCyj3TKSa64bAfnE3sLh/1/*),and_v(v:pkh([c477fd13/48'/1'/0'/2']tpubDFn7iPbFqGrTQ2aRACNsUK1MXQR4Z6dYfU2nD1WA9ifSaia642j3Wah4n5pBUEpERNWGJsyv3Dv5qwBabC9TLQrwSboKzukw9wmurGu7XVH/1/*),older(1000))))#699t8hgk",
+      "script": "witness_script"
+    },
+    "recognized_as": "multipath_descriptor",
+    "created_at": 1797959996,
+    "gap_limit": 35,
+    "scan_gap": 0,
+    "labels": {},
+    "last_sync": null,
+    "cached": {
+      "balance": {
+        "confirmed": 0,
+        "trusted_pending": 0,
+        "untrusted_pending": 0,
+        "immature": 0,
+        "total": 0,
+        "pending_net_sats": null
+      },
+      "tx_count": 0
+    }
+  },
+  {
+    "id": "e422205e-24b0-4d1d-89d4-da10f142e226",
+    "name": "Cold",
+    "icon": "wallet",
+    "network": "testnet4",
+    "kind": {
+      "type": "descriptors",
+      "external": "wpkh(tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/0/*)#gt9he67w",
+      "internal": "wpkh(tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/1/*)#elqky0wk",
+      "script": "segwit"
+    },
+    "recognized_as": "extended_key",
+    "created_at": 1797959996,
+    "gap_limit": 35,
+    "scan_gap": 0,
+    "labels": {},
+    "last_sync": null,
+    "cached": {
+      "balance": {
+        "confirmed": 0,
+        "trusted_pending": 0,
+        "untrusted_pending": 0,
+        "immature": 0,
+        "total": 0,
+        "pending_net_sats": null
+      },
+      "tx_count": 0
+    }
+  },
+  {
+    "id": "95c96ec8-5f7c-4552-a656-985787967ebf",
+    "name": "Donations",
+    "icon": "wallet",
+    "network": "signet",
+    "kind": {
+      "type": "single_address",
+      "address": "tb1qa3658sv7ndr9mkcwqy52g39snc70j5xdleavm0"
+    },
+    "recognized_as": "address",
+    "created_at": 1797959996,
+    "gap_limit": 35,
+    "scan_gap": 0,
+    "labels": {},
+    "last_sync": null,
+    "last_failure": {
+      "at": 1797959996,
+      "message": "sync failed via 127.0.0.1: 127.0.0.1: could not connect",
+      "kind": "sync"
+    },
+    "cached": {
+      "balance": {
+        "confirmed": 0,
+        "trusted_pending": 0,
+        "untrusted_pending": 0,
+        "immature": 0,
+        "total": 0,
+        "pending_net_sats": null
+      },
+      "tx_count": 0
+    }
+  }
+]
