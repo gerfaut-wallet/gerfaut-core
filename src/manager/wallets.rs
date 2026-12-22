@@ -293,14 +293,23 @@ impl WalletManager {
                             .or_insert(coin.value_sats);
                     }
                 }
-                None => {
-                    for output in ensure_engine(&mut state, id)?.list_unspent() {
-                        coins.insert(
-                            (output.outpoint.txid.to_string(), output.outpoint.vout),
-                            output.txout.value.to_sat(),
-                        );
+                None => match ensure_engine(&mut state, id) {
+                    Ok(engine) => {
+                        for output in engine.list_unspent() {
+                            coins.insert(
+                                (output.outpoint.txid.to_string(), output.outpoint.vout),
+                                output.txout.value.to_sat(),
+                            );
+                        }
                     }
-                }
+                    // One wallet that no longer loads hides neither the
+                    // others nor itself: it adds nothing, and is counted
+                    // among those the total is missing.
+                    Err(error) => {
+                        log::warn!("a wallet is left out of the total: {}", error.code());
+                        unsynced += 1;
+                    }
+                },
             }
         }
         Ok(TotalBalance {
