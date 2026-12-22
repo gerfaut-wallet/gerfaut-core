@@ -1,0 +1,42 @@
+{
+  "active_network": "signet",
+  "backends": {
+    "mainnet": {
+      "type": "public_esplora",
+      "tor": true
+    },
+    "signet": {
+      "type": "custom_electrum",
+      "url": "ssl://electrum.example.org:50002",
+      "own_node": true
+    },
+    "testnet4": {
+      "type": "custom_esplora",
+      "url": "https://esplora.example.org/api"
+    }
+  },
+  "gap_limit": 35,
+  "app_prefs": {
+    "desktop.theme": "dark"
+  },
+  "electrum_certs": {
+    "electrum.example.org:50002": "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89"
+  },
+  "app_lock": {
+    "kind": "pin",
+    "biometric": false
+  },
+  "tor": {
+    "mode": "system",
+    "socks_proxy": "127.0.0.1:9150"
+  },
+  "preferences": {
+    "unit": "sats",
+    "masked": true,
+    "fiat": true,
+    "fiat_currency": "usd",
+    "price_source": "coingecko",
+    "notify_new_tx": true,
+    "explorer_ack": true
+  }
+}
