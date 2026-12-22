@@ -374,7 +374,39 @@ impl WalletManager {
         Ok((report, Some(answered)))
     }
 
+    /// Syncs a wallet on the way the settings give to its servers, again
+    /// from the start when they change it meanwhile
+    /// ([`Self::on_current_route`]).
+    ///
+    /// An address removed while it synced was forgotten before the sync
+    /// proved anything of it, which goes too, whatever the sync came to:
+    /// a failure, a history not read or a route left may follow coins
+    /// proven on a server before them.
     async fn sync_wallet_alone(
+        &self,
+        id: &str,
+        reach: Reach,
+        prefer: Option<(Network, Endpoint)>,
+    ) -> CoreResult<(SyncReport, Reach, Endpoint)> {
+        let (network, kind) = {
+            let state = self.state.lock().await;
+            let meta = &find_record(&state.payload, id)?.meta;
+            (meta.network, meta.kind.clone())
+        };
+        let result = self
+            .on_current_route(network, || {
+                self.sync_wallet_on_route(id, reach.clone(), prefer.clone())
+            })
+            .await;
+        if let WalletKind::SingleAddress { address } = &kind
+            && find_record(&self.state.lock().await.payload, id).is_err()
+        {
+            forget_address_proofs(network, address);
+        }
+        result
+    }
+
+    async fn sync_wallet_on_route(
         &self,
         id: &str,
         reach: Reach,
@@ -410,7 +442,7 @@ impl WalletManager {
                 .await
             }
             WalletKind::SingleAddress { address } => self
-                .sync_address_wallet(&meta, address, &endpoints, proxy.as_deref(), started)
+                .read_address_wallet(&meta, address, &endpoints, proxy.as_deref(), started)
                 .await
                 .map(|(report, answered)| (report, Reach::Full, answered)),
         }
@@ -469,29 +501,6 @@ impl WalletManager {
         }
 
         Err(sync_failure(endpoints, attempts))
-    }
-
-    /// Syncs a watched address: [`Self::read_address_wallet`]. Removed
-    /// while it synced, the wallet was forgotten before the sync proved
-    /// anything of its address, which goes too, whatever the sync came
-    /// to: a failure or a history not read may follow coins proven on a
-    /// server before them.
-    async fn sync_address_wallet(
-        &self,
-        meta: &StoredMeta,
-        address: &str,
-        endpoints: &[Endpoint],
-        proxy: Option<&str>,
-        started: Instant,
-    ) -> CoreResult<(SyncReport, Endpoint)> {
-        let result = self
-            .read_address_wallet(meta, address, endpoints, proxy, started)
-            .await;
-        let removed = find_record(&self.state.lock().await.payload, &meta.id).is_err();
-        if removed {
-            forget_address_proofs(meta.network, address);
-        }
-        result
     }
 
     /// Reads a watched address from the first of `endpoints` that
@@ -557,8 +566,17 @@ impl WalletManager {
     /// already cover the whole chain, so only the list grows.
     ///
     /// Returns how many transactions were added. Zero means the history
-    /// is exhausted.
+    /// is exhausted. Settings that change the way to the servers
+    /// meanwhile start it again on the new one, as they do a sync.
     pub async fn load_more_history(&self, id: &str) -> CoreResult<u32> {
+        let network = find_record(&self.state.lock().await.payload, id)?
+            .meta
+            .network;
+        self.on_current_route(network, || self.load_more_on_route(id))
+            .await
+    }
+
+    async fn load_more_on_route(&self, id: &str) -> CoreResult<u32> {
         let (meta, config, certs, cursor) = {
             let state = self.state.lock().await;
             let record = find_record(&state.payload, id)?;

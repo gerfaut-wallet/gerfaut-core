@@ -2,6 +2,7 @@
 //! servers of `crate::testkit` where the order of the servers matters.
 
 use super::*;
+use crate::chain::BackendConfig;
 use crate::input::parse_input;
 use crate::manager::tests::support::{MULTIPATH, manager};
 
@@ -702,10 +703,22 @@ async fn a_sync_of_a_removed_address_forgets_what_it_proved() {
         .add_wallet("Watched", &parse_input(&address).unwrap(), Network::Signet)
         .await
         .unwrap();
-    let stored = find_record(&manager.state.lock().await.payload, &meta.id)
-        .unwrap()
-        .meta
-        .clone();
+    // A server that takes the connection and never answers: the sync is
+    // still under way when the wallet goes.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = BackendConfig::CustomElectrum {
+        url: format!("tcp://{}", silent.local_addr().unwrap()),
+        own_node: true,
+    };
+    manager.set_backend(Network::Signet, backend).await.unwrap();
+    let syncing = tokio::spawn({
+        let (manager, id) = (manager.clone(), meta.id.clone());
+        async move { manager.sync_wallet(&id).await }
+    });
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), silent.accept())
+        .await
+        .expect("the sync connects")
+        .unwrap();
     manager.remove_wallet(&meta.id).await.unwrap();
 
     // What the sync under way proved, after the removal forgot the rest.
@@ -718,14 +731,12 @@ async fn a_sync_of_a_removed_address_forgets_what_it_proved() {
         time: None,
     };
     remember_coin(Network::Signet, server, outpoint, coin.clone());
-    let endpoint = Endpoint::Electrum(crate::chain::electrum::Target::new(server, None));
-    let ended = manager
-        .sync_address_wallet(&stored, &address, &[endpoint], None, Instant::now())
-        .await;
-    assert!(
-        matches!(ended, Err(CoreError::WalletNotFound(_))),
-        "{ended:?}"
-    );
+    drop((socket, silent));
+    let ended = tokio::time::timeout(Duration::from_secs(10), syncing)
+        .await
+        .expect("the sync ends with its server")
+        .unwrap();
+    assert!(ended.is_err(), "{ended:?}");
     assert_eq!(proven_coin(Network::Signet, server, outpoint, &coin), None);
 }
 

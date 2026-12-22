@@ -407,7 +407,8 @@ fn connect(
             Box::new(socket)
         }
     } else {
-        let socket = SharedSocket::new(tls::tcp_connect(&host, port, timeout)?);
+        let socket = tls::tcp_connect_unless(&host, port, timeout, || cancel.is_cancelled())?;
+        let socket = SharedSocket::new(socket);
         cancel.hold(&socket)?;
         if tls_wanted {
             Box::new(tls::handshake(&host, target.pin.as_deref(), socket)?)

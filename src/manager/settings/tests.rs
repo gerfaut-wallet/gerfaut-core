@@ -753,6 +753,201 @@ async fn closed(mut socket: tokio::net::TcpStream) -> bool {
         .is_ok()
 }
 
+/// A signed transaction that spends one coin of nobody's.
+fn signed_by_nobody() -> bdk_wallet::bitcoin::Transaction {
+    use crate::testkit::{nowhere, script, transaction};
+    let mut tx = transaction(&[nowhere(1, 0)], &[(&script(1), 50_000)]);
+    tx.input[0].witness.push([0x30; 71]);
+    tx.input[0].witness.push([0x02; 33]);
+    tx
+}
+
+/// What asks the servers of a network and may still be asking when the
+/// settings change.
+#[derive(Debug, Clone, Copy)]
+enum Asks {
+    Sync,
+    OlderHistory,
+    Preview,
+    Standing,
+}
+
+/// The person asks for Tor while the servers of a network are asked in
+/// the clear: the connection is closed at once, and what was asked is
+/// asked again through Tor, never in the clear once more. A setting that
+/// leaves the way to that network as it was disturbs nothing.
+#[tokio::test]
+async fn a_reading_under_way_leaves_the_clear_when_tor_is_asked_for() {
+    use Asks::{OlderHistory, Preview, Standing, Sync};
+    let short = std::time::Duration::from_millis(300);
+    let hex = bdk_wallet::bitcoin::consensus::encode::serialize_hex(&signed_by_nobody());
+    for asks in [Sync, OlderHistory, Preview, Standing] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let parsed = parse_input(crate::testkit::ADDRESS).unwrap();
+        let meta = manager
+            .add_wallet("Watch", &parsed, Network::Signet)
+            .await
+            .unwrap();
+        // One older round is left to read.
+        crate::manager::find_record_mut(&mut manager.state.lock().await.payload, &meta.id)
+            .unwrap()
+            .address_state = Some(crate::wallet::AddressWatchState {
+            history_cursor: Some("ab".repeat(32)),
+            truncated: true,
+            ..Default::default()
+        });
+        manager
+            .set_tor_settings(TorSettings {
+                mode: TorMode::System,
+                socks_proxy: Some(closed_port().await),
+            })
+            .await
+            .unwrap();
+        let (silent, backend) = silent_backend().await;
+        manager.set_backend(Network::Signet, backend).await.unwrap();
+
+        let reading = tokio::spawn({
+            let (manager, hex) = (manager.clone(), hex.clone());
+            async move {
+                let network = Network::Signet;
+                match asks {
+                    Sync => manager.sync_wallet(&meta.id).await.map(|_| ()),
+                    OlderHistory => manager.load_more_history(&meta.id).await.map(|_| ()),
+                    Preview => manager.preview_transaction(&hex, network).await.map(|_| ()),
+                    Standing => manager.transaction_status(network, &hex).await.map(|_| ()),
+                }
+            }
+        });
+        let socket = tested(&silent).await;
+
+        // Another network's server, and a setting that is not the way.
+        manager
+            .set_backend(
+                Network::Mainnet,
+                BackendConfig::CustomElectrum {
+                    url: "ssl://node.example.org:50002".to_owned(),
+                    own_node: false,
+                },
+            )
+            .await
+            .unwrap();
+        manager.set_gap_limit(30).await.unwrap();
+        assert!(
+            tokio::time::timeout(short, silent.accept()).await.is_err(),
+            "{asks:?} started again for nothing"
+        );
+        assert!(!reading.is_finished());
+
+        manager
+            .set_backend(
+                Network::Signet,
+                BackendConfig::Public {
+                    server: None,
+                    tor: true,
+                },
+            )
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), reading)
+            .await
+            .expect("the reading in the clear goes on")
+            .unwrap();
+        // No Tor answers here. A preview does without the servers.
+        match asks {
+            Preview => assert!(ended.is_ok(), "{ended:?}"),
+            _ => assert!(matches!(ended, Err(CoreError::Tor(_))), "{ended:?}"),
+        }
+        assert!(closed(socket).await, "{asks:?}: the clear stays open");
+        assert!(
+            tokio::time::timeout(short, silent.accept()).await.is_err(),
+            "{asks:?} asked the server again in the clear"
+        );
+    }
+}
+
+/// The person asks for Tor while a transaction is being handed to a
+/// server in the clear. That server may have it already: its answer is
+/// waited for, and the transaction it took is said sent and kept. A
+/// server that fails is followed by the servers of the new way, never by
+/// one of the old.
+#[tokio::test]
+async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let short = std::time::Duration::from_millis(300);
+    let tx = signed_by_nobody();
+    let txid = tx.compute_txid().to_string();
+    let hex = bdk_wallet::bitcoin::consensus::encode::serialize_hex(&tx);
+    for answers in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        manager
+            .set_tor_settings(TorSettings {
+                mode: TorMode::System,
+                socks_proxy: Some(closed_port().await),
+            })
+            .await
+            .unwrap();
+        let (silent, backend) = silent_backend().await;
+        manager.set_backend(Network::Signet, backend).await.unwrap();
+        let sending = tokio::spawn({
+            let (manager, hex) = (manager.clone(), hex.clone());
+            async move { manager.broadcast_transaction(Network::Signet, &hex).await }
+        });
+        let socket = tested(&silent).await;
+        let through_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        manager
+            .set_backend(Network::Signet, through_tor)
+            .await
+            .unwrap();
+        tokio::time::sleep(short).await;
+        assert!(!sending.is_finished(), "dropped halfway");
+
+        if answers {
+            let txid = txid.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(socket).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let result = match asked["method"].as_str().unwrap() {
+                        "blockchain.transaction.broadcast" => {
+                            serde_json::json!(txid)
+                        }
+                        _ => serde_json::json!(["Fake 1.0", "1.4"]),
+                    };
+                    let answer = serde_json::json!({
+                        "jsonrpc": "2.0", "id": asked["id"], "result": result
+                    });
+                    let line = format!("{answer}\n");
+                    lines.get_mut().write_all(line.as_bytes()).await.unwrap();
+                }
+            });
+        } else {
+            drop(socket);
+        }
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), sending)
+            .await
+            .expect("the broadcast ends")
+            .unwrap();
+        let kept = manager.recent_broadcasts(Network::Signet).await;
+        if answers {
+            assert_eq!(kept.len(), 1);
+            assert_eq!(ended.unwrap().txid, kept[0].txid);
+        } else {
+            // No Tor answers here.
+            assert!(matches!(ended, Err(CoreError::Tor(_))), "{ended:?}");
+            assert!(kept.is_empty());
+        }
+        assert!(
+            tokio::time::timeout(short, silent.accept()).await.is_err(),
+            "asked the server again in the clear"
+        );
+    }
+}
+
 /// A test of a server that does not answer stops at once when it is
 /// cancelled, its connection closed, and the backend stays saved.
 #[tokio::test]
