@@ -92,11 +92,12 @@ use std::sync::{LazyLock, Mutex};
 use bdk_wallet::bitcoin::block::Header;
 use bdk_wallet::bitcoin::consensus::encode::deserialize;
 use bdk_wallet::bitcoin::hashes::{Hash, sha256d};
+use bdk_wallet::bitcoin::hex::FromHex;
 use bdk_wallet::bitcoin::params::Params;
 use bdk_wallet::bitcoin::{
     BlockHash, CompactTarget, OutPoint, Script, ScriptBuf, Target, Transaction, TxMerkleNode, Txid,
 };
-use electrum_client::GetMerkleRes;
+use serde::{Deserialize, Deserializer, de::Error as _};
 
 use crate::network::Network;
 
@@ -234,6 +235,26 @@ fn easiest_target(network: Network, height: u32) -> Option<Target> {
     }
 }
 
+/// The merkle branch of a transaction as a server sends it: the block it
+/// says it is for, the position of the transaction there, and the hashes
+/// beside its way up to the root, spelled as a txid is shown.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Branch {
+    pub block_height: usize,
+    pub pos: usize,
+    #[serde(deserialize_with = "hashes")]
+    pub merkle: Vec<[u8; 32]>,
+}
+
+/// Hashes read from their hex.
+pub(crate) fn hashes<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<[u8; 32]>, D::Error> {
+    let hashes = Vec::<String>::deserialize(from)?;
+    hashes
+        .iter()
+        .map(|hash| FromHex::from_hex(hash).map_err(D::Error::custom))
+        .collect()
+}
+
 /// What a branch and a header make of a confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Proof {
@@ -265,7 +286,7 @@ pub(crate) fn check_confirmation(
     height: u32,
     header: &Header,
     txid: Txid,
-    branch: &GetMerkleRes,
+    branch: &Branch,
 ) -> Proof {
     if u32::try_from(branch.block_height) != Ok(height) {
         return Proof::Unsure;
@@ -312,7 +333,7 @@ pub(crate) fn recheck(
     first: &Header,
     again: &Header,
     txid: Txid,
-    branch: &GetMerkleRes,
+    branch: &Branch,
 ) -> Proof {
     let moved = again.block_hash() != first.block_hash();
     if moved && check_confirmation(network, height, again, txid, branch) == Proof::Holds {

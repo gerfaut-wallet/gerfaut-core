@@ -44,14 +44,13 @@ use bdk_wallet::bitcoin::{
     BlockHash, CompactTarget, OutPoint, ScriptBuf, Transaction, TxMerkleNode, TxOut, Txid,
 };
 use bdk_wallet::chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
-use electrum_client::GetMerkleRes;
 use futures_util::future::try_join_all;
 
 use super::page::PageTx;
 use super::{Client, Counts, PAGE, PARALLEL_REQUESTS};
 use crate::chain::proof::{
-    HeaderReads, Proof, above_the_tip, chain_to_mark, chained, chains_up_to, check_confirmation,
-    esplora_chains, height, recheck, work_proves,
+    Branch, HeaderReads, Proof, above_the_tip, chain_to_mark, chained, chains_up_to,
+    check_confirmation, esplora_chains, height, recheck, work_proves,
 };
 use crate::chain::{
     BEHIND, CHAIN_MOVED, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts,
@@ -809,7 +808,7 @@ async fn prove_below_the_tip(
     for chunk in claimed.chunks(PARALLEL_REQUESTS) {
         let branches = try_join_all(chunk.iter().map(|(txid, _)| async move {
             let path = format!("/tx/{txid}/merkle-proof");
-            client.get_json_opt::<GetMerkleRes>(&path).await
+            client.get_json_opt::<Branch>(&path).await
         }))
         .await?;
         for ((txid, block), branch) in chunk.iter().zip(branches) {
@@ -1065,7 +1064,7 @@ async fn prove_height(
         return Ok(Proof::Unsure);
     };
     let Some(branch) = client
-        .get_json_opt::<GetMerkleRes>(&format!("/tx/{txid}/merkle-proof"))
+        .get_json_opt::<Branch>(&format!("/tx/{txid}/merkle-proof"))
         .await?
     else {
         return Ok(Proof::Unsure);

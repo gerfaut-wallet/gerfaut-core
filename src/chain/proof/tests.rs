@@ -118,7 +118,7 @@ pub(super) fn proves_confirmation(
     height: u32,
     header: &Header,
     txid: Txid,
-    branch: &GetMerkleRes,
+    branch: &Branch,
 ) -> bool {
     check_confirmation(network, height, header, txid, branch) == Proof::Holds
 }
@@ -133,7 +133,7 @@ pub(super) fn last_checkpoint() -> Header {
 }
 
 /// A branch as a server sends it: its hashes as hex, a txid's way.
-pub(super) fn branch(height: u32, pos: usize, hashes: &[&str]) -> GetMerkleRes {
+pub(super) fn branch(height: u32, pos: usize, hashes: &[&str]) -> Branch {
     serde_json::from_value(serde_json::json!({
         "block_height": height, "pos": pos, "merkle": hashes,
     }))
@@ -786,9 +786,18 @@ fn a_branch_that_proves_nothing_is_refused() {
     let verdict = |root, pos, hashes: &[String]| {
         check_confirmation(Network::Signet, 1, &header(root), txid, &at(pos, hashes))
     };
-    // What the client's own validator, used until now, made of it.
-    let proved = |root, pos, hashes: &[String]| {
-        electrum_client::utils::validate_merkle_proof(&txid, &root, &at(pos, hashes))
+    // What hashing up the branch alone makes of it, with no other question.
+    let proved = |root: TxMerkleNode, pos: usize, hashes: &[String]| {
+        let branch = at(pos, hashes).merkle.into_iter().enumerate();
+        let top = branch.fold(txid.to_byte_array(), |node, (level, mut sibling)| {
+            sibling.reverse();
+            let (left, right) = match pos >> level & 1 {
+                1 => (sibling, node),
+                _ => (node, sibling),
+            };
+            root_of(left, right).to_byte_array()
+        });
+        top == root.to_byte_array()
     };
 
     // An inner node that is a transaction of 64 bytes.
@@ -1850,6 +1859,42 @@ mod servers {
             tip,
             ..plan(Network::Mainnet)
         }
+    }
+
+    /// Past the marks, work and a branch do not say how high a block is:
+    /// the real coinbase of block 702,861, in its real block, is refused
+    /// two million blocks higher, where the coinbase itself writes another
+    /// height. A server that will not send the coinbase proves nothing,
+    /// and is not taken for a liar.
+    #[tokio::test]
+    async fn a_confirmation_past_the_marks_takes_the_height_of_its_block() {
+        use crate::chain::electrum::{reads, rpc::Connection};
+        let _one_at_a_time = COINBASE_BLOCK.lock().await;
+        height::forget(CB_HASH.parse().unwrap());
+        let height = CB_HEIGHT + SHIFT;
+        let server = at_coinbase_block(height).await;
+        let txid: Txid = CB_TXID.parse().unwrap();
+        let branch = CB_BRANCH.iter().map(|hash| hash.to_string()).collect();
+        server
+            .state
+            .lock()
+            .unwrap()
+            .branches
+            .insert(txid, (branch, 0));
+        let target = Target::new(format!("tcp://{}", server.address), None);
+        let mut connection = Connection::open(&target, None).await.unwrap();
+        let claimed = [(txid, height)];
+        let headers = HashMap::from([(height, header(CB_HEADER))]);
+        let refused = reads::prove(&mut connection, Network::Mainnet, &claimed, &headers)
+            .await
+            .unwrap_err();
+        assert!(refused.is_false_proof(), "{refused}");
+
+        server.state.lock().unwrap().from_pos.clear();
+        let proven = reads::prove(&mut connection, Network::Mainnet, &claimed, &headers)
+            .await
+            .unwrap();
+        assert!(proven.is_empty(), "{proven:?}");
     }
 
     /// The block a server puts in place of one of the wallet's, far below

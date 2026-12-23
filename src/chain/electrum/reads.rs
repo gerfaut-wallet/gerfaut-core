@@ -13,12 +13,11 @@ use bdk_wallet::bitcoin::{Script, Transaction, Txid};
 use serde::Deserialize;
 use serde_json::json;
 
-use electrum_client::{GetMerkleRes, TxidFromPosRes};
-
 use super::rpc::{CallError, Connection, unless_refused};
 use super::status::{self, Check, Told, Verdict, scripthash};
 use crate::chain::proof::{
-    HeaderReads, Proof, above_the_tip, chain_to_mark, check_confirmation, height, mark_for, recheck,
+    Branch, HeaderReads, Proof, above_the_tip, chain_to_mark, check_confirmation, hashes, height,
+    mark_for, recheck,
 };
 use crate::chain::{ANOTHER_NETWORK, Fault, IMPOSSIBLE_TIP, checked_tip, height_limit};
 use crate::network::Network;
@@ -336,7 +335,7 @@ pub(crate) async fn prove(
         .collect();
     let branches = connection
         .each("blockchain.transaction.get_merkle", params, |_, branch| {
-            unless_refused::<GetMerkleRes>(branch)
+            unless_refused::<Branch>(branch)
         })
         .await?;
     let mut proven = Vec::new();
@@ -387,6 +386,14 @@ pub(crate) async fn prove_height(
     Ok(proofs.get(&height).copied().unwrap_or(Proof::Unsure))
 }
 
+/// The transaction at a position of a block, and its branch there.
+#[derive(Deserialize)]
+struct Placed {
+    tx_hash: Txid,
+    #[serde(deserialize_with = "hashes")]
+    merkle: Vec<[u8; 32]>,
+}
+
 /// What the server proves of the height of each of `blocks` ([`height`]),
 /// the first header given for a height standing for it: nothing to ask
 /// when it is known already, its coinbase otherwise. The txid and branch
@@ -421,10 +428,10 @@ pub(crate) async fn prove_heights(
         .each(
             "blockchain.transaction.id_from_pos",
             params,
-            |_, position| unless_refused::<TxidFromPosRes>(position),
+            |_, position| unless_refused::<Placed>(position),
         )
         .await?;
-    let asked: Vec<((u32, Header), TxidFromPosRes)> = unknown
+    let asked: Vec<((u32, Header), Placed)> = unknown
         .into_iter()
         .zip(positions)
         .filter_map(|(block, position)| Some((block, position?)))

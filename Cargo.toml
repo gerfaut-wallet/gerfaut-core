@@ -21,12 +21,6 @@ embedded-tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:tor-config"]
 
 [dependencies]
 bdk_wallet = "3.2"
-# The blocking Electrum client a descriptor sync speaks through, over a
-# stream the core opens itself (`chain::tls`, `RawClient::from`). No TLS
-# feature: its own TLS would trust the authorities of `webpki-roots`
-# 0.25, which still holds roots since distrusted (RUSTSEC-2026-0381),
-# and no path of the core opens a connection through it.
-electrum-client = { version = "0.25", default-features = false, features = ["proxy"] }
 # `rustls-no-provider`: every client gets the core's own TLS, ring and
 # the authorities of `webpki-roots` (`chain::http_client`); `rustls`
 # would add aws-lc-rs as reqwest's default provider, for nothing.
@@ -43,9 +37,8 @@ url = "2.5.8"
 # verifier; the version and provider reqwest and tokio-rustls pull in.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
-# The live watcher holds one connection open and waits on it, which the
-# blocking Electrum client cannot do, so it opens its own sockets: TLS
-# over tokio with the same verifier and the same ring provider. The
+# The Electrum client and the live watcher open their own sockets: TLS
+# over tokio with the core's verifier and the same ring provider. The
 # version reqwest already pulls in, so nothing new is compiled.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # WebSocket client, for the push API of mempool instances. Handshake
@@ -121,6 +114,9 @@ tempfile = "3"
 # deadline under test runs out when the test says, not when a machine
 # busy with the rest of the suite gets round to it.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
+# The key of a TLS server made for a test; the version rustls pulls in,
+# so nothing new is compiled.
+ring = "0.17"
 
 # A lint silenced without a reason hides why, and the next reader keeps
 # it out of habit: every #[allow] says why in its `reason`.

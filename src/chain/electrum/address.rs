@@ -747,11 +747,12 @@ struct ReadAgain<'a> {
 impl ReadAgain<'_> {
     /// Reads again each transaction of `unread`, a few at a time, each
     /// counted against what the sync may keep and dropped once its coins
-    /// are checked, then proves it where the history puts it ([`prove`]).
-    /// One read that does not pay the coins listed of it refuses the
-    /// server, as a proof that does not hold does; one whose proof is
-    /// unsure is left out of those returned. The others are remembered
-    /// for the session ([`remember_coin`]), with the time of their block.
+    /// are checked, then proves it where the history puts it
+    /// ([`super::reads::prove`]). One read that does not pay the coins
+    /// listed of it refuses the server, as a proof that does not hold does;
+    /// one whose proof is unsure is left out of those returned. The others
+    /// are remembered for the session ([`remember_coin`]), with the time of
+    /// their block.
     async fn prove(
         &self,
         connection: &mut Connection,
@@ -1469,7 +1470,10 @@ mod tests {
         let error = fetch_state(&target(&server), ADDRESS, Network::Signet, None, &[])
             .await
             .unwrap_err();
-        assert_eq!(error, "unexpected response");
+        assert_eq!(
+            error,
+            "the server answered with another transaction than the one asked for"
+        );
     }
 
     /// A coin of a transaction past the round counts as confirmed once

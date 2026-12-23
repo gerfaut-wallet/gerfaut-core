@@ -1,7 +1,6 @@
-//! A small asynchronous Electrum client, for what the blocking client of
-//! BDK does not do: the history of one address, its coins and its
-//! transactions. It is a future like any other. Dropped, it closes its
-//! socket, and nothing of it waits on a thread.
+//! The Electrum client of every request but those of the live watcher. It
+//! is a future like any other. Dropped, it closes its socket, and nothing
+//! of it waits on a thread.
 //!
 //! The socket is opened the way the live watcher opens its own
 //! ([`crate::chain::net`]): TCP, the Tor proxy in front of it for a
@@ -46,17 +45,18 @@ const TX_WINDOW: usize = 40;
 /// Lines that answer nothing asked, in a row, before the server is
 /// taken for one that does not speak the protocol.
 const MAX_STRAY: usize = 1_000;
-/// The longest error an answer may carry, in bytes of JSON: what is
-/// shown of one is a line of words, and one longer is not read.
+/// The longest error read whole, in bytes of JSON: what is shown of one
+/// is a line of words, and of one longer only the start of its message is
+/// kept.
 const ERROR_MAX: usize = 64 << 10;
 
 /// Why a call came back without its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallError {
     /// The server answered with an error: its words as it sent them, to
-    /// show only as [`server_words`] leaves them, and whether it turned the request down for want of memory
-    /// ([`super::out_of_budget`]), which is an outage of the server
-    /// whatever was asked.
+    /// show only as [`server_words`] leaves them, and whether it turned
+    /// the request down for want of memory ([`super::out_of_budget`]),
+    /// which is an outage of the server whatever was asked.
     Refused { words: String, busy: bool },
     /// The answer was longer than a line may be.
     TooLong,
@@ -118,6 +118,29 @@ pub(super) fn message(error: &Value) -> String {
         .get("message")
         .and_then(Value::as_str)
         .map_or_else(|| error.to_string(), str::to_owned)
+}
+
+/// The refusal the error of an answer tells, `None` for a null one. An
+/// error past [`ERROR_MAX`] is a server that echoes what it was sent, as
+/// ElectrumX does with a transaction its node refused: the words of the
+/// node come first.
+fn refusal(error: &str) -> Result<Option<CallError>, CallError> {
+    if error.len() > ERROR_MAX {
+        #[derive(Deserialize)]
+        struct Echo {
+            message: String,
+        }
+        let Ok(Echo { message: mut words }) = serde_json::from_str(error) else {
+            return Err(CallError::Failed(Fault::other("unexpected response")));
+        };
+        words.truncate(words.floor_char_boundary(ERROR_MAX));
+        return Ok(Some(CallError::Refused { words, busy: false }));
+    }
+    let error: Value = serde_json::from_str(error).unwrap_or(Value::Null);
+    Ok((!error.is_null()).then(|| CallError::Refused {
+        words: message(&error),
+        busy: super::out_of_budget(&error),
+    }))
 }
 
 /// One request as it goes on the wire, its parameters borrowed: a batch
@@ -314,9 +337,7 @@ impl Connection {
         };
         match tokio::time::timeout(self.timeout, write).await {
             Ok(Ok(())) => Ok(id),
-            Ok(Err(error)) => Err(CallError::Failed(Fault::outage(format!(
-                "the connection was closed: {error}"
-            )))),
+            Ok(Err(error)) => Err(CallError::Failed(Fault::of_io(&error, None))),
             // A server that takes no more of what it is sent is as
             // down as one that sends nothing back.
             Err(_) => Err(CallError::Failed(Fault::outage(
@@ -350,21 +371,9 @@ impl Connection {
             let Some(id) = envelope.id.filter(|id| waiting.contains_key(id)) else {
                 continue;
             };
-            if let Some(error) = envelope.error {
-                if error.get().len() > ERROR_MAX {
-                    return Ok((
-                        id,
-                        Err(CallError::Failed(Fault::other("unexpected response"))),
-                    ));
-                }
-                let error: Value = serde_json::from_str(error.get()).unwrap_or(Value::Null);
-                if !error.is_null() {
-                    let refused = CallError::Refused {
-                        words: message(&error),
-                        busy: super::out_of_budget(&error),
-                    };
-                    return Ok((id, Err(refused)));
-                }
+            let refused = envelope.error.map_or(Ok(None), |e| refusal(e.get()));
+            if let Some(refused) = refused.unwrap_or_else(Some) {
+                return Ok((id, Err(refused)));
             }
             let text = envelope.result.map_or("null", RawValue::get);
             let result = serde_json::from_str::<T>(text)
@@ -379,21 +388,19 @@ impl Connection {
     /// The next line, which starts to arrive by `deadline`, and of which
     /// the server never sends nothing for longer than the timeout.
     async fn line(&mut self, mut deadline: tokio::time::Instant) -> Result<Vec<u8>, CallError> {
-        let outage = |words: String| CallError::Failed(Fault::outage(words));
+        let outage = |words: &str| CallError::Failed(Fault::outage(words));
         loop {
             if let Some(line) = self.reader.held_line() {
                 return Ok(line);
             }
             match tokio::time::timeout_at(deadline, self.reader.read_more()).await {
                 Ok(Ok(true)) => deadline = tokio::time::Instant::now() + self.timeout,
-                Ok(Ok(false)) => return Err(outage("the connection was closed".to_owned())),
+                Ok(Ok(false)) => return Err(outage("the connection was closed")),
                 Ok(Err(error)) if LineTooLong::is(&error) => return Err(CallError::TooLong),
-                Ok(Err(error)) => {
-                    return Err(outage(format!("the connection was closed: {error}")));
-                }
+                Ok(Err(error)) => return Err(CallError::Failed(Fault::of_io(&error, None))),
                 Err(_) => {
                     let waited = self.timeout.as_secs();
-                    return Err(outage(format!("timed out after {waited} s")));
+                    return Err(outage(&format!("timed out after {waited} s")));
                 }
             }
         }
@@ -496,7 +503,9 @@ mod tests {
     }
 
     /// A JSON-RPC error reads as a refusal in its words, a null one as
-    /// none, and one longer than an error may be as no answer.
+    /// none. One that echoes the transaction it refuses, longer than an
+    /// error may be, keeps the words before it; one that long with no
+    /// message is no answer.
     #[tokio::test]
     async fn an_error_is_read_in_its_words_up_to_its_cap() {
         let answer = |line: String| async move {
@@ -513,11 +522,66 @@ mod tests {
         );
         let none = r#"{"jsonrpc":"2.0","id":0,"error":null,"result":5}"#;
         assert_eq!(answer(none.to_owned()).await.unwrap(), json!(5));
+        let echo = format!("min relay fee not met [{}]", "é0".repeat(ERROR_MAX));
+        let line = json!({ "id": 0, "error": { "code": 1, "message": echo } });
+        let CallError::Refused { words, busy: false } = answer(line.to_string()).await.unwrap_err()
+        else {
+            panic!("a refusal")
+        };
+        assert!(words.starts_with("min relay fee not met [é0"));
+        assert!(words.len() <= ERROR_MAX);
         let long = format!(r#"{{"id":0,"error":[{}0]}}"#, "0,".repeat(ERROR_MAX));
         assert_eq!(
             answer(long).await.unwrap_err(),
             CallError::Failed(Fault::other("unexpected response"))
         );
+    }
+
+    /// A connection the server closed is an outage of the server; one
+    /// this device cut, a firewall that says no, tells nothing of it.
+    #[tokio::test]
+    async fn a_connection_that_fails_is_told_by_what_failed() {
+        use std::io::{Error, ErrorKind};
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+        /// Takes what it is sent, then fails to read, once.
+        struct Broken(Option<Error>);
+        impl AsyncRead for Broken {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(self.0.take().map_or(Ok(()), Err))
+            }
+        }
+        impl AsyncWrite for Broken {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                sent: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(sent.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        for (error, outage) in [
+            (Error::from(ErrorKind::ConnectionReset), true),
+            (Error::other("no route"), false),
+        ] {
+            let mut connection = Connection::over(Box::new(Broken(Some(error))), TIMEOUT);
+            let failed = connection.version().await.unwrap_err();
+            assert_eq!(Fault::from(failed.clone()).is_outage(), outage, "{failed}");
+        }
     }
 
     /// A connection reads so much in all, every answer together, and no
@@ -631,32 +695,94 @@ mod tests {
         assert_eq!(count("blockchain.scripthash.get_history"), 2);
     }
 
-    /// A connection that has taken its waits hands a refusal for want of
-    /// memory over at once, as a refusal.
+    /// A connection waits for a server out of memory three times at most,
+    /// fifteen seconds or so in all: past them, the refusal is the answer
+    /// at once, an outage of the server, and the sync moves on instead of
+    /// waiting out its deadline batch after batch.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_waits_three_times_at_most() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(1 << 20);
+        // Every other request is turned down, the first among them.
+        let heard = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut lines = BufReader::new(reader).lines();
+            let mut heard = 0;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
+                let answer = if heard % 2 == 0 {
+                    let message = "response budget exhausted, retry later";
+                    json!({ "id": id, "error": { "code": 2, "message": message } })
+                } else {
+                    json!({ "id": id, "result": 5 })
+                };
+                heard += 1;
+                let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+            }
+            heard
+        });
+        let mut connection = Connection::over(Box::new(client), TIMEOUT);
+        let started = tokio::time::Instant::now();
+        for _ in 0..3 {
+            let answer = connection.call::<Value>("server.ping", json!([])).await;
+            assert_eq!(answer.unwrap(), json!(5));
+        }
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(15) && waited < Duration::from_secs(19),
+            "{waited:?}"
+        );
+        let refused = connection.call::<Value>("server.ping", json!([])).await;
+        assert!(started.elapsed() - waited < Duration::from_secs(1));
+        assert!(Fault::from(refused.unwrap_err()).is_outage());
+        drop(connection);
+        assert_eq!(heard.await.unwrap(), 7);
+    }
+
+    /// A request the server refuses costs its own answer and no other: the
+    /// rest of the batch is read, in its order, without being asked again.
     #[tokio::test]
-    async fn a_connection_out_of_waits_takes_the_refusal_at_once() {
+    async fn a_refusal_costs_no_other_answer_of_its_batch() {
         let server = FakeElectrum::start().await;
-        server
-            .state
-            .lock()
-            .unwrap()
-            .busy
-            .insert("blockchain.transaction.get", 1);
+        server.state.lock().unwrap().refused_headers.insert(40);
         let target = Target::new(format!("tcp://{}", server.address), None);
         let mut connection = Connection::open(&target, None).await.unwrap();
-        connection.pauses = 0;
-        let started = std::time::Instant::now();
-        let refused = connection
-            .call::<String>("blockchain.transaction.get", json!(["00".repeat(32)]))
+        let heights = (0..100).map(|height| json!([height])).collect();
+        let headers: Vec<Option<String>> = connection
+            .each("blockchain.block.header", heights, |_, hex| {
+                unless_refused(hex)
+            })
             .await
-            .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(Fault::from(refused.clone()).is_outage());
+            .unwrap();
+        let refused: Vec<usize> = (0..100).filter(|at| headers[*at].is_none()).collect();
+        assert_eq!(refused, [40]);
+        let alone: String = connection
+            .call("blockchain.block.header", json!([41]))
+            .await
+            .unwrap();
+        assert_eq!(headers[41].as_ref(), Some(&alone));
+        assert_eq!(server.state.lock().unwrap().asked.len(), 1 + 100 + 1);
+    }
+
+    /// Whatever the server wrote, a refusal is shown on one short line: no
+    /// line break, no mark that turns the text around, nothing past 200
+    /// characters. What is read of it is what the server wrote.
+    #[test]
+    fn a_refusal_is_shown_on_one_short_line() {
+        let written = format!("history \u{202E}too long\nsee {}", "x".repeat(300));
+        let refused = CallError::refused(&*written);
+        let shown = Fault::from(refused.clone()).to_string();
+        let words = shown
+            .strip_prefix("the server refused the request: ")
+            .unwrap();
+        assert!(words.starts_with("history too longsee xx"), "{words}");
+        assert_eq!(words.chars().count(), 201);
+        assert!(words.ends_with('\u{2026}'));
         assert_eq!(
             refused,
             CallError::Refused {
-                words: "response budget exhausted, retry later".to_owned(),
-                busy: true,
+                words: written,
+                busy: false
             }
         );
     }
