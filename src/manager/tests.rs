@@ -2,6 +2,7 @@
 //! be written changes nothing in memory, and no private key reaches it.
 
 pub(crate) mod support;
+mod tor_uses;
 
 use super::*;
 use crate::backup::{

@@ -376,9 +376,9 @@ fn connect(
     let stream: Box<dyn Stream> = if is_onion(target, &host) {
         let proxy =
             proxy.ok_or_else(|| ConnectError::Io(crate::chain::tor::no_route(&target.url)))?;
-        // The embedded proxy asks for credentials; the SOCKS client
-        // takes them apart from the address. The name goes to the proxy
-        // as spelled, and is resolved inside Tor.
+        // Credentials, when the proxy takes some, say what the stream is
+        // for; the SOCKS client takes them apart from the address. The name
+        // goes to the proxy as spelled, and is resolved inside Tor.
         let (credentials, address) = crate::chain::tor::split_proxy(proxy);
         let opened = match credentials {
             Some((username, password)) => Socks5Stream::connect_with_password(
@@ -1957,8 +1957,8 @@ mod tests {
         let seen = asked.clone();
         tokio::spawn(socks::serve(
             listener,
-            socks::Credentials::new("user", "pass"),
-            move |host, port| {
+            socks::Password::new("pass"),
+            move |_, host, port| {
                 seen.lock().unwrap().push((host, port));
                 async move { tokio::net::TcpStream::connect(upstream).await }
             },

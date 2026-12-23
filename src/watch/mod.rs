@@ -2176,7 +2176,7 @@ impl Hub {
             .during(async move { chain::tor::resolve(&settings, &data_dir).await })
             .await?;
         match route {
-            Ok(route) => Ok(Some(route.proxy())),
+            Ok(route) => Ok(Some(route.proxy(chain::tor::TorUse::Live))),
             Err(error) => Err(Exit::Unreachable(error.to_string())),
         }
     }

@@ -324,6 +324,12 @@ pub(crate) struct Onion {
     url: &'static str,
 }
 
+/// mempool.space's onion on mainnet, the address its site and its source
+/// name. Its price is asked there too when it goes through Tor
+/// ([`crate::price`]).
+pub(crate) const MEMPOOL_ONION: &str =
+    "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/api";
+
 /// Mainnet: the Esplora instances in the order of the rotation, then
 /// the Electrum servers of Blockstream, the one Blockstream Green
 /// connects to first.
@@ -331,7 +337,7 @@ const ONION_MAINNET: &[Onion] = &[
     Onion {
         operator: "mempool.space",
         protocol: Esplora,
-        url: "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/api",
+        url: MEMPOOL_ONION,
     },
     Onion {
         operator: "blockstream.info",
@@ -640,7 +646,7 @@ mod tests {
         let proxy = crate::chain::tor::resolve(&settings, dir.path())
             .await
             .unwrap()
-            .proxy();
+            .proxy(crate::chain::tor::TorUse::BackendCheck);
         let mut silent = Vec::new();
         let mut busy = Vec::new();
         for network in Network::ALL {

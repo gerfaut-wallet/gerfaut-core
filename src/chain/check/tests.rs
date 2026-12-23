@@ -182,8 +182,8 @@ async fn an_onion_is_told_by_the_proxys_reply() {
     let (listener, address) = socks::bind().await.unwrap();
     tokio::spawn(socks::serve(
         listener,
-        socks::Credentials::new("user", "pass"),
-        move |_host, port| async move {
+        socks::Password::new("pass"),
+        move |_, _host, port| async move {
             match port {
                 50001 => tokio::net::TcpStream::connect(upstream).await,
                 50002 => Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),

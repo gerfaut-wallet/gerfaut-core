@@ -13,6 +13,7 @@ use crate::broadcast::{
     self, BroadcastReport, BroadcastStatus, InputFacts, OutputFacts, RecentBroadcast, Satisfaction,
     SpentBy, TxPreview, WalletRef,
 };
+use crate::chain::tor::TorUse;
 use crate::chain::{self, Failure, Purpose};
 use crate::error::{CoreError, CoreResult};
 use crate::network::Network;
@@ -196,7 +197,10 @@ impl WalletManager {
         // this the PSBT's word went through unconfronted and unmarked.
         let route = if needs_chain || needs_tip {
             match self.send_endpoints(network, &config, &certs, Purpose::Preview) {
-                Ok(endpoints) => match self.tor_proxy_for(&endpoints).await {
+                Ok(endpoints) => match self
+                    .tor_proxy_for(&endpoints, TorUse::Preview(decoded.tx.compute_txid()))
+                    .await
+                {
                     Ok(proxy) => Some((endpoints, proxy)),
                     Err(_) => None,
                 },
@@ -369,7 +373,7 @@ impl WalletManager {
     ) -> CoreResult<(Vec<chain::Endpoint>, Option<String>)> {
         let (config, certs) = self.state.lock().await.chain_setup(network);
         let endpoints = self.send_endpoints(network, &config, &certs, Purpose::Broadcast)?;
-        let proxy = self.tor_proxy_for(&endpoints).await?;
+        let proxy = self.tor_proxy_for(&endpoints, TorUse::Broadcast).await?;
         Ok((endpoints, proxy))
     }
 
@@ -516,7 +520,9 @@ impl WalletManager {
         }
         let (config, certs) = self.state.lock().await.chain_setup(network);
         let endpoints = self.send_endpoints(network, &config, &certs, Purpose::Broadcast)?;
-        let proxy = self.tor_proxy_for(&endpoints).await?;
+        let proxy = self
+            .tor_proxy_for(&endpoints, TorUse::Standing(txid))
+            .await?;
         let mut attempts = Attempts::default();
         let mut failures: Vec<(&chain::Endpoint, Failure)> = Vec::new();
         for endpoint in &endpoints {

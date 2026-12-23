@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - What is soon on the policy page and in the list of coins follows the threshold of the timelock alerts, which stays at 30 days unless you change it.
 - The built-in Tor is arti 0.49, which brings SQLite 3.54.
+- Through Tor, each use has a circuit of its own: the live watch, the syncs, the test of a backend, the price, the update check, and, for each transaction, its preview and its standing once sent. A broadcast takes a new circuit every time. The built-in client isolates them on one arti client, with the same guards and one bootstrap. A system Tor gets a SOCKS username and password for each use, which it isolates by default. A proxy that takes no credentials is used without them, as before. All wallets still sync over the same circuit, and a server that gets a broadcast can still recognize the coins it sent in a sync.
 - `diagnostic` no longer keeps the code of a private key that was refused, and names Tails and Kali as another Linux system.
 - `total_balance` counts a wallet that cannot be read among the `unsynced`. Before, one such wallet made the whole call fail.
 - A sync, `load_more_history`, `preview_transaction` and `transaction_status` start again when the settings change the way to the servers of their network while they run. `broadcast_transaction` waits for the server it is handing the transaction to, then takes the new way for any other.
@@ -34,6 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Over Electrum, a spend that version 0.1.0 kept as a payment received for its change is read again at the next sync, which corrects its amount. Version 0.1.1 stopped the wrong reading, but left the ones a wallet already held.
 - On a watched address with more transactions than one sync reads, after `load_more_history`, an older transaction left the list when the sync stopped in the middle of its block. The balance was right all along.
 - A sync of a watched address no longer joins a round of new transactions to the ones it held when the two do not meet, which happened when more than a round (1,000) had confirmed since the last sync. The transactions between them were missing and `load_more_history` could not reach them. The list now stops at the round's own cursor, with `truncated` set, and `load_more_history` reads on from there. It also starts again when a sync moves that cursor while it reads. A gap left by an earlier version stays until the wallet is added again.
+- Through Tor, mempool.space is asked for the price and its history at its onion service, and nowhere else. Its site leaves most exit relays without an answer, so the price failed most of the time. Without Tor, the request still goes to the site.
+- The built-in Tor client tries every connection a second time, on another circuit of the same use, as soon as the first attempt fails or after 15 seconds of silence. Before, only an onion service had a second attempt, after 30 seconds of silence, so an exit relay that did not answer failed the price or the update check.
 
 ### Security
 

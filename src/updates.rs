@@ -838,7 +838,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "bootstraps Tor and talks to the site"]
     async fn the_site_answers_through_tor() {
-        use crate::chain::tor::{TorMode, TorSettings};
+        use crate::chain::tor::{TorMode, TorSettings, TorUse};
         let dir = tempfile::tempdir().unwrap();
         let settings = TorSettings {
             mode: TorMode::Embedded,
@@ -848,7 +848,7 @@ mod tests {
             .await
             .expect("the embedded client bootstraps");
         for feed in [ReleaseFeed::Desktop, ReleaseFeed::Android] {
-            let tag = latest_tag(RELEASES_SITE, feed, Some(&route.proxy()))
+            let tag = latest_tag(RELEASES_SITE, feed, Some(&route.proxy(TorUse::UpdateCheck)))
                 .await
                 .unwrap_or_else(|error| panic!("{} answers over Tor: {error}", feed.file()));
             assert!(Version::parse(&tag).is_some(), "{tag}");

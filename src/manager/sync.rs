@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chain::tor::TorUse;
 use crate::chain::{self, Endpoint};
 use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::network::Network;
@@ -427,7 +428,7 @@ impl WalletManager {
             )
         };
         let endpoints = self.sync_endpoints(&meta, &config, &certs, prefer)?;
-        let proxy = self.tor_proxy_for(&endpoints).await?;
+        let proxy = self.tor_proxy_for(&endpoints, TorUse::Sync).await?;
 
         match &meta.kind {
             WalletKind::Descriptors { .. } => {
@@ -608,7 +609,7 @@ impl WalletManager {
             return Ok(Some(0));
         };
         let endpoints = self.sync_endpoints(&meta, &config, &certs, None)?;
-        let proxy = self.tor_proxy_for(&endpoints).await?;
+        let proxy = self.tor_proxy_for(&endpoints, TorUse::Sync).await?;
 
         let mut attempts = Attempts::default();
         for endpoint in &endpoints {

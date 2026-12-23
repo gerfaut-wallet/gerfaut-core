@@ -11,6 +11,7 @@
 //! open is the app's word: it never says so behind its lock, nor while
 //! it is disguised.
 
+use crate::chain::tor::TorUse;
 use crate::error::{CoreError, CoreResult};
 use crate::now_secs;
 use crate::updates::{self, ReleaseFeed, UpdateRecord, UpdateStatus, Version};
@@ -75,7 +76,7 @@ impl WalletManager {
     async fn check_on_its_own(&self, site: &str, feed: ReleaseFeed, now: u64) {
         // Tor first, before the day is spent: the proxy is only ever
         // needed for Tor, and when none runs nothing goes out.
-        let Ok(proxy) = self.running_beside_syncs_proxy().await else {
+        let Ok(proxy) = self.running_beside_syncs_proxy(TorUse::UpdateCheck).await else {
             self.note_update(|record| record.tor_unavailable = true)
                 .await;
             return;
@@ -129,7 +130,7 @@ impl WalletManager {
         feed: ReleaseFeed,
         current_version: &str,
     ) -> CoreResult<UpdateStatus> {
-        let proxy = match self.beside_syncs_proxy().await {
+        let proxy = match self.beside_syncs_proxy(TorUse::UpdateCheck).await {
             Ok(proxy) => proxy,
             Err(error) => {
                 self.note_update(|record| record.tor_unavailable = true)

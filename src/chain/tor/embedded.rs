@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use tokio::sync::OnceCell;
 use tor_rtcompat::tokio::TokioRustlsRuntime;
 
+use super::circuits::Circuits;
 use super::{EmbeddedTor, attempts, socks, update};
 use crate::error::{CoreError, CoreResult};
 
@@ -111,20 +112,20 @@ async fn bootstrap(data_dir: &Path) -> CoreResult<Embedded> {
         .await
         .map_err(|error| tor(format!("cannot listen on loopback for Tor: {error}")))?;
     let connect = {
-        let streams = Arc::new(Streams::new(client.clone()));
-        move |host: String, port: u16| {
-            let streams = streams.clone();
-            async move { streams.connect(host, port).await }
+        let circuits = Arc::new(Circuits::new(client.clone()));
+        move |identity: String, host: String, port: u16| {
+            let circuits = circuits.clone();
+            async move { circuits.connect(&identity, host, port, open).await }
         }
     };
     // Fresh for every start: nothing outside this process ever holds
-    // them, and a restart owes nothing to the previous run.
-    let credentials = socks::Credentials::random();
-    tokio::spawn(socks::serve(listener, credentials.clone(), connect));
+    // it, and a restart owes nothing to the previous run.
+    let password = socks::Password::random();
+    tokio::spawn(socks::serve(listener, password.clone(), connect));
     Ok(Embedded {
         access: socks::Access {
             address: address.to_string(),
-            credentials,
+            password,
         },
         _client: client,
     })
@@ -142,37 +143,9 @@ impl attempts::Isolate for Client {
     }
 }
 
-/// The clients the streams of the proxy go out on: a host in the clear
-/// through the one bootstrapped, in one attempt; an onion service in two
-/// ([`attempts`]), through the client that last reached it.
-struct Streams {
-    bootstrapped: Client,
-    onion: attempts::Routes<Client>,
-}
-
-impl Streams {
-    fn new(client: Client) -> Self {
-        Streams {
-            onion: attempts::Routes::new(client.clone()),
-            bootstrapped: client,
-        }
-    }
-
-    /// The upstream side of a `CONNECT`.
-    async fn connect(&self, host: String, port: u16) -> io::Result<DataStream> {
-        if !crate::chain::is_onion_host(&host) {
-            return self
-                .bootstrapped
-                .connect((host, port))
-                .await
-                .map_err(io::Error::other);
-        }
-        self.onion
-            .connect(host, port, |client: Client, host, port| async move {
-                client.connect((host, port)).await.map_err(io::Error::other)
-            })
-            .await
-    }
+/// A stream to `host` through `client`, on the circuits of its isolation.
+async fn open(client: Client, host: String, port: u16) -> io::Result<DataStream> {
+    client.connect((host, port)).await.map_err(io::Error::other)
 }
 
 fn config(data_dir: &Path) -> CoreResult<TorClientConfig> {

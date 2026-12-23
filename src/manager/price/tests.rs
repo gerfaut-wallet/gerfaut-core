@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::chain::BackendConfig;
-use crate::chain::tor::{TorMode, TorSettings, socks};
+use crate::chain::tor::{TorMode, TorSettings, TorUse, socks};
 use crate::error::CoreError;
 use crate::manager::tests::support::{closed_port, manager};
 use crate::network::Network;
@@ -22,6 +22,10 @@ use crate::price::{
 };
 
 const ONION: &str = "tcp://gerfautexample000000000000000000000000000000000000000.onion:50001";
+
+/// The onion mempool.space publishes, spelled out: a wrong one is a
+/// stranger who sets the price.
+const MEMPOOL_ONION: &str = "mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion";
 
 /// A system Tor that answers the probe, writes down every host a
 /// request names, and refuses to connect: what was asked of it is all
@@ -121,7 +125,10 @@ async fn without_an_onion_backend_the_price_goes_straight() {
         .await
         .unwrap();
     assert!(!manager.uses_tor().await);
-    assert_eq!(manager.beside_syncs_proxy().await.unwrap(), None);
+    assert_eq!(
+        manager.beside_syncs_proxy(TorUse::Price).await.unwrap(),
+        None
+    );
 }
 
 /// Prices in `currency` from `source`: what a price follows.
@@ -167,13 +174,55 @@ async fn with_an_onion_backend_the_price_goes_through_tor() {
     assert_eq!(
         *asked.lock().unwrap(),
         vec![
-            ("mempool.space".to_owned(), 443),
+            (MEMPOOL_ONION.to_owned(), 80),
             ("api.coingecko.com".to_owned(), 443),
-            ("mempool.space".to_owned(), 443),
+            (MEMPOOL_ONION.to_owned(), 80),
             ("api.coingecko.com".to_owned(), 443),
         ],
         "every host went to the proxy, by name, and nowhere else"
     );
+}
+
+/// Through Tor, mempool.space's onion is the only place its price and its
+/// history are asked at: when it fails, the site is not asked instead,
+/// neither through the proxy nor around it. Without Tor it is the site,
+/// and never the onion.
+#[tokio::test]
+async fn mempool_is_asked_at_its_onion_through_tor_and_nowhere_else() {
+    let site = fake_source(vec![Answer::Http(
+        "200 OK",
+        "",
+        r#"{"time":1,"USD":50000,"AUD":70000}"#,
+    )])
+    .await;
+    let point = |manager: &crate::WalletManager| {
+        manager
+            .prices
+            .point(|endpoints| endpoints.mempool = site.base.clone());
+    };
+
+    let (proxy, asked) = refusing_tor().await;
+    let dir = tempfile::tempdir().unwrap();
+    let tor = onion_manager(dir.path(), proxy).await;
+    point(&tor);
+    // A currency no other test charts: its series is in no cache.
+    price_by(&tor, PriceSource::MempoolSpace, FiatCurrency::Aud).await;
+    assert!(unreached(&tor.fetch_price().await.unwrap()));
+    let error = tor.fetch_price_history(PriceRange::Max).await.unwrap_err();
+    assert!(is_price_failure(&error), "{error}");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        vec![(MEMPOOL_ONION.to_owned(), 80); 2]
+    );
+    assert_eq!(site.requests(), 0, "the site was asked beside Tor");
+
+    let dir = tempfile::tempdir().unwrap();
+    let clear = manager(dir.path()).await;
+    point(&clear);
+    price_by(&clear, PriceSource::MempoolSpace, FiatCurrency::Aud).await;
+    let reading = clear.fetch_price().await.unwrap();
+    assert!(matches!(reading, PriceReading::Fresh { .. }), "{reading:?}");
+    assert_eq!(site.requests(), 1);
 }
 
 /// Tor is needed and is not there: a Tor error, before any request.

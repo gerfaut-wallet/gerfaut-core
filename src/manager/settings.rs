@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::chain::tor::{self, TorActivity, TorRoute, TorSettings, TorStatus};
+use crate::chain::tor::{self, TorActivity, TorRoute, TorSettings, TorStatus, TorUse};
 use crate::chain::{
     self, BackendCheck, BackendConfig, BackendProblem, CertificateReport, CertificateStatus,
     Endpoint,
@@ -118,7 +118,7 @@ impl WalletManager {
     async fn run_backend_check(&self, network: Network) -> CoreResult<BackendCheck> {
         let (config, certs) = self.state.lock().await.chain_setup(network);
         let endpoints = chain::endpoints(&config, network, &certs)?;
-        let proxy = match self.tor_proxy_for(&endpoints).await {
+        let proxy = match self.tor_proxy_for(&endpoints, TorUse::BackendCheck).await {
             Ok(proxy) => proxy,
             Err(error) => {
                 return Ok(BackendCheck::Failed {
@@ -399,17 +399,21 @@ impl WalletManager {
         tor::resolve(&settings, &data_dir).await
     }
 
-    /// The proxy to hand the chain layer for these endpoints: a Tor
-    /// route when at least one host is an onion, nothing otherwise. A
-    /// clearnet-only list never probes for Tor, let alone starts it.
-    /// The lock is released before resolving: a first bootstrap takes
-    /// a while, and reads must not wait on it.
+    /// The proxy to hand the chain layer for these endpoints, on the
+    /// circuits of `asked`: a Tor route when at least one host is an
+    /// onion, nothing otherwise. A clearnet-only list never probes for
+    /// Tor, let alone starts it. The lock is released before resolving: a
+    /// first bootstrap takes a while, and reads must not wait on it.
     ///
     /// Resolved on a task of its own: a test that is cancelled, or a sync
     /// whose route changes, while the built-in Tor starts lets it finish
     /// starting, instead of leaving it half started. That Tor is the
     /// app's, and the next sync takes it.
-    pub(super) async fn tor_proxy_for(&self, endpoints: &[Endpoint]) -> CoreResult<Option<String>> {
+    pub(super) async fn tor_proxy_for(
+        &self,
+        endpoints: &[Endpoint],
+        asked: TorUse,
+    ) -> CoreResult<Option<String>> {
         if !chain::needs_tor(endpoints) {
             return Ok(None);
         }
@@ -417,7 +421,7 @@ impl WalletManager {
         tokio::spawn(async move { tor::resolve(&settings, &data_dir).await })
             .await
             .map_err(|_| CoreError::Tor("Tor stopped before it started".to_owned()))?
-            .map(|route| Some(route.proxy()))
+            .map(|route| Some(route.proxy(asked)))
     }
 
     /// What resolving a route needs from the state, copied out.
@@ -449,12 +453,13 @@ impl WalletManager {
     /// [`Self::uses_tor`] says so, nothing otherwise. When Tor is
     /// needed and cannot be had this fails with [`CoreError::Tor`],
     /// before any request exists.
-    pub(super) async fn beside_syncs_proxy(&self) -> CoreResult<Option<String>> {
+    pub(super) async fn beside_syncs_proxy(&self, asked: TorUse) -> CoreResult<Option<String>> {
         if !self.uses_tor().await {
             return Ok(None);
         }
         let (settings, data_dir) = self.tor_setup().await;
-        Ok(Some(tor::resolve(&settings, &data_dir).await?.proxy()))
+        let route = tor::resolve(&settings, &data_dir).await?;
+        Ok(Some(route.proxy(asked)))
     }
 
     /// [`Self::beside_syncs_proxy`] without starting Tor: a Tor that
@@ -463,12 +468,16 @@ impl WalletManager {
     /// bring Tor up, the update check of a session: Android asks again
     /// at every return to the screen and the desktop every hour, and
     /// neither starts the built-in client for a check.
-    pub(super) async fn running_beside_syncs_proxy(&self) -> CoreResult<Option<String>> {
+    pub(super) async fn running_beside_syncs_proxy(
+        &self,
+        asked: TorUse,
+    ) -> CoreResult<Option<String>> {
         if !self.uses_tor().await {
             return Ok(None);
         }
         let settings = self.state.lock().await.payload.settings.tor.clone();
-        Ok(Some(tor::resolve_running(&settings).await?.proxy()))
+        let route = tor::resolve_running(&settings).await?;
+        Ok(Some(route.proxy(asked)))
     }
 
     /// Whether the backend of the active network is reached through

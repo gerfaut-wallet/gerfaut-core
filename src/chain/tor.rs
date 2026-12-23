@@ -9,9 +9,12 @@
 //!
 //! The embedded client is arti, the Tor Project's Rust implementation,
 //! started lazily and kept for the life of the process behind a loopback
-//! SOCKS5 listener ([`socks`]) on a port the system picks, guarded by
-//! credentials drawn for the process: loopback is shared by every app on
+//! SOCKS5 listener ([`socks`]) on a port the system picks, guarded by a
+//! password drawn for the process: loopback is shared by every app on
 //! Android, and this proxy carries this wallet's traffic only.
+//!
+//! Through either, each use of Tor has circuits of its own ([`uses`]), as
+//! long as the proxy takes credentials and isolates by them, as Tor does.
 
 // Built and tested in every configuration, like `socks`.
 #[cfg_attr(
@@ -22,6 +25,14 @@
     )
 )]
 mod attempts;
+#[cfg_attr(
+    not(feature = "embedded-tor"),
+    allow(
+        dead_code,
+        reason = "only the embedded client uses it, yet it is built and tested in every configuration"
+    )
+)]
+mod circuits;
 #[cfg(feature = "embedded-tor")]
 mod embedded;
 mod owner;
@@ -35,8 +46,9 @@ mod owner;
     )
 )]
 pub(crate) mod socks;
+pub(crate) mod uses;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Mutex;
@@ -50,6 +62,8 @@ use tokio::net::TcpStream;
 use crate::error::{CoreError, CoreResult};
 
 pub use owner::LoopbackOwner;
+use uses::Identity;
+pub(crate) use uses::TorUse;
 
 /// Where a Tor daemon, Orbot and the Tor Browser expert bundle listen
 /// by default.
@@ -74,6 +88,11 @@ pub const TRUST_LOOPBACK_SOCKS: bool = !cfg!(target_os = "android");
 /// loopback answers within a millisecond; the budget only bounds what
 /// a dead port costs, once per onion operation.
 const PROBE_BUDGET: Duration = Duration::from_millis(300);
+
+/// How long it then gets to answer a username and a password. Wider: it
+/// has just answered a greeting, and silence here may cost the separation
+/// of the uses, not the route.
+const LOGIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// How `.onion` hosts are reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -125,11 +144,23 @@ pub struct TorRoute {
     /// `host:port` of the proxy: what a settings screen may show.
     pub socks: String,
     pub via: TorVia,
-    /// What the embedded proxy asks a client for. Kept out of the
-    /// serialized form, so the apps never see or show them; the chain
-    /// layer gets them through [`TorRoute::proxy`].
+    /// Kept out of the serialized form, so the apps never see or show
+    /// it; the chain layer gets it through [`TorRoute::proxy`].
     #[serde(skip)]
-    credentials: Option<socks::Credentials>,
+    login: Login,
+}
+
+/// What a proxy takes for a username and a password.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Login {
+    /// None: every use goes the same way.
+    #[default]
+    None,
+    /// Any: a Tor daemon, which reads in them which streams may share a
+    /// circuit.
+    Any,
+    /// Any username, and this password: the embedded client.
+    Password(socks::Password),
 }
 
 impl TorRoute {
@@ -139,23 +170,34 @@ impl TorRoute {
         TorRoute {
             socks: socks.to_owned(),
             via,
-            credentials: None,
+            login: Login::None,
         }
     }
 
-    /// The proxy as the chain layer takes it: `user:password@host:port`
-    /// when the proxy asks for credentials, `host:port` otherwise. Never
-    /// for display; [`Self::socks`] is.
-    pub(crate) fn proxy(&self) -> String {
-        match &self.credentials {
-            Some(credentials) => format!(
-                "{}:{}@{}",
-                credentials.username(),
-                credentials.password(),
-                self.socks
-            ),
-            None => self.socks.clone(),
+    /// The proxy as the chain layer takes it, for `asked` and nothing
+    /// else: `user:password@host:port`, the username that of the use, or
+    /// `host:port` when the proxy takes no credentials. Never for
+    /// display; [`Self::socks`] is.
+    pub(crate) fn proxy(&self, asked: TorUse) -> String {
+        let identity = asked.identity();
+        let password = match &self.login {
+            Login::None => return self.socks.clone(),
+            Login::Any => identity.as_str(),
+            Login::Password(password) => password.as_str(),
+        };
+        format!("{}:{password}@{}", identity.as_str(), self.socks)
+    }
+
+    /// Finds out what a system proxy takes for credentials, once it was
+    /// chosen. The embedded client's is known.
+    async fn logged_in(mut self) -> Self {
+        if self.via == TorVia::System {
+            let answer = takes_credentials(&self.socks).await;
+            if note_login(&self.socks, answer) {
+                self.login = Login::Any;
+            }
         }
+        self
     }
 }
 
@@ -385,7 +427,7 @@ pub async fn resolve(settings: &TorSettings, data_dir: &Path) -> CoreResult<TorR
         settings,
         route.as_ref().map(|route| route.via).map_err(failure_words),
     );
-    let route = route?;
+    let route = route?.logged_in().await;
     if let Ok(mut last) = LAST_ROUTE.lock() {
         *last = Some(route.clone());
     }
@@ -414,7 +456,9 @@ pub async fn resolve_running(settings: &TorSettings) -> CoreResult<TorRoute> {
         |seen| note_system_owner(settings.system_socks(), seen),
         embedded,
     )
-    .await?;
+    .await?
+    .logged_in()
+    .await;
     // Only a success is an outcome: this starts nothing, so a built-in
     // client not running yet is no failure of Tor, and a system proxy
     // gone silent is seen by the indicator's own probe.
@@ -474,12 +518,12 @@ async fn resolve_with(
     let via_system = || TorRoute {
         socks: system.to_owned(),
         via: TorVia::System,
-        credentials: None,
+        login: Login::None,
     };
     let via_embedded = |access: socks::Access| TorRoute {
         socks: access.address,
         via: TorVia::Embedded,
-        credentials: Some(access.credentials),
+        login: Login::Password(access.password),
     };
     // What answers at the system address, and who holds it when that is
     // on loopback. Asked only where loopback is trusted: on Android
@@ -580,6 +624,62 @@ pub(crate) async fn probe(address: &str) -> bool {
         tokio::time::timeout(PROBE_BUDGET, greeting).await,
         Ok(Some(true))
     )
+}
+
+/// The system proxies that let any credentials in, by address.
+static OPEN_PROXIES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Whether to send the proxy at `address` credentials, after it gave
+/// `answer`. One that gave none is taken at its last word: a Tor busy or
+/// restarting for a moment does not put every use back on one circuit.
+fn note_login(address: &str, answer: Option<bool>) -> bool {
+    let Ok(mut open) = OPEN_PROXIES.lock() else {
+        return answer.unwrap_or(false);
+    };
+    match answer {
+        Some(true) => open.insert(address.to_owned()),
+        Some(false) => open.remove(address),
+        None => false,
+    };
+    open.contains(address)
+}
+
+/// Whether the SOCKS5 proxy at `address` lets a client in under a
+/// username and a password it never heard of, which is what a Tor daemon
+/// does. Hanging up is a no: that is how `ssh -D` answers a greeting
+/// without a method it knows, and [`probe`] has just heard it say yes to
+/// another. `None` when it is not there, or silent past the budget, which
+/// refuses nothing.
+///
+/// Asked before any is sent for good: the HTTP client offers nothing else
+/// once it holds credentials, so a proxy without them (`ssh -D`), or with
+/// accounts of its own, would turn away what it carries well without.
+/// Such a proxy goes on as it did, every use on the same way: it is still
+/// the proxy, never a connection around it.
+async fn takes_credentials(address: &str) -> Option<bool> {
+    let login = async {
+        let mut stream = TcpStream::connect(address).await.ok()?;
+        Some(lets_anyone_in(&mut stream).await.unwrap_or(false))
+    };
+    tokio::time::timeout(LOGIN_BUDGET, login).await.ok()?
+}
+
+/// The exchange of [`takes_credentials`]. An error is the proxy hanging up.
+async fn lets_anyone_in(stream: &mut TcpStream) -> std::io::Result<bool> {
+    stream
+        .write_all(&[socks::VERSION, 1, socks::USER_PASS])
+        .await?;
+    let mut answer = [0u8; 2];
+    stream.read_exact(&mut answer).await?;
+    if answer != [socks::VERSION, socks::USER_PASS] {
+        return Ok(false);
+    }
+    let nobody = Identity::unique();
+    stream
+        .write_all(&socks::login(nobody.as_str(), nobody.as_str()))
+        .await?;
+    stream.read_exact(&mut answer).await?;
+    Ok(answer == [socks::AUTH_VERSION, socks::AUTH_SUCCEEDED])
 }
 
 /// Where Tor stands, for a settings screen. Reads only: nothing is
@@ -799,7 +899,7 @@ mod tests {
             called.set(true);
             Ok(socks::Access {
                 address: "127.0.0.1:1".to_owned(),
-                credentials: socks::Credentials::new("user", "pass"),
+                password: socks::Password::new("pass"),
             })
         })
     }
@@ -1089,12 +1189,67 @@ mod tests {
             TorRoute {
                 socks: "127.0.0.1:9150".to_owned(),
                 via: TorVia::System,
-                credentials: None,
+                login: Login::None,
             }
         );
-        // A system proxy takes no credentials: the string is the address.
-        assert_eq!(route.proxy(), "127.0.0.1:9150");
+        // Until it is known to take credentials, the string is the address.
+        assert_eq!(route.proxy(TorUse::Sync), "127.0.0.1:9150");
         assert!(!called.get(), "the embedded client stays off");
+    }
+
+    /// A proxy refuses credentials by its answer or by hanging up; one
+    /// that is not there, or says nothing, refuses nothing.
+    #[tokio::test]
+    async fn only_a_proxy_that_is_there_refuses_credentials() {
+        // What the proxy sends after the greeting, then after the login,
+        // before it hangs up.
+        let refused = [socks::AUTH_VERSION, 1];
+        for (method, verdict, expected) in [
+            (Some(socks::USER_PASS), Some([1, 0]), Some(true)),
+            (Some(socks::USER_PASS), Some(refused), Some(false)),
+            (Some(socks::NO_AUTH), None, Some(false)),
+            (Some(0xff), None, Some(false)),
+            (Some(socks::USER_PASS), None, Some(false)),
+            (None, None, Some(false)),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read_exact(&mut [0u8; 3]).await.unwrap();
+                let Some(method) = method else { return };
+                let _ = stream.write_all(&[socks::VERSION, method]).await;
+                let Some(verdict) = verdict else { return };
+                let login = socks::login(&"0".repeat(64), &"0".repeat(64));
+                stream
+                    .read_exact(&mut vec![0u8; login.len()])
+                    .await
+                    .unwrap();
+                let _ = stream.write_all(&verdict).await;
+            });
+            assert_eq!(
+                takes_credentials(&address).await,
+                expected,
+                "{method:?} {verdict:?}"
+            );
+        }
+        assert_eq!(takes_credentials(&closed_port().await).await, None);
+        // It takes connections, and nobody ever reads them.
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = silent.local_addr().unwrap().to_string();
+        assert_eq!(takes_credentials(&address).await, None);
+    }
+
+    /// A proxy keeps its last word through a silence, and loses it by
+    /// refusing: a Tor stopped for another proxy at the same address.
+    #[test]
+    fn a_silent_proxy_is_taken_at_its_last_word() {
+        let address = "198.51.100.7:9050";
+        assert!(!note_login(address, None));
+        assert!(note_login(address, Some(true)));
+        assert!(note_login(address, None));
+        assert!(!note_login(address, Some(false)));
+        assert!(!note_login(address, None));
     }
 
     #[tokio::test]
@@ -1115,11 +1270,11 @@ mod tests {
         assert!(called.get());
     }
 
-    /// The embedded proxy's credentials reach the chain layer and
+    /// The embedded proxy's password reaches the chain layer and
     /// nothing else: not the serialized route the apps receive, not a
     /// debug print, not the address shown in the settings.
     #[tokio::test]
-    async fn the_embedded_credentials_never_leave_the_process() {
+    async fn the_embedded_password_never_leaves_the_process() {
         let called = Cell::new(false);
         let route = resolve_with(
             &settings(TorMode::Embedded, None),
@@ -1131,7 +1286,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(route.proxy(), "user:pass@127.0.0.1:1");
+        let sync = TorUse::Sync.identity();
+        let proxy = route.proxy(TorUse::Sync);
+        assert_eq!(proxy, format!("{}:pass@127.0.0.1:1", sync.as_str()));
         assert_eq!(route.socks, "127.0.0.1:1");
         let json = serde_json::to_string(&route).unwrap();
         assert_eq!(json, r#"{"socks":"127.0.0.1:1","via":"embedded"}"#);
@@ -1140,12 +1297,12 @@ mod tests {
         // What the apps send back reads without the field.
         let back: TorRoute = serde_json::from_str(&json).unwrap();
         assert_eq!(back.socks, route.socks);
-        assert_eq!(back.proxy(), "127.0.0.1:1");
+        assert_eq!(back.proxy(TorUse::Sync), "127.0.0.1:1");
 
         // And the chain layer takes the string apart again.
         assert_eq!(
-            split_proxy("user:pass@127.0.0.1:1"),
-            (Some(("user", "pass")), "127.0.0.1:1")
+            split_proxy(&proxy),
+            (Some((sync.as_str(), "pass")), "127.0.0.1:1")
         );
         assert_eq!(split_proxy("127.0.0.1:9050"), (None, "127.0.0.1:9050"));
         assert_eq!(split_proxy("[::1]:9050"), (None, "[::1]:9050"));
@@ -1410,7 +1567,7 @@ mod tests {
     async fn a_route_that_starts_nothing_takes_a_running_tor_only() {
         let access = || socks::Access {
             address: "127.0.0.1:1".to_owned(),
-            credentials: socks::Credentials::new("user", "pass"),
+            password: socks::Password::new("pass"),
         };
         for (mode, trusted) in [
             (TorMode::Auto, false),
@@ -1733,7 +1890,8 @@ mod tests {
         assert_eq!(route.via, TorVia::Embedded);
         assert!(route.socks.starts_with("127.0.0.1:"));
 
-        let client = crate::chain::esplora::client(MEMPOOL_ONION, Some(&route.proxy())).unwrap();
+        let client =
+            crate::chain::esplora::client(MEMPOOL_ONION, Some(&route.proxy(TorUse::Sync))).unwrap();
         let height = client
             .height()
             .await

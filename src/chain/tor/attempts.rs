@@ -1,20 +1,25 @@
-//! Two attempts at a connection to an onion service, the second beside
-//! the first.
+//! Two attempts at a connection through the embedded client, the second
+//! beside the first.
 //!
-//! arti gives a rendezvous point that never answers longer than the
-//! minute a client of the core waits for its connection (arti issue
-//! #2482), and a stream to a service, with the isolation of a stream
-//! already on its way there, joins that attempt instead of starting one:
-//! asking again through the same client waits on the same rendezvous
-//! point. So once [`TRY`] has passed, the embedded client starts a
-//! second attempt through a client of an isolation of its own, which
-//! arti starts from nothing, with a rendezvous point of its own. The
-//! first goes on meanwhile, and whichever connects first is used.
+//! A new circuit now and then ends at a relay that fails, or that never
+//! answers, on the way to a host that is up: measured, about 4 in 100 to
+//! a site and 17 in 100 to an onion service, while a circuit already in
+//! use almost never fails. The Tor daemon tries another circuit by
+//! itself; arti hands the failure back. arti also gives a rendezvous
+//! point that never answers longer than the minute a client of the core
+//! waits for its connection (arti issue #2482), and a stream to a
+//! service, with the isolation of a stream already on its way there,
+//! joins that attempt instead of starting one: asking again through the
+//! same client waits on the same rendezvous point. So once the first
+//! attempt fails, or [`TRY`] has passed, the embedded client starts a
+//! second one through a client of an isolation of its own, which arti
+//! starts from nothing, with an exit or a rendezvous point of its own. A
+//! silent first attempt goes on meanwhile, and whichever connects first
+//! is used.
 //!
-//! [`Routes`] keeps, for each onion service, the client its streams go
-//! through: the one that last connected to it, so that later streams go
-//! where the service answered rather than back to a rendezvous that
-//! hangs.
+//! [`Routes`] keeps, for each host, the client its streams go through:
+//! the one that last connected to it, so that later streams go where the
+//! host answered rather than back to a circuit that hangs.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,35 +27,40 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// How long an attempt runs alone, and how long both then get: the
-/// whole is the minute the clients of the core give a connection to an
-/// onion host.
-pub(super) const TRY: Duration = Duration::from_secs(30);
+/// How long an attempt runs alone: past it, most of those that would
+/// connect have, an onion service included. A slow one goes on beside
+/// the second.
+pub(super) const TRY: Duration = Duration::from_secs(15);
 
-/// Connects with `first`, given `try_for`; past it, with `second()` as
-/// well, and both get `try_for` more. The stream of whichever connects
-/// first. When one fails, the other is waited for; when neither
-/// connects, the error is the last failure, or a timeout when both were
-/// silent. A failure of `first` within
-/// `try_for` is returned as it is: arti has already tried the
-/// rendezvous points it would try, and the service is down or gone.
+/// How long the two get together: the minute the clients of the core
+/// give a connection through Tor.
+const WHOLE: Duration = Duration::from_secs(60);
+
+/// Connects with `first`, given `alone`; once it fails or that has
+/// passed, with `second()` as well, until `whole` has. The stream of
+/// whichever connects first. When one fails, the other is waited for;
+/// when neither connects, the error is the last failure, or a timeout
+/// when both were silent.
 pub(super) async fn two<S, F, G>(
     first: F,
     second: impl FnOnce() -> G,
-    try_for: Duration,
+    alone: Duration,
+    whole: Duration,
 ) -> io::Result<S>
 where
     F: Future<Output = io::Result<S>>,
     G: Future<Output = io::Result<S>>,
 {
+    let end = tokio::time::Instant::now() + whole;
     let mut first = std::pin::pin!(first);
-    if let Ok(connected) = tokio::time::timeout(try_for, first.as_mut()).await {
-        return connected;
-    }
+    let mut failed = match tokio::time::timeout(alone, first.as_mut()).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(error)) => Some(error),
+        Err(_) => None,
+    };
     let mut second = std::pin::pin!(second());
-    let mut failed = None;
     let both = async {
-        let (mut first_done, mut second_done) = (false, false);
+        let (mut first_done, mut second_done) = (failed.is_some(), false);
         while !(first_done && second_done) {
             let outcome = tokio::select! {
                 connected = first.as_mut(), if !first_done => {
@@ -69,17 +79,14 @@ where
         }
         None
     };
-    let connected = tokio::time::timeout(try_for, both).await;
+    let connected = tokio::time::timeout_at(end, both).await;
     match connected {
         Ok(Some(stream)) => Ok(stream),
         // A failure is worth more than the silence of the other attempt.
         _ => Err(failed.unwrap_or_else(|| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!(
-                    "the onion service did not answer within {} s",
-                    (try_for * 2).as_secs()
-                ),
+                format!("no answer within {} s", whole.as_secs()),
             )
         })),
     }
@@ -92,13 +99,14 @@ pub(super) trait Isolate: Clone {
     fn same(&self, other: &Self) -> bool;
 }
 
-/// The client each onion service is reached through, by host. A service
-/// starts on the client the routes were made with. A second attempt
-/// that connects puts its client in that place for that service alone;
-/// so does a new isolation, when neither attempt connected. The streams
-/// to one service that wait on the same client share one second
-/// client, so that they build one new way to the service rather than
-/// one each. One entry per onion host the process reached: a few.
+/// The client each host is reached through. A host starts on the client
+/// the routes were made with. A second attempt that connects puts its
+/// client in that place for that host alone; so does a new isolation,
+/// when neither attempt connected. Each use of Tor has routes of its own
+/// ([`super::circuits::Circuits`]), so none of this brings two uses
+/// together. The streams to one host that wait on the same client share
+/// one second client, so that they build one new way to it rather than
+/// one each. One entry per host the use reached: a few.
 pub(super) struct Routes<C> {
     base: C,
     hosts: Mutex<HashMap<String, Route<C>>>,
@@ -176,8 +184,8 @@ impl<C: Isolate> Routes<C> {
         }
     }
 
-    /// A stream to the onion service `host`, in two attempts
-    /// ([`two`]) opened by `open`, each through its client.
+    /// A stream to `host`, in two attempts ([`two`]) opened by `open`,
+    /// each through its client.
     pub(super) async fn connect<S, F, O>(&self, host: String, port: u16, open: O) -> io::Result<S>
     where
         O: Fn(C, String, u16) -> F,
@@ -207,6 +215,7 @@ impl<C: Isolate> Routes<C> {
                 through(self.second(&key, &first), host)
             },
             TRY,
+            WHOLE,
         )
         .await;
         given_up.settled = true;
@@ -243,6 +252,7 @@ mod tests {
     use super::*;
 
     const TRY_FOR: Duration = Duration::from_secs(30);
+    const MINUTE: Duration = Duration::from_secs(60);
 
     /// An attempt that connects, or fails, after `after`.
     async fn attempt(
@@ -278,6 +288,7 @@ mod tests {
             attempt(Duration::from_secs(29), Ok("first")),
             second(&started, Duration::ZERO, Ok("second")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap();
@@ -286,31 +297,66 @@ mod tests {
         assert!(!started.load(Ordering::SeqCst));
     }
 
-    /// A service that turns the first attempt down is not asked again.
+    /// A first attempt that fails gives way to the second at once, and
+    /// a second one as unlucky ends it there: a host that is down is told
+    /// without waiting for the minute.
     #[tokio::test(start_paused = true)]
-    async fn a_first_attempt_that_fails_in_time_is_the_only_one() {
+    async fn a_first_attempt_that_fails_gets_a_second_one_at_once() {
         let started = Arc::new(AtomicBool::new(false));
+        let begun = tokio::time::Instant::now();
+        let stream = two(
+            attempt(Duration::from_secs(5), Err("not found")),
+            second(&started, Duration::from_secs(2), Ok("second")),
+            TRY_FOR,
+            MINUTE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream, "second");
+        assert_eq!(begun.elapsed(), Duration::from_secs(7));
+
+        let begun = tokio::time::Instant::now();
         let error = two(
             attempt(Duration::from_secs(5), Err("not found")),
-            second(&started, Duration::ZERO, Ok("second")),
+            second(&started, Duration::from_secs(3), Err("still not")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap_err();
-        assert_eq!(error.to_string(), "not found");
-        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(error.to_string(), "still not");
+        assert_eq!(begun.elapsed(), Duration::from_secs(8));
+    }
+
+    /// A second attempt that follows a failure has what is left of the
+    /// minute, and its silence does not hide the failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_attempt_after_a_failure_ends_with_the_minute() {
+        let started = Arc::new(AtomicBool::new(false));
+        let begun = tokio::time::Instant::now();
+        let error = two(
+            attempt(Duration::from_secs(10), Err("exit timeout")),
+            second(&started, Duration::from_secs(300), Ok("late")),
+            TRY_FOR,
+            MINUTE,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "exit timeout");
+        assert_eq!(begun.elapsed(), MINUTE);
     }
 
     /// The case of arti issue #2482: a rendezvous point that never
     /// answers, and a second one that does.
     #[tokio::test(start_paused = true)]
-    async fn a_silent_first_attempt_gets_a_second_one_after_thirty_seconds() {
+    async fn a_silent_first_attempt_gets_a_second_one_once_alone_is_over() {
         let started = Arc::new(AtomicBool::new(false));
         let begun = tokio::time::Instant::now();
         let stream = two(
             never(),
             second(&started, Duration::from_secs(8), Ok("second")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap();
@@ -327,6 +373,7 @@ mod tests {
             attempt(Duration::from_secs(35), Ok("first")),
             second(&started, Duration::from_secs(20), Ok("second")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap();
@@ -344,6 +391,7 @@ mod tests {
             attempt(Duration::from_secs(40), Err("first failed")),
             second(&started, Duration::from_secs(20), Ok("second")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap();
@@ -353,6 +401,7 @@ mod tests {
             attempt(Duration::from_secs(50), Ok("first")),
             second(&started, Duration::from_secs(1), Err("second failed")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap();
@@ -362,6 +411,7 @@ mod tests {
             attempt(Duration::from_secs(40), Err("first failed")),
             second(&started, Duration::from_secs(15), Err("second failed")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap_err();
@@ -377,6 +427,7 @@ mod tests {
             attempt(Duration::from_secs(40), Err("descriptor not found")),
             second(&started, Duration::from_secs(300), Ok("late")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap_err();
@@ -394,6 +445,7 @@ mod tests {
             never(),
             second(&started, Duration::from_secs(31), Ok("late")),
             TRY_FOR,
+            MINUTE,
         )
         .await
         .unwrap_err();
@@ -467,6 +519,7 @@ mod tests {
     async fn streams_that_hang_together_share_one_second_route() {
         let routes = routes();
         let host = "x.onion";
+        let begun = tokio::time::Instant::now();
         let (a, b, c, d) = tokio::join!(
             stream(&routes, host, first_hangs),
             stream(&routes, host, first_hangs),
@@ -474,6 +527,8 @@ mod tests {
             stream(&routes, host, first_hangs),
         );
         assert_eq!([a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()], [1; 4]);
+        // Fifteen seconds on the client that hangs, five on the next.
+        assert_eq!(begun.elapsed(), Duration::from_secs(20));
         assert_eq!(routes.base.made.load(Ordering::SeqCst), 1);
 
         let begun = tokio::time::Instant::now();
@@ -517,16 +572,35 @@ mod tests {
         assert_eq!(begun.elapsed(), Duration::from_secs(1));
     }
 
-    /// A service that refuses at once leaves its route as it was, and
-    /// no client is made for it.
+    /// A circuit that fails moves its host to the one that connected, a
+    /// site as an onion service, and the next stream goes straight there.
     #[tokio::test(start_paused = true)]
-    async fn a_quick_refusal_moves_nothing() {
+    async fn a_failed_circuit_moves_its_host_to_another() {
         let routes = routes();
-        let refuses = |_: usize, _: &str| Some((Duration::from_secs(2), false));
+        let first_fails = |id: usize, _: &str| Some((Duration::from_secs(1), id != 0));
+        for (host, client) in [("x.onion", 1), ("example.org", 2)] {
+            let begun = tokio::time::Instant::now();
+            assert_eq!(stream(&routes, host, first_fails).await.unwrap(), client);
+            assert_eq!(begun.elapsed(), Duration::from_secs(2));
+            assert_eq!(stream(&routes, host, first_fails).await.unwrap(), client);
+            assert_eq!(begun.elapsed(), Duration::from_secs(3));
+        }
+    }
+
+    /// A host that refuses every circuit is asked twice for a stream, no
+    /// more, and the next stream starts on a new one.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_refuses_is_asked_twice() {
+        let routes = routes();
+        let asked = std::cell::Cell::new(0);
+        let refuses = |_: usize, _: &str| {
+            asked.set(asked.get() + 1);
+            Some((Duration::from_secs(2), false))
+        };
         let error = stream(&routes, "x.onion", refuses).await.unwrap_err();
-        assert_eq!(error.to_string(), "refused by 0");
-        assert_eq!(routes.base.made.load(Ordering::SeqCst), 0);
-        assert_eq!(routes.first("x.onion").id, 0);
+        assert_eq!(error.to_string(), "refused by 1");
+        assert_eq!(asked.get(), 2);
+        assert_eq!(routes.first("x.onion").id, 2);
     }
 
     /// The first attempt winning after the second started keeps the
