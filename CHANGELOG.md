@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Over Electrum, a spend that version 0.1.0 kept as a payment received for its change is read again at the next sync, which corrects its amount. Version 0.1.1 stopped the wrong reading, but left the ones a wallet already held.
 - On a watched address with more transactions than one sync reads, after `load_more_history`, an older transaction left the list when the sync stopped in the middle of its block. The balance was right all along.
 - A sync of a watched address no longer joins a round of new transactions to the ones it held when the two do not meet, which happened when more than a round (1,000) had confirmed since the last sync. The transactions between them were missing and `load_more_history` could not reach them. The list now stops at the round's own cursor, with `truncated` set, and `load_more_history` reads on from there. It also starts again when a sync moves that cursor while it reads. A gap left by an earlier version stays until the wallet is added again.
+- Through Tor, mempool.space is asked for the price and its history at its onion service, and nowhere else. Its site leaves most exit relays without an answer, so the price failed most of the time. Without Tor, the request still goes to the site.
 
 ### Security
 

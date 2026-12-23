@@ -10,10 +10,13 @@
 //! every minute beside the Tor circuits of an onion backend would show
 //! the source this device's address, timed next to them: with an onion
 //! backend configured the request goes through the same Tor proxy, and
-//! when Tor cannot be had it does not go at all.
+//! when Tor cannot be had it does not go at all. Through Tor,
+//! mempool.space is asked at its onion alone: its site leaves most exit
+//! relays without an answer.
 
 use serde::{Deserialize, Serialize};
 
+use crate::chain::public::MEMPOOL_ONION;
 use crate::error::{CoreError, CoreResult};
 use crate::now_secs;
 
@@ -33,6 +36,8 @@ pub(crate) struct Endpoints {
     pub coingecko: String,
     /// Base of mempool.space's API, up to `/api/v1`.
     pub mempool: String,
+    /// The same API at mempool.space's onion.
+    pub mempool_onion: String,
 }
 
 impl Default for Endpoints {
@@ -40,6 +45,18 @@ impl Default for Endpoints {
         Endpoints {
             coingecko: "https://api.coingecko.com/api/v3".to_owned(),
             mempool: "https://mempool.space/api/v1".to_owned(),
+            mempool_onion: format!("{MEMPOOL_ONION}/v1"),
+        }
+    }
+}
+
+impl Endpoints {
+    /// Where mempool.space is asked by this route: its onion through a
+    /// Tor `proxy`, its site without one. Never one after the other.
+    fn mempool_by(&self, proxy: Option<&str>) -> &str {
+        match proxy {
+            Some(_) => &self.mempool_onion,
+            None => &self.mempool,
         }
     }
 }
@@ -342,15 +359,21 @@ pub struct PriceQuote {
 ///
 /// `socks5h` and not `socks5`: the proxy resolves the name, so a
 /// `.onion` host never reaches this machine's DNS resolver.
+///
+/// Through Tor, a connection may take the minute the built-in client
+/// spends on two circuits: the answer, a history of some hundred kB
+/// included, has a minute of its own past it.
 pub(crate) fn client_through(proxy: Option<&str>) -> CoreResult<reqwest::Client> {
+    use std::time::Duration;
     let builder = crate::chain::http_client()
-        .timeout(std::time::Duration::from_secs(if proxy.is_some() {
-            60
-        } else {
-            15
-        }))
         .user_agent("gerfaut")
         .redirect(crate::chain::redirects());
+    let builder = match proxy {
+        Some(_) => builder
+            .connect_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(120)),
+        None => builder.timeout(Duration::from_secs(15)),
+    };
     crate::chain::route(builder, proxy)
         .map_err(|e| CoreError::Internal(format!("tor proxy: {e}")))?
         .build()
@@ -499,7 +522,8 @@ pub(crate) async fn fetch_price(
             value["bitcoin"][&code].as_f64().ok_or_else(shape)?
         }
         PriceSource::MempoolSpace => {
-            let value = get_json(&format!("{}/prices", endpoints.mempool), proxy, SPOT_MAX).await?;
+            let base = endpoints.mempool_by(proxy);
+            let value = get_json(&format!("{base}/prices"), proxy, SPOT_MAX).await?;
             value[currency.code()].as_f64().ok_or_else(shape)?
         }
     };
@@ -674,7 +698,7 @@ async fn mempool_series(
         return Ok(series);
     }
     let value = get_json(
-        &mempool_history_url(&endpoints.mempool, currency),
+        &mempool_history_url(endpoints.mempool_by(proxy), currency),
         proxy,
         HISTORY_MAX,
     )
