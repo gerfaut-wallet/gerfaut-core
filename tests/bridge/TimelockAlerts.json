@@ -1,0 +1,16 @@
+{
+  "default": {
+    "threshold": {"unit": "days", "value": 30},
+    "paths": "all",
+    "badge": false,
+    "on_top": false,
+    "reminders": []
+  },
+  "chosen": {
+    "threshold": {"unit": "days", "value": 60},
+    "paths": "recovery",
+    "badge": true,
+    "on_top": true,
+    "reminders": [30, 7, 1]
+  }
+}

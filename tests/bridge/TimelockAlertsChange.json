@@ -1,0 +1,11 @@
+{
+  "nothing": {},
+  "badge": {"badge": true},
+  "everything": {
+    "threshold": {"unit": "days", "value": 60},
+    "paths": "recovery",
+    "badge": true,
+    "on_top": true,
+    "reminders": [30, 7, 1]
+  }
+}

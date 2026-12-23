@@ -782,6 +782,7 @@ fn apply_synced(
 ) -> CoreResult<(SyncReport, bool)> {
     let Scanned { reach, gap_limit } = scanned;
     let whole = !synced.set_aside;
+    let tip_time = u64::from(synced.tip_time);
     // A wallet removed while it synced leaves nothing of the sync
     // behind, the order its scripts were listed in included.
     find_record(&state.payload, &meta.id)?;
@@ -828,6 +829,9 @@ fn apply_synced(
         took_ms: started.elapsed().as_millis() as u64,
         backend: endpoint.label(),
     };
+    find_record_mut(&mut state.payload, &meta.id)?
+        .timelocks
+        .saw_tip(tip_height, tip_time, now);
     let scanned = (*reach == Reach::Full && whole).then_some(gap_limit);
     let complete = matches!(reach, Reach::Full | Reach::Complete) && whole;
     finish_sync(

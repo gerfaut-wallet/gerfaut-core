@@ -211,6 +211,7 @@ pub(crate) fn run(client: &impl ElectrumApi, plan: Plan) -> Result<Synced, Error
         orders: pass.orders,
         drop_above: chain.dropped,
         set_aside,
+        tip_time: chain.tip_time,
     })
 }
 
@@ -279,6 +280,8 @@ struct Chain {
     /// The tip the server announced: no confirmation sits above it but
     /// for blocks that came in since ([`above_the_tip`]).
     server_tip: u32,
+    /// The time that tip carried when it was read.
+    tip_time: u32,
 }
 
 impl Chain {
@@ -360,6 +363,7 @@ impl Chain {
                         agreement: at,
                         dropped,
                         server_tip: height,
+                        tip_time: notification.header.time,
                     });
                 }
                 same_network(client, &local, &mut network_checked)?;
@@ -440,6 +444,7 @@ impl Chain {
             agreement: agreement.height(),
             dropped,
             server_tip: height,
+            tip_time: notification.header.time,
         })
     }
 

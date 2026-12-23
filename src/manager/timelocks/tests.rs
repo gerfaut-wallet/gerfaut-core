@@ -1,0 +1,449 @@
+//! The timelock alerts, against wallets whose engine holds coins and a
+//! vault on disk.
+
+use std::collections::HashMap;
+
+use bdk_wallet::KeychainKind;
+use bdk_wallet::bitcoin::BlockHash;
+use bdk_wallet::bitcoin::hashes::Hash;
+use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+
+use super::*;
+use crate::backup::{BackupOptions, ImportChoices};
+use crate::input::parse_input;
+use crate::live::notice::NoticeKind;
+use crate::manager::keep_staged;
+use crate::manager::tests::support::{BACKUP_PASSWORD, key, manager, seeded};
+use crate::prefs::{PreferencesChange, Unit};
+use crate::testkit::{nowhere, transaction};
+use crate::timelock::{AlertPaths, MutedUntil, Threshold, TimelockStanding};
+use crate::wallet::meta::SyncStamp;
+use crate::wallet::policy::BranchTone;
+
+// Public signet keys the other tests use.
+const K1: &str = "tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M";
+const K2: &str = "tpubDF5861hj6vR3iJr3aPjGJz4rNbqDCRujQ21mczzKT5SiedaQqNVgHC8HT9ceyxvMFRoPMx4P6HAcL3NZrUPhRUbwCyj3TKSa64bAfnE3sLh";
+const TIP: u32 = 300_000;
+const DAY: u64 = 86_400;
+const RECOVERY: u32 = 52_560;
+
+fn descriptor(blocks: u32) -> String {
+    format!("wsh(or_d(pk({K1}/<0;1>/*),and_v(v:pkh({K2}/<0;1>/*),older({blocks}))))")
+}
+
+/// A wallet synced at `at`, tip [`TIP`], with one coin for each of
+/// `left`: how many blocks its recovery path is from opening.
+async fn holding(
+    manager: &WalletManager,
+    name: &str,
+    recovery: u32,
+    left: &[u32],
+    at: u64,
+) -> String {
+    let id = manager
+        .add_wallet(
+            name,
+            &parse_input(&descriptor(recovery)).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap()
+        .id;
+    let mut state = manager.state.lock().await;
+    let engine = ensure_engine(&mut state, &id).unwrap();
+    let ours = engine
+        .reveal_next_address(KeychainKind::External)
+        .script_pubkey()
+        .to_hex_string();
+    let block = |height: u32| BlockId {
+        height,
+        hash: BlockHash::hash(&height.to_be_bytes()),
+    };
+    let mut heights: Vec<u32> = left.iter().map(|left| TIP + 1 + left - recovery).collect();
+    let mut update = bdk_wallet::Update::default();
+    for (n, height) in heights.iter().enumerate() {
+        let tx = transaction(&[nowhere(n as u8 + 1, 0)], &[(ours.as_str(), 50_000)]);
+        update.tx_update.anchors.insert((
+            ConfirmationBlockTime {
+                block_id: block(*height),
+                confirmation_time: 1_700_000_000,
+            },
+            tx.compute_txid(),
+        ));
+        update.tx_update.txs.push(tx.into());
+    }
+    heights.push(TIP);
+    heights.sort_unstable();
+    heights.dedup();
+    update.chain = Some(
+        heights
+            .into_iter()
+            .fold(engine.latest_checkpoint(), |chain, height| {
+                chain.push(block(height)).unwrap()
+            }),
+    );
+    engine.apply_update(update).unwrap();
+    keep_staged(&mut state, &id).unwrap();
+    find_record_mut(&mut state.payload, &id)
+        .unwrap()
+        .meta
+        .last_sync = Some(SyncStamp {
+        at,
+        tip_height: TIP,
+        backend: "example.org".to_owned(),
+        server: None,
+    });
+    let state = &mut *state;
+    state.vault.save(&state.payload).unwrap();
+    id
+}
+
+async fn context(manager: &WalletManager, details: bool) -> Context {
+    let names: HashMap<String, String> = manager
+        .list_wallets(None)
+        .await
+        .into_iter()
+        .map(|meta| (meta.id, meta.name))
+        .collect();
+    Context {
+        names,
+        unit: Unit::Btc,
+        masked: false,
+        details,
+    }
+}
+
+async fn notify(manager: &WalletManager, on: bool) {
+    manager
+        .set_preferences(PreferencesChange {
+            notify_timelocks: Some(on),
+            ..PreferencesChange::default()
+        })
+        .await
+        .unwrap();
+}
+
+async fn show(manager: &WalletManager) {
+    manager
+        .set_timelock_settings(TimelockAlertsChange {
+            badge: Some(true),
+            on_top: Some(true),
+            ..TimelockAlertsChange::default()
+        })
+        .await
+        .unwrap();
+}
+
+/// The words of what is posted, as title and text.
+async fn posted(manager: &WalletManager, details: bool, now: u64) -> Vec<(String, String)> {
+    let context = context(manager, details).await;
+    manager
+        .timelock_notices_at(&context, now)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|notice| {
+            assert_eq!(notice.kind, NoticeKind::Timelock);
+            assert_eq!(notice.id, None);
+            (notice.title, notice.body)
+        })
+        .collect()
+}
+
+fn words(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(title, body)| ((*title).to_owned(), (*body).to_owned()))
+        .collect()
+}
+
+/// Nothing is said of a near timelock until one of the switches is on;
+/// then the wallets come the most pressing first, those with nothing
+/// near left out.
+#[tokio::test]
+async fn near_wallets_are_listed_the_most_pressing_first_once_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, ..) = seeded(dir.path()).await;
+    let now = now_secs();
+    let far = holding(&manager, "Far", RECOVERY, &[20_000], now).await;
+    let weeks = holding(&manager, "Weeks", RECOVERY + 1, &[2_880], now).await;
+    let open = holding(&manager, "Open", RECOVERY + 2, &[0, 9_000], now).await;
+    let days = holding(&manager, "Days", RECOVERY + 3, &[432, 30_000], now).await;
+    let listed = async || {
+        manager
+            .timelock_alerts_at(Network::Signet, now)
+            .await
+            .into_iter()
+            .map(|alert| alert.wallet_id)
+            .collect::<Vec<_>>()
+    };
+    assert!(listed().await.is_empty(), "every switch is off");
+    // Those a timelock holds back are known all the same, near or not,
+    // and the single-key wallets beside them are not among them.
+    assert_eq!(
+        manager.wallets_with_timelocks(Network::Signet).await,
+        [far.clone(), weeks.clone(), open.clone(), days.clone()]
+    );
+
+    show(&manager).await;
+    assert_eq!(listed().await, [open.clone(), days.clone(), weeks]);
+    assert!(!listed().await.contains(&far));
+    let alerts = manager.timelock_alerts_at(Network::Signet, now).await;
+    assert!(alerts.iter().all(|alert| alert.badge && alert.on_top));
+    assert_eq!(alerts[0].standing, TimelockStanding::Open);
+    assert_eq!(
+        (alerts[1].path.as_str(), alerts[1].coins, alerts[1].of),
+        ("Recovery", 1, 2)
+    );
+    assert!(
+        manager
+            .timelock_alerts_at(Network::Mainnet, now)
+            .await
+            .is_empty()
+    );
+
+    // Left out of the alerts, a wallet is not listed.
+    manager
+        .set_wallet_timelock_alerts(
+            &open,
+            WalletTimelockAlerts {
+                enabled: false,
+                ..WalletTimelockAlerts::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed().await[0], days);
+}
+
+/// With the notifications alone, a wallet is listed so its page can mute
+/// it, and the list neither marks nor raises it.
+#[tokio::test]
+async fn notifications_alone_neither_mark_nor_raise() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    holding(&manager, "Days", RECOVERY, &[432], now).await;
+    notify(&manager, true).await;
+    let alerts = manager.timelock_alerts_at(Network::Signet, now).await;
+    assert_eq!(alerts.len(), 1);
+    assert!(!alerts[0].badge && !alerts[0].on_top);
+}
+
+/// Each wallet is announced once, in the words the context allows, and
+/// not again after a restart.
+#[tokio::test]
+async fn a_near_timelock_is_announced_once_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = manager(dir.path()).await;
+    let now = now_secs();
+    holding(&opened, "Days", RECOVERY, &[432, 30_000], now).await;
+    holding(&opened, "Open", RECOVERY + 1, &[0], now).await;
+
+    // Off: nothing said, and nothing taken as said.
+    assert!(posted(&opened, true, now).await.is_empty());
+    notify(&opened, true).await;
+    assert_eq!(
+        posted(&opened, true, now).await,
+        words(&[
+            ("Open", "Recovery is open"),
+            ("Days", "Recovery opens in about 3 days for 1 of 2 coins"),
+        ])
+    );
+    assert!(posted(&opened, true, now + 60).await.is_empty());
+    drop(opened);
+    let reopened = WalletManager::open(dir.path(), key()).unwrap();
+    assert!(posted(&reopened, true, now + 3 * 3_600).await.is_empty());
+}
+
+/// Where a transaction would name neither wallet nor amount, a timelock
+/// names neither wallet nor path.
+#[tokio::test]
+async fn without_details_a_notice_names_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    holding(&manager, "Days", RECOVERY, &[432], now).await;
+    holding(&manager, "Open", RECOVERY + 1, &[0], now).await;
+    notify(&manager, true).await;
+    assert_eq!(
+        posted(&manager, false, now).await,
+        words(&[
+            ("Gerfaut", "A timelock is open"),
+            ("Gerfaut", "A timelock opens soon"),
+        ])
+    );
+}
+
+/// A wallet last synced days ago is not announced: its coins may have
+/// moved. The next sync says it.
+#[tokio::test]
+async fn an_old_sync_announces_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let id = holding(&manager, "Days", RECOVERY, &[432], now - 3 * DAY).await;
+    notify(&manager, true).await;
+    assert!(posted(&manager, true, now).await.is_empty());
+    find_record_mut(&mut manager.state.lock().await.payload, &id)
+        .unwrap()
+        .meta
+        .last_sync
+        .as_mut()
+        .unwrap()
+        .at = now;
+    assert_eq!(posted(&manager, true, now).await.len(), 1);
+}
+
+/// Muting holds the mark, the raise and the notices, survives a restart,
+/// and is undone by hand.
+#[tokio::test]
+async fn a_mute_is_kept_and_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = manager(dir.path()).await;
+    let now = now_secs();
+    let id = holding(&opened, "Days", RECOVERY, &[432], now).await;
+    notify(&opened, true).await;
+    show(&opened).await;
+    opened.mute_timelock_alert(&id, true).await.unwrap();
+    assert!(posted(&opened, true, now).await.is_empty());
+    drop(opened);
+
+    let reopened = WalletManager::open(dir.path(), key()).unwrap();
+    let alert = async || {
+        reopened
+            .timelock_alerts_at(Network::Signet, now)
+            .await
+            .remove(0)
+    };
+    let muted = alert().await;
+    assert_eq!(muted.muted, Some(MutedUntil::Opening));
+    assert!(!muted.badge && !muted.on_top);
+    reopened.mute_timelock_alert(&id, false).await.unwrap();
+    assert!(alert().await.badge);
+    assert_eq!(posted(&reopened, true, now).await.len(), 1);
+    assert!(matches!(
+        reopened.mute_timelock_alert("nope", true).await,
+        Err(CoreError::WalletNotFound(_))
+    ));
+}
+
+/// The policy page tones a path by the same threshold as the alerts, the
+/// wallet's own first, whether or not anything alerts.
+#[tokio::test]
+async fn the_policy_reads_near_by_the_same_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    // 40 days left.
+    let id = holding(&manager, "Weeks", RECOVERY, &[5_760], now_secs()).await;
+    let tone = async || {
+        let policy = manager.policy(&id).await.unwrap();
+        assert_eq!(policy.branches[1].coins[0].tone, policy.branches[1].tone);
+        policy.branches[1].tone
+    };
+    assert_eq!(tone().await, BranchTone::Neutral);
+    let threshold = |value| Threshold::Days { value };
+    manager
+        .set_timelock_settings(TimelockAlertsChange {
+            threshold: Some(threshold(60)),
+            ..TimelockAlertsChange::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(tone().await, BranchTone::Pending);
+    manager
+        .set_wallet_timelock_alerts(
+            &id,
+            WalletTimelockAlerts {
+                enabled: false,
+                threshold: Some(threshold(35)),
+                paths: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tone().await, BranchTone::Neutral);
+}
+
+/// The alerts ride in a backup with the settings, a wallet's own with
+/// the wallet. A restore puts the settings in place only when asked,
+/// never touches what a watched wallet does its own way, and leaves
+/// alone the switch that notifies.
+#[tokio::test]
+async fn the_alerts_travel_in_a_backup() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = manager(source_dir.path()).await;
+    let now = now_secs();
+    let id = holding(&source, "Days", RECOVERY, &[432], now).await;
+    show(&source).await;
+    notify(&source, true).await;
+    let chosen = source
+        .set_timelock_settings(TimelockAlertsChange {
+            paths: Some(AlertPaths::Recovery),
+            reminders: Some(vec![1, 7]),
+            ..TimelockAlertsChange::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(chosen.reminders, [7, 1]);
+    assert!(chosen.badge, "a change leaves the rest as it was");
+    let own = WalletTimelockAlerts {
+        threshold: Some(Threshold::Blocks { value: 2_000 }),
+        ..WalletTimelockAlerts::default()
+    };
+    source.set_wallet_timelock_alerts(&id, own).await.unwrap();
+    let export = async |include_settings: bool| {
+        let options = BackupOptions {
+            wallet_ids: None,
+            include_settings,
+        };
+        source
+            .export_backup(&options, BACKUP_PASSWORD)
+            .await
+            .unwrap()
+            .data
+    };
+    let backup = export(true).await;
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let target = manager(target_dir.path()).await;
+    let preview = target.preview_backup(&backup, BACKUP_PASSWORD).await;
+    assert_eq!(preview.unwrap().timelock_alerts, Some(chosen.clone()));
+    let restore = async |apply_settings: bool| {
+        target
+            .import_backup(
+                &backup,
+                BACKUP_PASSWORD,
+                &ImportChoices {
+                    indexes: None,
+                    apply_settings,
+                },
+            )
+            .await
+            .unwrap()
+    };
+    restore(false).await;
+    assert!(target.timelock_settings().await.is_default());
+    let wallet = target.list_wallets(None).await.remove(0);
+    assert_eq!(wallet.timelock_alerts, own);
+
+    // Watched already, changed here since.
+    let changed = WalletTimelockAlerts {
+        enabled: false,
+        ..WalletTimelockAlerts::default()
+    };
+    target
+        .set_wallet_timelock_alerts(&wallet.id, changed)
+        .await
+        .unwrap();
+    restore(true).await;
+    assert_eq!(target.timelock_settings().await, chosen);
+    assert_eq!(target.list_wallets(None).await[0].timelock_alerts, changed);
+    assert!(!target.preferences().await.notify_timelocks);
+
+    // Without the settings, only the wallet's own go along.
+    let bare = export(false).await;
+    let preview = target.preview_backup(&bare, BACKUP_PASSWORD).await.unwrap();
+    assert!(!preview.has_settings);
+    assert_eq!(preview.timelock_alerts, None);
+}

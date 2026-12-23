@@ -30,6 +30,7 @@ async fn the_preview_names_what_the_settings_would_apply() {
         labels: Default::default(),
         created_at: 1_755_000_000,
         live_pinned: false,
+        timelock_alerts: Default::default(),
         icon: WalletIcon::default(),
         last_receive_index: None,
     };
@@ -68,6 +69,7 @@ async fn the_preview_names_what_the_settings_would_apply() {
             .collect(),
         ),
         gap_limit: Some(30),
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -118,6 +120,7 @@ async fn the_preview_names_what_the_settings_would_apply() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
         ..with_settings
     };
     let text = data_encoding::BASE64.encode(&backup::seal(&without, BACKUP_PASSWORD).unwrap());
@@ -139,6 +142,7 @@ async fn the_preview_names_what_the_settings_would_apply() {
 async fn the_preview_says_a_server_is_in_the_clear_and_the_gap_limit_applied() {
     let payload = BackupPayload {
         gap_limit: Some(5_000),
+        timelock_alerts: None,
         ..settings_only(
             vec![
                 (Network::Mainnet, electrum("ssl://node.example:50002")),
@@ -488,6 +492,7 @@ async fn a_restore_reveals_nothing_unsaid_and_never_past_the_bound() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -555,6 +560,7 @@ async fn the_preview_says_how_far_each_wallet_starts_and_all_of_them_stay_bounde
             backends: None,
             electrum_certs: None,
             gap_limit: None,
+            timelock_alerts: None,
         };
         let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
         let preview = manager
@@ -677,6 +683,7 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
         ),
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -764,6 +771,7 @@ async fn a_restored_backend_through_tor_lands_only_where_onions_exist() {
         ),
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1120,6 +1128,7 @@ async fn a_backup_wallet_the_parser_would_refuse_is_left_out() {
         labels: Default::default(),
         created_at: 1_755_000_000,
         live_pinned: false,
+        timelock_alerts: Default::default(),
         icon: WalletIcon::default(),
         last_receive_index: None,
     };
@@ -1143,6 +1152,7 @@ async fn a_backup_wallet_the_parser_would_refuse_is_left_out() {
             backends: None,
             electrum_certs: None,
             gap_limit: None,
+            timelock_alerts: None,
         };
         let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
         let preview = manager
@@ -1297,6 +1307,7 @@ async fn a_backup_pairing_two_wallets_is_not_restored() {
         labels: Default::default(),
         created_at: 1_755_000_000,
         live_pinned: false,
+        timelock_alerts: Default::default(),
         icon: WalletIcon::default(),
         last_receive_index: None,
     };
@@ -1317,6 +1328,7 @@ async fn a_backup_pairing_two_wallets_is_not_restored() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1426,12 +1438,14 @@ async fn a_backup_hiding_another_wallet_in_a_raw_hash_is_not_restored() {
             labels: Default::default(),
             created_at: 1_755_000_000,
             live_pinned: false,
+            timelock_alerts: Default::default(),
             icon: WalletIcon::default(),
             last_receive_index: None,
         }],
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1515,6 +1529,7 @@ async fn a_backup_pins_only_the_servers_its_backends_name() {
             .collect(),
         ),
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1569,6 +1584,7 @@ async fn a_backup_wallet_without_a_name_is_left_out() {
         labels: Default::default(),
         created_at: 1_755_000_000,
         live_pinned: false,
+        timelock_alerts: Default::default(),
         icon: WalletIcon::default(),
         last_receive_index: None,
     };
@@ -1579,6 +1595,7 @@ async fn a_backup_wallet_without_a_name_is_left_out() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1671,6 +1688,7 @@ async fn the_preview_refuses_a_pair_the_engine_finds_the_same() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1753,6 +1771,7 @@ async fn a_backup_key_too_deep_is_refused_not_a_panic() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1813,6 +1832,7 @@ fn signet_wallet(name: &str, branch: u32) -> BackupWallet {
         labels: Default::default(),
         created_at: 1_755_000_000,
         live_pinned: false,
+        timelock_alerts: Default::default(),
         icon: WalletIcon::default(),
         last_receive_index: None,
     }
@@ -1834,6 +1854,7 @@ fn settings_only(
                 .collect(),
         ),
         gap_limit: None,
+        timelock_alerts: None,
     }
 }
 
@@ -2026,6 +2047,7 @@ async fn a_wallet_written_another_way_is_restored_once() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
 
@@ -2076,6 +2098,7 @@ async fn two_copies_of_a_wallet_in_a_backup_restore_once() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -2118,6 +2141,7 @@ async fn a_wallet_on_the_wrong_network_names_the_network_of_its_keys() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -2186,6 +2210,7 @@ async fn the_preview_refuses_what_the_engine_refuses() {
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -2227,12 +2252,14 @@ async fn a_long_name_in_a_backup_restores_cut_short() {
             labels: Default::default(),
             created_at: 1_755_000_000,
             live_pinned: false,
+            timelock_alerts: Default::default(),
             icon: WalletIcon::default(),
             last_receive_index: None,
         }],
         backends: None,
         electrum_certs: None,
         gap_limit: None,
+        timelock_alerts: None,
     };
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
     let dir = tempfile::tempdir().unwrap();

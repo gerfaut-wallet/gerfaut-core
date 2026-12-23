@@ -23,6 +23,7 @@ use crate::lock::AppLock;
 use crate::network::Network;
 use crate::prefs::Preferences;
 use crate::price::PriceQuote;
+use crate::timelock::{TimelockAlerts, TimelockMarks};
 use crate::updates::UpdateRecord;
 use crate::wallet::AddressWatchState;
 use crate::wallet::meta::StoredMeta;
@@ -51,6 +52,10 @@ pub struct WalletRecord {
     /// State of single-address wallets.
     #[serde(default, serialize_with = "address_state_as_stored")]
     pub address_state: Option<AddressWatchState>,
+    /// What was said and muted of its near timelocks, on this device:
+    /// absent while nothing was, and from vaults written before.
+    #[serde(default, skip_serializing_if = "TimelockMarks::is_empty")]
+    pub(crate) timelocks: TimelockMarks,
 }
 
 /// A watched address as the vault keeps it: with two totals that vaults
@@ -119,6 +124,11 @@ pub struct Settings {
     /// read: see [`crate::prefs`].
     #[serde(default)]
     pub preferences: Preferences,
+    /// The alerts about timelocks that come near, for every wallet:
+    /// absent while they are the defaults, nothing shown, and from
+    /// vaults written before.
+    #[serde(default, skip_serializing_if = "TimelockAlerts::is_default")]
+    pub timelock_alerts: TimelockAlerts,
     /// The public server the backend of a network names and this build
     /// no longer offers, by network: its name, as the settings screen
     /// says it. The syncs of that network spread over the public
@@ -149,6 +159,7 @@ impl Default for Settings {
             app_lock: None,
             tor: TorSettings::default(),
             preferences: Preferences::default(),
+            timelock_alerts: TimelockAlerts::default(),
             retired_servers: BTreeMap::new(),
         }
     }
@@ -836,6 +847,7 @@ mod tests {
             complete_at: None,
             cached: CachedTotals::default(),
             live_pinned: false,
+            timelock_alerts: Default::default(),
         }
     }
 
@@ -852,6 +864,7 @@ mod tests {
             meta: sample_meta(),
             changeset: None,
             address_state: None,
+            timelocks: Default::default(),
         });
         payload.settings.active_network = Network::Signet;
         vault.save(&payload).unwrap();
@@ -940,6 +953,7 @@ mod tests {
                 tip_height: 7,
                 ..AddressWatchState::default()
             }),
+            timelocks: Default::default(),
         });
         vault.save(&payload).unwrap();
 
@@ -1681,6 +1695,7 @@ mod tests {
             meta: sample_meta(),
             changeset: None,
             address_state: None,
+            timelocks: Default::default(),
         });
         vault.save(&payload).unwrap();
 
@@ -1744,6 +1759,7 @@ mod tests {
             // Kraken left the sources: mempool.space quotes the same.
             price_source: PriceSource::MempoolSpace,
             notify_new_tx: true,
+            notify_timelocks: false,
             explorer_ack: true,
         };
         let own = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
@@ -1842,6 +1858,7 @@ mod tests {
             fiat_currency: FiatCurrency::Gbp,
             price_source: PriceSource::MempoolSpace,
             notify_new_tx: true,
+            notify_timelocks: false,
             explorer_ack: true,
         };
         payload

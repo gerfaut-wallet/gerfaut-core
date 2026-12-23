@@ -7,6 +7,9 @@
 //! that caps how many go out is the one piece of state, and the manager
 //! holds it ([`crate::WalletManager::notices`]).
 //!
+//! A timelock that comes near is said here too, one notice a wallet
+//! ([`crate::WalletManager::timelock_notices`]).
+//!
 //! Four rules hold the text:
 //!
 //! - A balance change is stated, never celebrated: an amount, a
@@ -29,6 +32,7 @@ use super::LiveTx;
 use crate::format::{format_btc, group_thousands};
 use crate::prefs::Unit;
 use crate::store::TxStage;
+use crate::timelock::{TimelockAlert, TimelockStanding};
 
 /// Transactions said one by one for a wallet in one sync; the rest are
 /// counted in a single line.
@@ -50,6 +54,9 @@ pub const MORE_TRANSACTIONS: &str = "More transactions are coming in. Open Gerfa
 /// [`MORE_TRANSACTIONS`] for the payments no longer coming.
 pub const MORE_DROPPED: &str =
     "More pending payments are no longer coming. Open Gerfaut to see them.";
+
+/// [`MORE_TRANSACTIONS`] for the timelocks.
+pub const MORE_TIMELOCKS: &str = "More timelocks are open or open soon. Open Gerfaut to see them.";
 
 /// Payments no longer coming held for one sync. Far above what a real
 /// wallet sees; the rest are counted in a line that says the same.
@@ -92,6 +99,8 @@ pub struct Context {
 pub enum NoticeKind {
     Transaction,
     Dropped,
+    /// A timelock that comes near, or a path that opened.
+    Timelock,
 }
 
 /// Which payment a notification is about: the id the core asks a host
@@ -300,6 +309,16 @@ pub fn safe_title(name: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// The name of the wallet a notification is about, or the app's when it
+/// may not say.
+fn title_of(wallet_id: &str, context: &Context) -> String {
+    context
+        .names
+        .get(wallet_id)
+        .filter(|_| context.details)
+        .map_or_else(|| APP_TITLE.to_owned(), |name| safe_title(name))
+}
+
 fn plural(count: u32, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
@@ -309,15 +328,7 @@ fn plural(count: u32, noun: &str) -> String {
 /// notice for each payment no longer coming. Those come last, so they
 /// sit on top of the pile the system keeps.
 pub fn compose(wallet_id: &str, held: &Held, context: &Context) -> Vec<Notice> {
-    let title = if context.details {
-        context
-            .names
-            .get(wallet_id)
-            .map(|name| safe_title(name))
-            .unwrap_or_else(|| APP_TITLE.to_owned())
-    } else {
-        APP_TITLE.to_owned()
-    };
+    let title = title_of(wallet_id, context);
     let notice = |body: String, kind: NoticeKind, id: Option<NoticeId>| Notice {
         title: title.clone(),
         body,
@@ -362,6 +373,48 @@ pub fn compose(wallet_id: &str, held: &Held, context: &Context) -> Vec<Notice> {
         ));
     }
     notices
+}
+
+/// A stretch of time in the words the apps use: days, hours or minutes,
+/// days and hours rounded.
+pub(crate) fn in_words(seconds: u64) -> String {
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 24 * HOUR;
+    let rounded = |unit: u64| u32::try_from((seconds + unit / 2) / unit).unwrap_or(u32::MAX);
+    match seconds {
+        s if s < 60 => "under a minute".to_owned(),
+        s if s < HOUR => format!("about {}", plural((s / 60) as u32, "minute")),
+        s if s < DAY && rounded(HOUR) < 24 => format!("about {}", plural(rounded(HOUR), "hour")),
+        _ => format!("about {}", plural(rounded(DAY).max(1), "day")),
+    }
+}
+
+/// What a near timelock is said as: the wallet, the path as the policy
+/// page names it, and when it opens. Never an amount. Without details,
+/// only that a timelock is near, or open.
+pub(crate) fn compose_timelock(alert: &TimelockAlert, context: &Context) -> Notice {
+    let of = if alert.coins < alert.of {
+        format!(" for {} of {}", alert.coins, plural(alert.of, "coin"))
+    } else {
+        String::new()
+    };
+    let body = match (context.details, alert.standing) {
+        (true, TimelockStanding::Open) => format!("{} is open{of}", alert.path),
+        (true, TimelockStanding::Closing { until }) => format!(
+            "{} opens in {}{of}",
+            alert.path,
+            in_words(until.remaining_seconds.unwrap_or(0))
+        ),
+        (false, TimelockStanding::Open) => "A timelock is open".to_owned(),
+        (false, TimelockStanding::Closing { .. }) => "A timelock opens soon".to_owned(),
+    };
+    Notice {
+        title: title_of(&alert.wallet_id, context),
+        body,
+        kind: NoticeKind::Timelock,
+        id: None,
+        wallet_id: Some(alert.wallet_id.clone()),
+    }
 }
 
 /// The notification that shows the person what an alert looks like.
@@ -425,6 +478,7 @@ impl Budget {
 pub(crate) struct Budgets {
     pub(crate) transactions: Budget,
     dropped: Budget,
+    timelocks: Budget,
 }
 
 impl Budgets {
@@ -432,6 +486,7 @@ impl Budgets {
         Budgets {
             transactions: Budget::new(),
             dropped: Budget::new(),
+            timelocks: Budget::new(),
         }
     }
 }
@@ -448,6 +503,7 @@ pub(crate) fn within_budget(
         let (budget, last_call) = match notice.kind {
             NoticeKind::Transaction => (&mut budgets.transactions, MORE_TRANSACTIONS),
             NoticeKind::Dropped => (&mut budgets.dropped, MORE_DROPPED),
+            NoticeKind::Timelock => (&mut budgets.timelocks, MORE_TIMELOCKS),
         };
         match budget.allow(now) {
             Allowance::Post => out.push(notice),

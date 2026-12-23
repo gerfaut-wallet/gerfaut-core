@@ -43,6 +43,7 @@ use crate::lock::LockAttempts;
 use crate::network::Network;
 use crate::now_secs;
 use crate::store::{Vault, VaultKey, VaultPayload, WalletRecord};
+use crate::timelock::{TimelockMarks, WalletTimelockAlerts};
 use crate::wallet::meta::{CachedTotals, StoredMeta, WalletIcon, WalletKind};
 use crate::wallet::snapshot::SyncReport;
 use crate::wallet::views;
@@ -54,6 +55,7 @@ mod price;
 mod route;
 mod settings;
 mod sync;
+mod timelocks;
 mod updates;
 mod wallets;
 
@@ -440,6 +442,7 @@ fn fresh_meta(
         complete_at: None,
         cached: CachedTotals::default(),
         live_pinned: false,
+        timelock_alerts: WalletTimelockAlerts::default(),
     }
 }
 
@@ -471,6 +474,7 @@ fn record_with(
             meta,
             changeset,
             address_state: None,
+            timelocks: TimelockMarks::default(),
         },
         engine,
     ))

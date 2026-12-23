@@ -1,0 +1,11 @@
+{
+  "closing": {
+    "kind": "closing",
+    "until": {
+      "remaining_blocks": 1728,
+      "remaining_seconds": 1036800,
+      "unlocks_at_unix": 1751036800
+    }
+  },
+  "open": {"kind": "open"}
+}

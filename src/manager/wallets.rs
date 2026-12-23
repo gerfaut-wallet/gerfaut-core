@@ -357,7 +357,8 @@ impl WalletManager {
     }
 
     /// The wallet's spending policy: its keys, its branches, and where
-    /// every timelock stands against the tip and the coins. A watched
+    /// every timelock stands against the tip and the coins, near under
+    /// the threshold of the timelock alerts ([`crate::timelock`]). A watched
     /// address has no descriptor to read.
     pub async fn policy(&self, id: &str) -> CoreResult<PolicySnapshot> {
         let mut state = self.state.lock().await;
@@ -366,6 +367,10 @@ impl WalletManager {
         // put every height lock the whole chain away: no tip is given
         // until one has been seen.
         let synced = record.meta.last_sync.is_some();
+        let close_seconds = record
+            .meta
+            .timelock_alerts
+            .close_seconds(&state.payload.settings.timelock_alerts);
         match &record.meta.kind {
             WalletKind::Descriptors {
                 external, script, ..
@@ -377,6 +382,7 @@ impl WalletManager {
                     coins: views::coins(engine),
                     tip_height: synced.then(|| views::tip_height(engine)),
                     now_unix: now_secs(),
+                    close_seconds,
                 })
             }
             WalletKind::SingleAddress { address } => {

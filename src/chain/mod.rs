@@ -1026,6 +1026,8 @@ pub(crate) struct Synced {
     /// A history was set aside unread ([`electrum::status`]): the sync
     /// did not read every script it was to read.
     pub set_aside: bool,
+    /// The time the server's tip carries, unix seconds.
+    pub tip_time: u32,
 }
 
 /// The most the transactions of one wallet may carry, every output of

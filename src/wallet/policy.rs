@@ -46,15 +46,12 @@ use crate::error::{CoreError, CoreResult};
 use crate::input::ScriptKind;
 
 /// Seconds a block takes on average; the basis of every estimate here.
-const BLOCK_SECONDS: u64 = 600;
+pub(crate) const BLOCK_SECONDS: u64 = 600;
 /// One unit of a time-based relative lock, per BIP 68.
 const RELATIVE_TIME_UNIT: u64 = 512;
 /// The low sixteen bits of a sequence number carry the lock's value;
 /// bit 22 says whether it counts blocks or time units.
 const SEQUENCE_VALUE_MASK: u32 = 0x0000_FFFF;
-/// Under this much left, a branch reads as close rather than far off.
-/// Thirty days exactly are not yet under it.
-const CLOSE_SECONDS: u64 = 30 * 86_400;
 
 type Semantic = Policy<DescriptorPublicKey>;
 
@@ -76,6 +73,10 @@ pub struct PolicyInput<'a> {
     pub tip_height: Option<u32>,
     /// Wall clock, unix seconds.
     pub now_unix: u64,
+    /// Under this many seconds left, a branch reads as close rather than
+    /// far off; at them exactly, not yet. The threshold the person set
+    /// for the wallet: see [`crate::timelock::Threshold`].
+    pub close_seconds: u64,
 }
 
 /// One unspent output, reduced to what a timelock needs to know.
@@ -285,7 +286,8 @@ pub enum BranchState {
 ///
 /// Colour comes at two thresholds only, and the core draws both so the
 /// applications have no table of their own to keep: a branch open now,
-/// and one that opens in under thirty days. A lock further off, a wait
+/// and one that opens in under the threshold it was given, thirty days
+/// unless the person set another. A lock further off, a wait
 /// of unknown length, a branch with no coin to count from and one that
 /// needs a secret are all neutral. No branch puts funds at risk, so
 /// none is ever an alert.
@@ -294,18 +296,19 @@ pub enum BranchState {
 pub enum BranchTone {
     /// Open now: the branch, or every coin under it.
     Confirmed,
-    /// Opens in under thirty days: the branch, or its next coin.
+    /// Opens in under the threshold: the branch, or its next coin.
     Pending,
     /// Anything else.
     Neutral,
 }
 
 impl BranchState {
-    /// The tone this state is shown in.
-    pub fn tone(&self) -> BranchTone {
+    /// The tone this state is shown in, `close` being how many seconds
+    /// left are near.
+    pub fn tone(&self, close: u64) -> BranchTone {
         match self {
             BranchState::SpendableNow => BranchTone::Confirmed,
-            BranchState::Locked { until } => until.tone(),
+            BranchState::Locked { until } => until.tone(close),
             BranchState::PerCoin {
                 unlocked,
                 waiting,
@@ -315,7 +318,7 @@ impl BranchState {
                 if *locked == 0 && *waiting == 0 && *unlocked > 0 {
                     BranchTone::Confirmed
                 } else {
-                    next.map_or(BranchTone::Neutral, |next| next.tone())
+                    next.map_or(BranchTone::Neutral, |next| next.tone(close))
                 }
             }
             BranchState::NoCoins | BranchState::NeedsPreimage => BranchTone::Neutral,
@@ -371,11 +374,11 @@ pub enum CoinState {
 
 impl CoinState {
     /// The tone this state is shown in, by the thresholds of a branch.
-    pub fn tone(&self) -> BranchTone {
+    pub fn tone(&self, close: u64) -> BranchTone {
         match self {
             CoinState::Unlocked => BranchTone::Confirmed,
             CoinState::Waiting => BranchTone::Neutral,
-            CoinState::Locked { until } => until.tone(),
+            CoinState::Locked { until } => until.tone(close),
         }
     }
 }
@@ -447,6 +450,7 @@ pub fn analyze(input: PolicyInput<'_>) -> CoreResult<PolicySnapshot> {
     let clock = Clock {
         tip: input.tip_height,
         now: input.now_unix,
+        close: input.close_seconds,
     };
     let drafts = disjuncts(&policy)
         .into_iter()
@@ -467,7 +471,7 @@ pub fn analyze(input: PolicyInput<'_>) -> CoreResult<PolicySnapshot> {
                 label,
                 summary: summary(&draft.condition, &book),
                 spendable_now: matches!(draft.state, BranchState::SpendableNow),
-                tone: draft.state.tone(),
+                tone: draft.state.tone(input.close_seconds),
                 condition: draft.condition,
                 timelocks: draft.timelocks,
                 state: draft.state,
@@ -928,10 +932,11 @@ fn render(policy: &Semantic, book: &KeyBook) -> String {
 // --- timelocks -----------------------------------------------------------
 
 /// The chain as the analysis sees it: the tip, `None` before the first
-/// sync, and the wall clock.
+/// sync, the wall clock, and how many seconds left are near.
 struct Clock {
     tip: Option<u32>,
     now: u64,
+    close: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -983,11 +988,11 @@ impl Remaining {
         }
     }
 
-    /// Pending under thirty days; neutral further off, or when the
+    /// Pending under `close` seconds; neutral further off, or when the
     /// distance is not known.
-    fn tone(&self) -> BranchTone {
+    fn tone(&self, close: u64) -> BranchTone {
         match self.remaining_seconds {
-            Some(seconds) if seconds < CLOSE_SECONDS => BranchTone::Pending,
+            Some(seconds) if seconds < close => BranchTone::Pending,
             _ => BranchTone::Neutral,
         }
     }
@@ -1467,7 +1472,7 @@ fn draft(policy: &Semantic, book: &KeyBook, coins: &[Coin], clock: &Clock) -> Co
             .zip(per_coin)
             .map(|(coin, state)| CoinStanding {
                 outpoint: coin.outpoint.clone(),
-                tone: state.tone(),
+                tone: state.tone(clock.close),
                 state,
             })
             .collect(),
@@ -1849,6 +1854,7 @@ mod tests {
 
     const TIP: u32 = 800_000;
     const NOW: u64 = 1_750_000_000;
+    const CLOSE: u64 = 30 * 86_400;
 
     fn liana() -> String {
         format!("wsh(or_d(pk({A}/0/*),and_v(v:pkh({B}/0/*),older(52560))))")
@@ -1870,6 +1876,7 @@ mod tests {
             coins,
             tip_height: Some(TIP),
             now_unix: NOW,
+            close_seconds: CLOSE,
         })
         .expect("policy")
     }
@@ -2257,6 +2264,7 @@ mod tests {
             coins: vec![coin("aa:0", Some(790_000), None)],
             tip_height: None,
             now_unix: NOW,
+            close_seconds: CLOSE,
         })
         .expect("policy");
         assert_eq!(
@@ -2588,6 +2596,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: None,
             now_unix: NOW,
+            close_seconds: CLOSE,
         })
         .unwrap();
         assert_eq!(
@@ -2603,6 +2612,7 @@ mod tests {
             coins: vec![old()],
             tip_height: None,
             now_unix: NOW,
+            close_seconds: CLOSE,
         })
         .unwrap();
         assert_eq!(unsynced.branches[1].tone, BranchTone::Neutral);
@@ -2617,6 +2627,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(899_999),
             now_unix: NOW,
+            close_seconds: CLOSE,
         })
         .unwrap();
         let branch = &locked.branches[0];
@@ -2673,6 +2684,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(900_000),
             now_unix: NOW,
+            close_seconds: CLOSE,
         })
         .unwrap();
         assert_eq!(open.branches[0].state, BranchState::SpendableNow);
@@ -2709,6 +2721,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(TIP),
             now_unix: unix,
+            close_seconds: CLOSE,
         })
         .unwrap();
         assert!(later.branches[0].spendable_now);
@@ -2873,6 +2886,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(TIP),
             now_unix: NOW,
+            close_seconds: CLOSE,
         });
         assert!(
             matches!(refused, Err(CoreError::Descriptor(ref detail)) if detail.contains("no one")),
@@ -2898,6 +2912,7 @@ mod tests {
                 coins: Vec::new(),
                 tip_height: Some(TIP),
                 now_unix: NOW,
+                close_seconds: CLOSE,
             })
             .unwrap_err()
             .to_string()
@@ -3143,6 +3158,7 @@ mod tests {
             coins: vec![coin("cc:0", Some(899_999), Some(NOW - 600))],
             tip_height: Some(900_000),
             now_unix: NOW,
+            close_seconds: CLOSE,
         })
         .unwrap();
         assert_eq!(open.branches[0].state, BranchState::SpendableNow);
@@ -3279,6 +3295,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(TIP),
             now_unix: NOW,
+            close_seconds: CLOSE,
         });
         assert!(matches!(
             garbage,
@@ -3298,6 +3315,7 @@ mod tests {
                 coins: Vec::new(),
                 tip_height: Some(TIP),
                 now_unix: NOW,
+                close_seconds: CLOSE,
             })
             .is_err()
         );
@@ -3339,6 +3357,7 @@ mod tests {
                 coins,
                 tip_height: None,
                 now_unix: NOW,
+                close_seconds: CLOSE,
             })
             .unwrap()
         };

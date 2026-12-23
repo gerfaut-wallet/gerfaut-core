@@ -846,7 +846,7 @@ impl WalletManager {
             .collect()
     }
 
-    fn within_budget(&self, composed: Vec<notice::Notice>) -> Vec<notice::Notice> {
+    pub(crate) fn within_budget(&self, composed: Vec<notice::Notice>) -> Vec<notice::Notice> {
         notice::within_budget(&mut self.budgets(), composed, SystemTime::now())
     }
 

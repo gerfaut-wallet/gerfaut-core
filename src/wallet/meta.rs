@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ErrorCode;
 use crate::input::{RecognizedKind, ScriptKind};
 use crate::network::Network;
+use crate::timelock::WalletTimelockAlerts;
 use crate::wallet::snapshot::BalanceSnapshot;
 
 /// Default stop gap for full scans: number of consecutive unused
@@ -213,6 +214,11 @@ pub struct WalletMeta {
     /// [`crate::WalletManager::set_wallet_live_pinned`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_pinned: bool,
+    /// What its timelock alerts do their own way, apart from the settings:
+    /// left out while they follow them for everything. See
+    /// [`crate::WalletManager::set_wallet_timelock_alerts`].
+    #[serde(default, skip_serializing_if = "WalletTimelockAlerts::is_default")]
+    pub timelock_alerts: WalletTimelockAlerts,
 }
 
 /// Wallets stored before scan tracking existed were scanned with the
@@ -244,6 +250,7 @@ pub struct StoredMeta {
     pub complete_at: Option<u64>,
     pub cached: CachedTotals,
     pub live_pinned: bool,
+    pub timelock_alerts: WalletTimelockAlerts,
 }
 
 impl StoredMeta {
@@ -265,6 +272,7 @@ impl StoredMeta {
             complete_at,
             cached,
             live_pinned,
+            timelock_alerts,
         } = self;
         WalletMeta {
             id,
@@ -282,6 +290,7 @@ impl StoredMeta {
             complete_at,
             cached,
             live_pinned,
+            timelock_alerts,
         }
     }
 }
@@ -326,6 +335,7 @@ impl From<WalletMeta> for StoredMeta {
             complete_at,
             cached,
             live_pinned,
+            timelock_alerts,
         } = meta;
         StoredMeta {
             id,
@@ -342,6 +352,7 @@ impl From<WalletMeta> for StoredMeta {
             complete_at,
             cached,
             live_pinned,
+            timelock_alerts,
         }
     }
 }

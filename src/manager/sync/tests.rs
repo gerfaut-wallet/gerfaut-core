@@ -532,6 +532,33 @@ async fn a_sync_tries_last_a_server_that_was_down_where_another_answered() {
     assert_eq!(asked(&steady), Vec::<String>::new());
 }
 
+/// The alerts of near timelocks read a date by the time of the tip's
+/// block, which a sync takes from either kind of server.
+#[tokio::test]
+async fn a_sync_keeps_the_time_of_the_tip() {
+    let electrum = crate::testkit::FakeElectrum::start().await;
+    let esplora = crate::testkit::FakeMempool::start(false, 0).await;
+    let electrum_backend = BackendConfig::CustomElectrum {
+        url: format!("tcp://{}", electrum.address),
+        own_node: true,
+    };
+    for (backend, block_time) in [
+        (electrum_backend, 1_700_000_100),
+        (esplora.backend(), 1_700_000_500),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let parsed = parse_input(MULTIPATH).unwrap();
+        let wallet = manager.add_wallet("Cold", &parsed, Network::Signet).await;
+        let id = wallet.unwrap().id;
+        manager.set_backend(Network::Signet, backend).await.unwrap();
+        manager.sync_wallet(&id).await.unwrap();
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &id).unwrap();
+        assert_eq!(record.timelocks.policy_time(u64::MAX, u64::MAX), block_time);
+    }
+}
+
 /// A relegation over for an hour is forgotten: the next outage, days
 /// later, relegates the server for five minutes again, not for longer.
 #[tokio::test(start_paused = true)]

@@ -14,6 +14,7 @@
       "fiat_currency": "eur",
       "price_source": "mempool_space",
       "notify_new_tx": false,
+      "notify_timelocks": false,
       "explorer_ack": false
     }
   },
@@ -45,7 +46,15 @@
       "fiat_currency": "chf",
       "price_source": "mempool_space",
       "notify_new_tx": true,
+      "notify_timelocks": true,
       "explorer_ack": true
+    },
+    "timelock_alerts": {
+      "threshold": {"unit": "days", "value": 60},
+      "paths": "recovery",
+      "badge": true,
+      "on_top": true,
+      "reminders": [30, 7, 1]
     },
     "retired_servers": {"testnet4": "retired.example.org"}
   }

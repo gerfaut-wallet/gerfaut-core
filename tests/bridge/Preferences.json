@@ -6,6 +6,7 @@
     "fiat_currency": "eur",
     "price_source": "mempool_space",
     "notify_new_tx": false,
+    "notify_timelocks": false,
     "explorer_ack": false
   },
   "chosen": {
@@ -15,6 +16,7 @@
     "fiat_currency": "chf",
     "price_source": "mempool_space",
     "notify_new_tx": true,
+    "notify_timelocks": true,
     "explorer_ack": true
   }
 }
