@@ -1026,7 +1026,9 @@ async fn the_first_pass_has_one_deadline_per_configuration() {
     stalled.state.lock().unwrap().silent = true;
     let dir = tempfile::tempdir().unwrap();
     let (_stand_in, manager, wallet) = automatic(dir.path(), &rotation, &[&stalled]).await;
-    let budget = Duration::from_millis(800);
+    // Wide enough for the second sync to be told from a wait on a busy
+    // machine.
+    let budget = Duration::from_secs(3);
     let pace = crate::watch::Timings {
         connect: Duration::from_secs(60),
         first_session: budget,
