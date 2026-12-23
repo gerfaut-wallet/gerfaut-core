@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - What is soon on the policy page and in the list of coins follows the threshold of the timelock alerts, which stays at 30 days unless you change it.
 - The built-in Tor is arti 0.49, which brings SQLite 3.54.
+- Through Tor, each use has a circuit of its own: the live watch, the syncs, the test of a backend, the price, the update check, and, for each transaction, its preview and its standing once sent. A broadcast takes a new circuit every time. The built-in client isolates them on one arti client, with the same guards and one bootstrap. A system Tor gets a SOCKS username and password for each use, which it isolates by default. A proxy that takes no credentials is used without them, as before. All wallets still sync over the same circuit, and a server that gets a broadcast can still recognize the coins it sent in a sync.
 - `diagnostic` no longer keeps the code of a private key that was refused, and names Tails and Kali as another Linux system.
 - `total_balance` counts a wallet that cannot be read among the `unsynced`. Before, one such wallet made the whole call fail.
 - A sync, `load_more_history`, `preview_transaction` and `transaction_status` start again when the settings change the way to the servers of their network while they run. `broadcast_transaction` waits for the server it is handing the transaction to, then takes the new way for any other.

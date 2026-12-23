@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::chain::tor::socks::{NO_AUTH, VERSION};
+use crate::chain::tor::socks::{self, NO_AUTH, USER_PASS, VERSION};
 use crate::chain::{Fault, tls};
 
 /// Anything a session can read from and write to.
@@ -110,7 +110,6 @@ pub(crate) async fn through_socks(
     host: &str,
     port: u16,
 ) -> Result<TcpStream, SocksFailure> {
-    const USER_PASS: u8 = 2;
     const CONNECT: u8 = 1;
     const DOMAIN: u8 = 3;
     let fail = SocksFailure::Proxy;
@@ -124,24 +123,26 @@ pub(crate) async fn through_socks(
         .map_err(|_| fail("the proxy does not answer"))?;
     let io = |_| fail("the proxy closed the connection");
 
-    let greeting: &[u8] = match credentials {
-        Some(_) => &[VERSION, 2, NO_AUTH, USER_PASS],
-        None => &[VERSION, 1, NO_AUTH],
+    // One method, the one meant: offered both, a proxy may choose to hear
+    // no credentials, and then nothing tells this use from the others. The
+    // client of the syncs always offers both, and Tor takes the credentials.
+    let method = match credentials {
+        Some(_) => USER_PASS,
+        None => NO_AUTH,
     };
-    socket.write_all(greeting).await.map_err(io)?;
+    socket.write_all(&[VERSION, 1, method]).await.map_err(io)?;
     let mut choice = [0u8; 2];
     socket.read_exact(&mut choice).await.map_err(io)?;
     match (choice, credentials) {
-        ([VERSION, NO_AUTH], _) => {}
+        ([VERSION, NO_AUTH], None) => {}
         ([VERSION, USER_PASS], Some((username, password))) => {
             if username.len() > 255 || password.len() > 255 {
                 return Err(fail("the proxy credentials do not fit a SOCKS request"));
             }
-            let mut auth = vec![1u8, username.len() as u8];
-            auth.extend_from_slice(username.as_bytes());
-            auth.push(password.len() as u8);
-            auth.extend_from_slice(password.as_bytes());
-            socket.write_all(&auth).await.map_err(io)?;
+            socket
+                .write_all(&socks::login(username, password))
+                .await
+                .map_err(io)?;
             let mut verdict = [0u8; 2];
             socket.read_exact(&mut verdict).await.map_err(io)?;
             if verdict[1] != 0 {
@@ -304,7 +305,6 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::chain::tor::socks;
 
     const ONION: &str = "gerfautexample000000000000000000000000000000000000000.onion";
     const BUDGET: Duration = Duration::from_secs(5);
@@ -363,9 +363,9 @@ mod tests {
         });
         let asked: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
         let (listener, address) = socks::bind().await.unwrap();
-        let credentials = socks::Credentials::new("user", "pass");
+        let password = socks::Password::new("pass");
         let seen = asked.clone();
-        tokio::spawn(socks::serve(listener, credentials, move |host, port| {
+        tokio::spawn(socks::serve(listener, password, move |_, host, port| {
             seen.lock().unwrap().push((host, port));
             async move { TcpStream::connect(upstream_address).await }
         }));
@@ -388,6 +388,26 @@ mod tests {
                 .is_err()
         );
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// With credentials to present, no other way in is offered: a proxy
+    /// that would rather not ask for them cannot leave them unheard.
+    #[tokio::test]
+    async fn credentials_are_the_only_method_offered_when_there_are_some() {
+        for (login, method) in [("user:pass@", USER_PASS), ("", NO_AUTH)] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let proxy = format!("{login}{}", listener.local_addr().unwrap());
+            let heard = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut greeting = Vec::new();
+                // The refusal ends the client, and with it the reading.
+                stream.read_buf(&mut greeting).await.unwrap();
+                stream.write_all(&[VERSION, 0xff]).await.unwrap();
+                greeting
+            });
+            assert!(through_socks(&proxy, ONION, 50001).await.is_err());
+            assert_eq!(heard.await.unwrap(), [VERSION, 1, method]);
+        }
     }
 
     #[tokio::test]

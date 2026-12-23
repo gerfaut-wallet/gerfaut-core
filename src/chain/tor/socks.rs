@@ -9,9 +9,10 @@
 //! Loopback is not private everywhere. On Android every app holding the
 //! INTERNET permission shares it, and a proxy that took anyone's
 //! `CONNECT` would carry anyone's traffic through this wallet's Tor
-//! client. So each process draws its own [`Credentials`], and a client
-//! that does not present them gets nothing, not even a refusal it can
-//! learn from.
+//! client. So each process draws its own [`Password`], and a client that
+//! does not present it gets nothing, not even a refusal it can learn from.
+//! The username is the client's to choose: it says which streams may share
+//! a circuit ([`super::uses`]), and is handed to the connect function.
 
 use std::fmt;
 use std::future::Future;
@@ -29,11 +30,11 @@ pub(crate) const VERSION: u8 = 5;
 /// with, never what this server accepts.
 pub(crate) const NO_AUTH: u8 = 0;
 /// The username/password method, RFC 1929.
-const USER_PASS: u8 = 2;
+pub(crate) const USER_PASS: u8 = 2;
 const NO_ACCEPTABLE_METHODS: u8 = 0xFF;
 /// The one version of the username/password subnegotiation.
-const AUTH_VERSION: u8 = 1;
-const AUTH_SUCCEEDED: u8 = 0;
+pub(crate) const AUTH_VERSION: u8 = 1;
+pub(crate) const AUTH_SUCCEEDED: u8 = 0;
 const AUTH_FAILED: u8 = 1;
 const CMD_CONNECT: u8 = 1;
 const ATYP_IPV4: u8 = 1;
@@ -59,58 +60,50 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// process, handed to the HTTP and Electrum clients in memory, and
 /// never written, shown or logged: the `Debug` form says nothing.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Credentials {
-    username: String,
-    password: String,
-}
+pub(crate) struct Password(String);
 
-/// Length of each credential, in characters. Alphanumeric, so they ride
-/// in a proxy URL without escaping; 32 of them is about 190 bits, well
-/// past what a neighbour on loopback could try.
-const CREDENTIAL_CHARS: usize = 32;
+/// Length of the password, in characters. Alphanumeric, so it rides in a
+/// proxy URL without escaping; 32 of them is about 190 bits, well past
+/// what a neighbour on loopback could try.
+const PASSWORD_CHARS: usize = 32;
 
-impl Credentials {
-    /// Fresh credentials from the process CSPRNG.
+impl Password {
+    /// A fresh password from the process CSPRNG.
     pub(crate) fn random() -> Self {
-        let mut rng = rand::rng();
-        Credentials {
-            username: Alphanumeric.sample_string(&mut rng, CREDENTIAL_CHARS),
-            password: Alphanumeric.sample_string(&mut rng, CREDENTIAL_CHARS),
-        }
+        Password(Alphanumeric.sample_string(&mut rand::rng(), PASSWORD_CHARS))
     }
 
-    /// Known credentials, for tests that play both sides.
+    /// A known password, for tests that play both sides.
     #[cfg(test)]
-    pub(crate) fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
-        Credentials {
-            username: username.into(),
-            password: password.into(),
-        }
+    pub(crate) fn new(password: impl Into<String>) -> Self {
+        Password(password.into())
     }
 
-    pub(crate) fn username(&self) -> &str {
-        &self.username
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 
-    pub(crate) fn password(&self) -> &str {
-        &self.password
-    }
-
-    /// Whether a client presented exactly these, compared in constant
-    /// time over both fields whatever their lengths.
-    fn accept(&self, username: &[u8], password: &[u8]) -> bool {
-        let same_username = username.len() == self.username.len()
-            && bool::from(username.ct_eq(self.username.as_bytes()));
-        let same_password = password.len() == self.password.len()
-            && bool::from(password.ct_eq(self.password.as_bytes()));
-        same_username & same_password
+    /// Whether a client presented exactly this one, compared in constant
+    /// time.
+    fn accept(&self, password: &[u8]) -> bool {
+        password.len() == self.0.len() && bool::from(password.ct_eq(self.0.as_bytes()))
     }
 }
 
-impl fmt::Debug for Credentials {
+impl fmt::Debug for Password {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Credentials(redacted)")
+        f.write_str("Password(redacted)")
     }
+}
+
+/// The RFC 1929 request for a username and a password, 255 bytes each at
+/// most.
+pub(crate) fn login(username: &str, password: &str) -> Vec<u8> {
+    let mut request = vec![AUTH_VERSION, username.len() as u8];
+    request.extend_from_slice(username.as_bytes());
+    request.push(password.len() as u8);
+    request.extend_from_slice(password.as_bytes());
+    request
 }
 
 /// Where a proxy listens and what it asks for.
@@ -118,7 +111,7 @@ impl fmt::Debug for Credentials {
 pub(crate) struct Access {
     /// `host:port`.
     pub address: String,
-    pub credentials: Credentials,
+    pub password: Password,
 }
 
 /// Listens on loopback, on a port the system picks: nothing to clash
@@ -130,25 +123,26 @@ pub(crate) async fn bind() -> io::Result<(TcpListener, SocketAddr)> {
 }
 
 /// Accepts connections for as long as the task lives, one session per
-/// connection. `credentials` are what every client must present;
-/// `connect` opens the upstream side of each `CONNECT`.
-pub(crate) async fn serve<C, F, U>(listener: TcpListener, credentials: Credentials, connect: C)
+/// connection. `password` is what every client must present; `connect`
+/// opens the upstream side of each `CONNECT`, given the username the
+/// client chose, the host and the port.
+pub(crate) async fn serve<C, F, U>(listener: TcpListener, password: Password, connect: C)
 where
-    C: Fn(String, u16) -> F + Clone + Send + 'static,
+    C: Fn(String, String, u16) -> F + Clone + Send + 'static,
     F: Future<Output = io::Result<U>> + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_within(listener, credentials, connect, HANDSHAKE_TIMEOUT).await
+    serve_within(listener, password, connect, HANDSHAKE_TIMEOUT).await
 }
 
 /// [`serve`] with the handshake budget given, so a test can shorten it.
 async fn serve_within<C, F, U>(
     listener: TcpListener,
-    credentials: Credentials,
+    password: Password,
     connect: C,
     handshake_timeout: Duration,
 ) where
-    C: Fn(String, u16) -> F + Clone + Send + 'static,
+    C: Fn(String, String, u16) -> F + Clone + Send + 'static,
     F: Future<Output = io::Result<U>> + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -163,19 +157,19 @@ async fn serve_within<C, F, U>(
             }
         };
         let connect = connect.clone();
-        let credentials = credentials.clone();
+        let password = password.clone();
         // A session's failure is the client's to notice: it got the
         // reply code, and the proxy has nothing to add.
         tokio::spawn(async move {
-            let _ = session(stream, &credentials, connect, handshake_timeout).await;
+            let _ = session(stream, &password, connect, handshake_timeout).await;
         });
     }
 }
 
-/// The handshake: method negotiation, the credentials, then the request
-/// down to its target. Every refusal is answered with the reply code
-/// the protocol has for it before the stream is dropped.
-async fn handshake<S>(stream: &mut S, credentials: &Credentials) -> io::Result<(String, u16)>
+/// The handshake: method negotiation, the username and the password, then
+/// the request down to its target. Every refusal is answered with the
+/// reply code the protocol has for it before the stream is dropped.
+async fn handshake<S>(stream: &mut S, expected: &Password) -> io::Result<(String, String, u16)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -212,12 +206,19 @@ where
     stream.read_exact(&mut password_len).await?;
     let mut password = vec![0u8; password_len[0] as usize];
     stream.read_exact(&mut password).await?;
-    if !credentials.accept(&username, &password) {
+    if !expected.accept(&password) {
         // The failure code, then the stream is dropped: RFC 1929
         // section 2 has the server close the connection.
         stream.write_all(&[AUTH_VERSION, AUTH_FAILED]).await?;
-        return Err(invalid("wrong proxy credentials"));
+        return Err(invalid("wrong proxy password"));
     }
+    let username = match String::from_utf8(username) {
+        Ok(username) => username,
+        Err(_) => {
+            stream.write_all(&[AUTH_VERSION, AUTH_FAILED]).await?;
+            return Err(invalid("the username is not text"));
+        }
+    };
     stream.write_all(&[AUTH_VERSION, AUTH_SUCCEEDED]).await?;
 
     let mut head = [0u8; 4];
@@ -263,33 +264,32 @@ where
         reply(stream, REPLY_COMMAND_NOT_SUPPORTED).await?;
         return Err(invalid("only CONNECT is supported"));
     }
-    Ok((host, port))
+    Ok((username, host, port))
 }
 
 /// One session: the handshake, given `handshake_timeout` to complete,
 /// then the upstream connection, the reply, and bytes both ways until
 /// either side closes. A client that runs out of time is dropped
-/// without a word, the way one with the wrong credentials is.
+/// without a word.
 pub(crate) async fn session<S, C, F, U>(
     mut stream: S,
-    credentials: &Credentials,
+    password: &Password,
     connect: C,
     handshake_timeout: Duration,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    C: FnOnce(String, u16) -> F,
+    C: FnOnce(String, String, u16) -> F,
     F: Future<Output = io::Result<U>>,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    let (host, port) = tokio::time::timeout(handshake_timeout, handshake(&mut stream, credentials))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the client did not finish its handshake in time",
-            )
-        })??;
+    let handshaken = tokio::time::timeout(handshake_timeout, handshake(&mut stream, password));
+    let (username, host, port) = handshaken.await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the client did not finish its handshake in time",
+        )
+    })??;
 
     // A client says nothing until the reply: what it sends meanwhile
     // is data sent ahead, kept for the upstream. One that hangs up
@@ -297,7 +297,7 @@ where
     // onion being built for no one.
     let mut ahead = [0u8; 512];
     let mut sent_ahead = 0;
-    let connecting = connect(host, port);
+    let connecting = connect(username, host, port);
     tokio::pin!(connecting);
     let connected = loop {
         // Full: the rest waits in the socket, behind what was kept.
@@ -371,38 +371,32 @@ mod tests {
         address
     }
 
-    /// The credentials every proxy under test expects.
-    fn credentials() -> Credentials {
-        Credentials::new("gerfaut-test-user", "gerfaut-test-pass")
+    /// The username the clients under test choose.
+    const USERNAME: &str = "gerfaut-test-user";
+
+    /// The password every proxy under test expects.
+    fn password() -> Password {
+        Password::new("gerfaut-test-pass")
     }
 
     /// The proxy under test, on loopback, with the connect function
     /// injected: the same accept loop the embedded client runs.
     async fn proxy<C, F, U>(connect: C) -> SocketAddr
     where
-        C: Fn(String, u16) -> F + Clone + Send + 'static,
+        C: Fn(String, String, u16) -> F + Clone + Send + 'static,
         F: Future<Output = io::Result<U>> + Send + 'static,
         U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (listener, address) = bind().await.unwrap();
-        tokio::spawn(serve(listener, credentials(), connect));
+        tokio::spawn(serve(listener, password(), connect));
         address
-    }
-
-    /// The RFC 1929 request for a username and a password.
-    fn auth_request(username: &str, password: &str) -> Vec<u8> {
-        let mut request = vec![AUTH_VERSION, username.len() as u8];
-        request.extend_from_slice(username.as_bytes());
-        request.push(password.len() as u8);
-        request.extend_from_slice(password.as_bytes());
-        request
     }
 
     /// A proxy that connects everything to an echo server and records
     /// what it was asked for.
     async fn echo_proxy(seen: Arc<Mutex<Vec<(String, u16)>>>) -> SocketAddr {
         let echo = echo_server().await;
-        proxy(move |host, port| {
+        proxy(move |_, host, port| {
             let seen = seen.clone();
             async move {
                 seen.lock().unwrap().push((host, port));
@@ -413,7 +407,7 @@ mod tests {
     }
 
     /// Connects, offers both methods the way `reqwest` does, and
-    /// presents the right credentials.
+    /// presents the right password.
     async fn greet(proxy: SocketAddr) -> TcpStream {
         let mut stream = TcpStream::connect(proxy).await.unwrap();
         stream
@@ -423,9 +417,8 @@ mod tests {
         let mut answer = [0u8; 2];
         stream.read_exact(&mut answer).await.unwrap();
         assert_eq!(answer, [VERSION, USER_PASS]);
-        let expected = credentials();
         stream
-            .write_all(&auth_request(expected.username(), expected.password()))
+            .write_all(&login(USERNAME, password().as_str()))
             .await
             .unwrap();
         stream.read_exact(&mut answer).await.unwrap();
@@ -545,24 +538,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_credentials_are_refused_and_the_stream_closed() {
+    async fn a_wrong_password_is_refused_and_the_stream_closed() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let proxy = echo_proxy(seen.clone()).await;
         for (username, password) in [
-            ("gerfaut-test-user", "not-the-password"),
-            ("someone-else", "gerfaut-test-pass"),
+            (USERNAME, "not-the-password"),
+            (USERNAME, ""),
             ("", ""),
-            ("gerfaut-test-user", "gerfaut-test-pass-and-more"),
+            (USERNAME, "gerfaut-test-pass-and-more"),
+            ("gerfaut-test-pass", USERNAME),
         ] {
             let mut stream = TcpStream::connect(proxy).await.unwrap();
             stream.write_all(&[VERSION, 1, USER_PASS]).await.unwrap();
             let mut answer = [0u8; 2];
             stream.read_exact(&mut answer).await.unwrap();
             assert_eq!(answer, [VERSION, USER_PASS]);
-            stream
-                .write_all(&auth_request(username, password))
-                .await
-                .unwrap();
+            stream.write_all(&login(username, password)).await.unwrap();
             stream.read_exact(&mut answer).await.unwrap();
             assert_eq!(
                 answer,
@@ -592,10 +583,11 @@ mod tests {
 
     /// `reqwest`, which the Esplora backend runs on, reads the
     /// credentials out of a `socks5h://user:pass@host:port` URL and
-    /// presents them: the whole path, greeting to relayed response.
+    /// presents them: the whole path, greeting to relayed response, the
+    /// username handed to the connect function as the client chose it.
     /// Without them the same client gets nowhere.
     #[tokio::test]
-    async fn reqwest_presents_the_credentials_from_the_proxy_url() {
+    async fn reqwest_presents_the_username_and_password_of_the_proxy_url() {
         // An upstream speaking just enough HTTP for one request.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let upstream = listener.local_addr().unwrap();
@@ -615,15 +607,17 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let proxy = {
             let seen = seen.clone();
-            proxy(move |host, port| {
+            proxy(move |username, host, port| {
                 let seen = seen.clone();
                 async move {
-                    seen.lock().unwrap().push((host, port));
+                    seen.lock().unwrap().push((username, host, port));
                     TcpStream::connect(upstream).await
                 }
             })
             .await
         };
+        // The client wants a TLS provider installed, even for plain HTTP.
+        let _ = crate::chain::tls::provider();
         let http = |proxy_url: String| {
             reqwest::Client::builder()
                 .proxy(reqwest::Proxy::all(proxy_url).unwrap())
@@ -632,11 +626,9 @@ mod tests {
                 .unwrap()
         };
 
-        let expected = credentials();
         let with_credentials = http(format!(
-            "socks5h://{}:{}@{proxy}",
-            expected.username(),
-            expected.password()
+            "socks5h://{USERNAME}:{}@{proxy}",
+            password().as_str()
         ));
         let body = with_credentials
             .get("http://gerfaut.onion/ping")
@@ -650,7 +642,7 @@ mod tests {
         // The name went through unresolved, to the port HTTP implies.
         assert_eq!(
             seen.lock().unwrap().as_slice(),
-            &[("gerfaut.onion".to_owned(), 80)]
+            &[(USERNAME.to_owned(), "gerfaut.onion".to_owned(), 80)]
         );
 
         let without = http(format!("socks5h://{proxy}"));
@@ -661,30 +653,28 @@ mod tests {
                 .await
                 .is_err()
         );
-        let wrong = http(format!("socks5h://{}:nope@{proxy}", expected.username()));
+        let wrong = http(format!("socks5h://{USERNAME}:nope@{proxy}"));
         assert!(wrong.get("http://gerfaut.onion/ping").send().await.is_err());
         assert_eq!(seen.lock().unwrap().len(), 1, "nothing else was connected");
     }
 
     #[test]
-    fn random_credentials_are_long_alphanumeric_and_never_shown() {
-        let a = Credentials::random();
-        let b = Credentials::random();
-        for text in [a.username(), a.password(), b.username(), b.password()] {
-            assert_eq!(text.len(), CREDENTIAL_CHARS);
+    fn a_random_password_is_long_alphanumeric_and_never_shown() {
+        let a = Password::random();
+        let b = Password::random();
+        for text in [a.as_str(), b.as_str()] {
+            assert_eq!(text.len(), PASSWORD_CHARS);
             assert!(text.chars().all(|c| c.is_ascii_alphanumeric()), "{text}");
         }
         assert_ne!(a, b);
-        assert_ne!(a.username(), a.password());
-        let shown = format!("{a:?}");
-        assert!(!shown.contains(a.username()) && !shown.contains(a.password()));
-        assert!(a.accept(a.username().as_bytes(), a.password().as_bytes()));
-        assert!(!a.accept(b.username().as_bytes(), a.password().as_bytes()));
+        assert!(!format!("{a:?}").contains(a.as_str()));
+        assert!(a.accept(a.as_str().as_bytes()));
+        assert!(!a.accept(b.as_str().as_bytes()));
     }
 
     #[tokio::test]
     async fn an_upstream_failure_becomes_its_reply_code() {
-        let refusing = proxy(|_host, _port| async {
+        let refusing = proxy(|_, _host, _port| async {
             Err::<TcpStream, _>(io::Error::from(io::ErrorKind::ConnectionRefused))
         })
         .await;
@@ -692,7 +682,7 @@ mod tests {
         let reply = request(&mut stream, CMD_CONNECT, &domain("down.onion"), 80).await;
         assert_eq!(reply[1], REPLY_CONNECTION_REFUSED);
 
-        let unreachable = proxy(|_host, _port| async {
+        let unreachable = proxy(|_, _host, _port| async {
             Err::<TcpStream, _>(io::Error::from(io::ErrorKind::HostUnreachable))
         })
         .await;
@@ -702,7 +692,7 @@ mod tests {
 
         // Anything Tor itself reports is a general failure.
         let failing =
-            proxy(|_host, _port| async { Err::<TcpStream, _>(io::Error::other("no circuit")) })
+            proxy(|_, _host, _port| async { Err::<TcpStream, _>(io::Error::other("no circuit")) })
                 .await;
         let mut stream = greet(failing).await;
         let reply = request(&mut stream, CMD_CONNECT, &domain("far.onion"), 80).await;
@@ -717,8 +707,8 @@ mod tests {
         let (listener, address) = bind().await.unwrap();
         tokio::spawn(serve_within(
             listener,
-            credentials(),
-            |_host: String, _port: u16| async {
+            password(),
+            |_: String, _host: String, _port: u16| async {
                 Err::<TcpStream, _>(io::Error::other("nothing to connect for"))
             },
             Duration::from_millis(200),
@@ -758,7 +748,7 @@ mod tests {
                 let _ = self.0.try_send(());
             }
         }
-        let proxy = proxy(move |_host: String, _port: u16| {
+        let proxy = proxy(move |_: String, _host: String, _port: u16| {
             let attempt = Attempt(dropped.clone());
             async move {
                 let _attempt = attempt;
@@ -786,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn data_sent_ahead_of_the_reply_reaches_the_upstream() {
         let echo = echo_server().await;
-        let proxy = proxy(move |_host: String, _port: u16| async move {
+        let proxy = proxy(move |_: String, _host: String, _port: u16| async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             TcpStream::connect(echo).await
         })
@@ -810,12 +800,13 @@ mod tests {
         // The session logic on its own, over an in-memory pipe.
         let (mut client, server) = tokio::io::duplex(256);
         let (mut upstream_end, upstream) = tokio::io::duplex(256);
-        let expected = credentials();
+        let expected = password();
         let session = tokio::spawn(async move {
             session(
                 server,
                 &expected,
-                move |host, port| async move {
+                move |username, host, port| async move {
+                    assert_eq!(username, USERNAME);
                     assert_eq!((host.as_str(), port), ("pipe.onion", 50001));
                     Ok::<_, io::Error>(upstream)
                 },
@@ -828,7 +819,7 @@ mod tests {
         client.read_exact(&mut answer).await.unwrap();
         assert_eq!(answer, [VERSION, USER_PASS]);
         client
-            .write_all(&auth_request("gerfaut-test-user", "gerfaut-test-pass"))
+            .write_all(&login("gerfaut-test-user", "gerfaut-test-pass"))
             .await
             .unwrap();
         client.read_exact(&mut answer).await.unwrap();

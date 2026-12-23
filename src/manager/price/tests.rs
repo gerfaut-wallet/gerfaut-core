@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::chain::BackendConfig;
-use crate::chain::tor::{TorMode, TorSettings, socks};
+use crate::chain::tor::{TorMode, TorSettings, TorUse, socks};
 use crate::error::CoreError;
 use crate::manager::tests::support::{closed_port, manager};
 use crate::network::Network;
@@ -121,7 +121,10 @@ async fn without_an_onion_backend_the_price_goes_straight() {
         .await
         .unwrap();
     assert!(!manager.uses_tor().await);
-    assert_eq!(manager.beside_syncs_proxy().await.unwrap(), None);
+    assert_eq!(
+        manager.beside_syncs_proxy(TorUse::Price).await.unwrap(),
+        None
+    );
 }
 
 /// Prices in `currency` from `source`: what a price follows.

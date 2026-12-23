@@ -95,7 +95,9 @@ pub(super) trait Isolate: Clone {
 /// The client each onion service is reached through, by host. A service
 /// starts on the client the routes were made with. A second attempt
 /// that connects puts its client in that place for that service alone;
-/// so does a new isolation, when neither attempt connected. The streams
+/// so does a new isolation, when neither attempt connected. Each use of
+/// Tor has routes of its own ([`super::uses::Circuits`]), so none of this
+/// brings two uses together. The streams
 /// to one service that wait on the same client share one second
 /// client, so that they build one new way to the service rather than
 /// one each. One entry per onion host the process reached: a few.

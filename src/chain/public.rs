@@ -640,7 +640,7 @@ mod tests {
         let proxy = crate::chain::tor::resolve(&settings, dir.path())
             .await
             .unwrap()
-            .proxy();
+            .proxy(crate::chain::tor::TorUse::BackendCheck);
         let mut silent = Vec::new();
         let mut busy = Vec::new();
         for network in Network::ALL {

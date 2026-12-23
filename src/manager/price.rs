@@ -1,6 +1,7 @@
 //! The fiat price, by the preferences and by the route the syncs take:
 //! see [`crate::price`].
 
+use crate::chain::tor::TorUse;
 use crate::error::{CoreError, CoreResult};
 use crate::now_secs;
 use crate::price::{
@@ -103,7 +104,7 @@ impl WalletManager {
             }
             books.endpoints.clone()
         };
-        let asked = match self.beside_syncs_proxy().await {
+        let asked = match self.beside_syncs_proxy(TorUse::Price).await {
             Ok(proxy) => price::fetch_price(source, currency, proxy.as_deref(), &endpoints).await,
             Err(CoreError::Tor(detail)) => Err(Failure {
                 kind: TroubleKind::Tor,
@@ -179,7 +180,7 @@ impl WalletManager {
                 books.keeper.latest(source, currency, now),
             )
         };
-        let proxy = self.beside_syncs_proxy().await?;
+        let proxy = self.beside_syncs_proxy(TorUse::Price).await?;
         match price::fetch_price_history(
             source,
             currency,
