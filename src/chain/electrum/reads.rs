@@ -217,8 +217,10 @@ pub(crate) async fn some_headers_from(
 }
 
 /// The headers of each of `reads`, a start and a count, asked together,
-/// by start. What a server sends short of the count is asked for again,
-/// and a read it refuses is left out.
+/// by start. What a server sends short of the count is asked for again.
+/// A read it refuses is left out, and so is one it has no more headers
+/// for: a server still catching up has none past its tip, which makes it
+/// late, not a liar.
 pub(crate) async fn headers_from(
     connection: &mut Connection,
     reads: &[(u32, u32)],
@@ -239,17 +241,13 @@ pub(crate) async fn headers_from(
         let Some(mut headers) = headers else {
             continue;
         };
-        let mut got = headers.len() as u32;
-        while got > 0 && got < *count {
+        while headers.len() < *count as usize {
+            let got = headers.len() as u32;
             let more = some_headers_from(connection, from + got, count - got).await;
-            let Some(more) = unless_refused(more)? else {
-                continue 'reads;
-            };
-            if more.is_empty() {
-                break;
+            match unless_refused(more)? {
+                Some(more) if !more.is_empty() => headers.extend(more),
+                _ => continue 'reads,
             }
-            headers.extend(more);
-            got = headers.len() as u32;
         }
         headers.truncate(*count as usize);
         read.insert(*from, headers);

@@ -325,6 +325,9 @@ pub(crate) struct ElectrumState {
     /// The most headers sent for one run, the protocol's own limit when
     /// `None`.
     pub headers_max: Option<u32>,
+    /// Headers `blockchain.block.headers` has none of: a run stops short
+    /// of them.
+    pub headers_missing: std::ops::Range<u32>,
     /// Whether a second parameter to `blockchain.block.header` is
     /// refused, as the electrs of romanz refuses one.
     pub one_param_header: bool,
@@ -738,6 +741,12 @@ impl FakeElectrum {
                 }
                 let count = count.min(state.headers_max.unwrap_or(2016));
                 let end = start.saturating_add(count).min(state.height + 1);
+                let missing = &state.headers_missing;
+                let end = if start < missing.end {
+                    end.min(missing.start.max(start))
+                } else {
+                    end
+                };
                 let hex: String = state
                     .headers_between(start, end)
                     .iter()

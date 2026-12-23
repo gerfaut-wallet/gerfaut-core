@@ -368,3 +368,23 @@ async fn a_run_and_the_latest_blocks_must_agree() {
         }
     }
 }
+
+/// A server still catching up has no header past its tip, short of the
+/// mark or of the whole run: it is late, not a liar, and the payment
+/// stays unconfirmed.
+#[tokio::test]
+async fn a_server_short_of_the_mark_is_late_and_no_liar() {
+    let _first = first_blocks().await;
+    for kind in KINDS {
+        for missing in [31..63, 1..63] {
+            forget_runs_below(FIRST_COUNT);
+            let server = early(&[1, 63]).await;
+            server.state.lock().unwrap().headers_missing = missing.clone();
+            assert_eq!(
+                confirmed(&server, kind).await.unwrap(),
+                [63],
+                "{kind:?}, {missing:?}"
+            );
+        }
+    }
+}

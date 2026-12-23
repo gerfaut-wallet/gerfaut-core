@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A sync of a watched address no longer joins a round of new transactions to the ones it held when the two do not meet, which happened when more than a round (1,000) had confirmed since the last sync. The transactions between them were missing and `load_more_history` could not reach them. The list now stops at the round's own cursor, with `truncated` set, and `load_more_history` reads on from there. It also starts again when a sync moves that cursor while it reads. A gap left by an earlier version stays until the wallet is added again.
 - Through Tor, mempool.space is asked for the price and its history at its onion service, and nowhere else. Its site leaves most exit relays without an answer, so the price failed most of the time. Without Tor, the request still goes to the site.
 - The built-in Tor client tries every connection a second time, on another circuit of the same use, as soon as the first attempt fails or after 15 seconds of silence. Before, only an onion service had a second attempt, after 30 seconds of silence, so an exit relay that did not answer failed the price or the update check.
+- Over Electrum, a server still catching up with the chain could be refused for a false proof, because it had no headers yet up to the block an old confirmation is checked against. The payment now stays unconfirmed until the server has them.
 
 ### Security
 
