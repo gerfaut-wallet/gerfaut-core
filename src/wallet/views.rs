@@ -5,6 +5,8 @@
 //! `receive_addresses` and `reveal_receive_address` reveal addresses, a
 //! change set the caller persists.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{Script, Txid};
 use bdk_wallet::chain::ChainPosition;
@@ -14,8 +16,8 @@ use crate::live::news::{Moves, Recheck, Seen};
 use crate::network::Network;
 use crate::wallet::policy::Coin;
 use crate::wallet::snapshot::{
-    AddressEntry, AddressList, AddressRow, BalanceSnapshot, Keychain, TxDetail, TxIo, TxStatus,
-    TxSummary, UtxoInfo,
+    AddressEntry, AddressList, AddressReuse, AddressRow, BalanceSnapshot, Keychain, TxDetail, TxIo,
+    TxStatus, TxSummary, UtxoInfo,
 };
 use crate::wallet::{AddressTx, AddressWatchState, tx_extras};
 
@@ -828,6 +830,16 @@ pub(crate) fn tx_detail(
         })
         .collect();
 
+    let reused = reused(wallet);
+    let reused_addresses: BTreeSet<String> = touched(wallet, &tx)
+        .filter(|script| {
+            wallet
+                .derivation_of_spk(script.clone())
+                .is_some_and(|address| reused.contains(&address))
+        })
+        .filter_map(|script| network.address_of(&script))
+        .collect();
+
     let (sent, received) = wallet.sent_and_received(&tx);
     let fee_sats = wallet.calculate_fee(&tx).ok().map(|f| f.to_sat());
     let vsize = tx.vsize() as u64;
@@ -847,11 +859,52 @@ pub(crate) fn tx_detail(
         vsize,
         fee_rate_sat_vb: fee_sats.map(|fee| fee as f64 / vsize as f64),
         extras: Some(extras),
+        reused_addresses: reused_addresses.into_iter().collect(),
     })
+}
+
+/// How many transactions paid each address of the wallet, by keychain
+/// and index. Only those the wallet counts: one replaced, dropped from
+/// the mempool or left behind by a reorganisation is not among its
+/// outputs. Several outputs of one transaction count once.
+fn payments(wallet: &bdk_wallet::Wallet) -> HashMap<(KeychainKind, u32), u32> {
+    let mut seen = HashSet::new();
+    let mut payments = HashMap::new();
+    for output in wallet.list_output() {
+        let address = (output.keychain, output.derivation_index);
+        if seen.insert((address, output.outpoint.txid)) {
+            *payments.entry(address).or_default() += 1;
+        }
+    }
+    payments
+}
+
+/// Transactions that pay an address before it counts as reused.
+const REUSED_FROM: u32 = 2;
+
+/// Whether the wallet has one address to give, used for every payment.
+fn has_one_address(wallet: &bdk_wallet::Wallet) -> bool {
+    !wallet
+        .public_descriptor(KeychainKind::External)
+        .has_wildcard()
+}
+
+/// The addresses at least two transactions paid ([`payments`]); none in
+/// a wallet that has no other to give.
+fn reused(wallet: &bdk_wallet::Wallet) -> BTreeSet<(KeychainKind, u32)> {
+    if has_one_address(wallet) {
+        return BTreeSet::new();
+    }
+    payments(wallet)
+        .into_iter()
+        .filter(|(_, count)| *count >= REUSED_FROM)
+        .map(|(address, _)| address)
+        .collect()
 }
 
 pub(crate) fn utxos(wallet: &bdk_wallet::Wallet, network: Network) -> Vec<UtxoInfo> {
     let tip = tip_height(wallet);
+    let reused = reused(wallet);
     let mut utxos: Vec<UtxoInfo> = wallet
         .list_unspent()
         .map(|output| {
@@ -868,6 +921,7 @@ pub(crate) fn utxos(wallet: &bdk_wallet::Wallet, network: Network) -> Vec<UtxoIn
                     KeychainKind::Internal => Keychain::Internal,
                 }),
                 derivation_index: Some(output.derivation_index),
+                reused: reused.contains(&(output.keychain, output.derivation_index)),
             }
         })
         .collect();
@@ -916,11 +970,13 @@ pub(crate) fn address_list(wallet: &bdk_wallet::Wallet) -> AddressList {
             .entry((output.keychain, output.derivation_index))
             .or_default() += output.txout.value.to_sat();
     }
+    let reused = reused(wallet);
     let row = |keychain: KeychainKind, index: u32| AddressRow {
         index,
         address: wallet.peek_address(keychain, index).address.to_string(),
         used: wallet.spk_index().is_used(keychain, index),
         balance_sats: balances.get(&(keychain, index)).copied().unwrap_or(0),
+        reused: reused.contains(&(keychain, index)),
     };
 
     let mut truncated = false;
@@ -950,10 +1006,40 @@ pub(crate) fn address_list(wallet: &bdk_wallet::Wallet) -> AddressList {
     {
         external.push(row(KeychainKind::External, external.len() as u32));
     }
+    let reuse = if has_one_address(wallet) {
+        AddressReuse::OneAddress {
+            payments: payments(wallet)
+                .get(&(KeychainKind::External, 0))
+                .copied()
+                .unwrap_or(0),
+            partial: false,
+        }
+    } else {
+        let of = |wanted: KeychainKind| {
+            reused
+                .iter()
+                .filter(move |(keychain, _)| *keychain == wanted)
+        };
+        let rows = |keychain: KeychainKind| -> Vec<AddressRow> {
+            of(keychain)
+                .take(ADDRESS_LIST_CAP)
+                .map(|(keychain, index)| row(*keychain, *index))
+                .collect()
+        };
+        AddressReuse::Addresses {
+            count: reused.len() as u32,
+            external: rows(KeychainKind::External),
+            internal: rows(KeychainKind::Internal),
+            truncated: [KeychainKind::External, KeychainKind::Internal]
+                .into_iter()
+                .any(|keychain| of(keychain).count() > ADDRESS_LIST_CAP),
+        }
+    };
     AddressList {
         external,
         internal,
         truncated,
+        reuse,
     }
 }
 
@@ -1176,7 +1262,32 @@ pub(crate) fn address_tx_detail(state: &AddressWatchState, txid: &str) -> CoreRe
             .filter(|_| tx.vsize > 0)
             .map(|fee| fee as f64 / tx.vsize as f64),
         extras: tx.extras.clone(),
+        reused_addresses: Vec::new(),
     })
+}
+
+/// The one address of a watched address, as the audit lists it, and how
+/// many of the transactions held paid it.
+pub(crate) fn single_address_list(state: Option<&AddressWatchState>, address: &str) -> AddressList {
+    let payments = state.map_or(0, |state| {
+        let paying = |tx: &&AddressTx| tx.outputs.iter().any(|output| output.is_mine);
+        state.txs.iter().filter(paying).count() as u32
+    });
+    AddressList {
+        external: vec![AddressRow {
+            index: 0,
+            address: address.to_owned(),
+            used: state.is_some_and(|state| !state.txs.is_empty()),
+            balance_sats: state.map_or(0, |state| address_balance(state).total),
+            reused: false,
+        }],
+        internal: Vec::new(),
+        truncated: false,
+        reuse: AddressReuse::OneAddress {
+            payments,
+            partial: state.is_some_and(|state| state.truncated),
+        },
+    }
 }
 
 pub(crate) fn address_utxos(state: &AddressWatchState, address: &str) -> Vec<UtxoInfo> {
@@ -1200,6 +1311,7 @@ pub(crate) fn address_utxos(state: &AddressWatchState, address: &str) -> Vec<Utx
                 status,
                 keychain: None,
                 derivation_index: None,
+                reused: false,
             }
         })
         .collect();
@@ -1373,6 +1485,278 @@ mod tests {
         let after = receive_addresses(&mut wallet, 3);
         assert_eq!((after[0].index, after[0].revealed), (1, true));
         assert!(after.iter().all(|e| e.address != shown[0].address));
+    }
+
+    fn new_wallet() -> bdk_wallet::Wallet {
+        bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
+            .network(bdk_wallet::bitcoin::Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap()
+    }
+
+    /// A transaction that spends a coin nobody has, `spends` in its id, to
+    /// one output for each of `to`.
+    fn payment_to(
+        wallet: &bdk_wallet::Wallet,
+        spends: u8,
+        to: &[(KeychainKind, u32)],
+    ) -> bdk_wallet::bitcoin::Transaction {
+        let scripts: Vec<String> = to
+            .iter()
+            .map(|(keychain, index)| {
+                wallet
+                    .peek_address(*keychain, *index)
+                    .script_pubkey()
+                    .to_hex_string()
+            })
+            .collect();
+        // The amounts differ from one payment to the next, or two of them
+        // that spend the same coin would be one transaction.
+        let outputs: Vec<(&str, u64)> = scripts
+            .iter()
+            .map(String::as_str)
+            .zip(10_000 + 10 * to.len() as u64..)
+            .collect();
+        crate::testkit::transaction(&[crate::testkit::nowhere(spends, 0)], &outputs)
+    }
+
+    /// The reused addresses a wallet counts, and those it lists.
+    fn reused_of(wallet: &bdk_wallet::Wallet) -> (u32, Vec<u32>, Vec<u32>) {
+        match address_list(wallet).reuse {
+            AddressReuse::Addresses {
+                count,
+                external,
+                internal,
+                ..
+            } => {
+                assert!(external.iter().chain(&internal).all(|row| row.reused));
+                let indexes = |rows: Vec<AddressRow>| rows.iter().map(|row| row.index).collect();
+                (count, indexes(external), indexes(internal))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Two transactions that pay the same address reuse it, still pending
+    /// or not, a change address too, and every view says so: the list, the
+    /// coins, the detail of each transaction that touches it.
+    #[test]
+    fn an_address_two_transactions_paid_is_reused() {
+        use KeychainKind::{External, Internal};
+        let mut wallet = new_wallet();
+        let first = payment_to(&wallet, 1, &[(External, 0), (External, 1), (Internal, 0)]);
+        let second = payment_to(&wallet, 2, &[(External, 0)]);
+        let third = payment_to(&wallet, 3, &[(Internal, 0)]);
+        wallet.apply_unconfirmed_txs([(first.clone(), 1)]);
+        assert_eq!(reused_of(&wallet), (0, vec![], vec![]));
+
+        wallet.apply_unconfirmed_txs([(second.clone(), 2), (third, 3)]);
+        assert_eq!(reused_of(&wallet), (2, vec![0], vec![0]));
+
+        let list = address_list(&wallet);
+        let marked: Vec<bool> = list.external.iter().map(|row| row.reused).collect();
+        assert_eq!(marked, [true, false, false]);
+
+        let coins = utxos(&wallet, Network::Signet);
+        for coin in &coins {
+            let once =
+                (coin.keychain, coin.derivation_index) == (Some(Keychain::External), Some(1));
+            assert_eq!(coin.reused, !once, "{coin:?}");
+        }
+        assert_eq!(coins.len(), 5);
+
+        let address = |keychain| wallet.peek_address(keychain, 0).address.to_string();
+        let detail = |tx: &bdk_wallet::bitcoin::Transaction| {
+            tx_detail(&wallet, Network::Signet, &tx.compute_txid().to_string())
+                .unwrap()
+                .reused_addresses
+        };
+        let mut both = vec![address(External), address(Internal)];
+        both.sort();
+        assert_eq!(detail(&first), both);
+        assert_eq!(detail(&second), [address(External)]);
+    }
+
+    /// The transaction that spends from a reused address shows it too.
+    #[test]
+    fn a_spend_from_a_reused_address_names_it() {
+        use bdk_wallet::bitcoin::OutPoint;
+        let mut wallet = new_wallet();
+        let to = [(KeychainKind::External, 0)];
+        let (first, second) = (payment_to(&wallet, 1, &to), payment_to(&wallet, 2, &to));
+        let spend = crate::testkit::transaction(
+            &[OutPoint::new(first.compute_txid(), 0)],
+            &[(&crate::testkit::script(9), 5_000)],
+        );
+        let txid = spend.compute_txid().to_string();
+        wallet.apply_unconfirmed_txs([(first, 1), (second, 2), (spend, 3)]);
+        let detail = tx_detail(&wallet, Network::Signet, &txid).unwrap();
+        assert_eq!(
+            detail.reused_addresses,
+            [wallet
+                .peek_address(KeychainKind::External, 0)
+                .address
+                .to_string()]
+        );
+    }
+
+    #[test]
+    fn two_outputs_of_one_transaction_reuse_nothing() {
+        let mut wallet = new_wallet();
+        let to = [(KeychainKind::External, 0); 2];
+        let payment = payment_to(&wallet, 1, &to);
+        wallet.apply_unconfirmed_txs([(payment, 1)]);
+        assert_eq!(utxos(&wallet, Network::Signet).len(), 2);
+        assert_eq!(reused_of(&wallet), (0, vec![], vec![]));
+    }
+
+    /// A payment and the one that replaced it are one payment.
+    #[test]
+    fn a_replaced_transaction_reuses_nothing() {
+        let mut wallet = new_wallet();
+        let address = (KeychainKind::External, 0);
+        let replaced = payment_to(&wallet, 1, &[address]);
+        let replacement = payment_to(&wallet, 1, &[address, (KeychainKind::External, 1)]);
+        assert_ne!(replaced.compute_txid(), replacement.compute_txid());
+        wallet.apply_unconfirmed_txs([(replaced, 1), (replacement, 2)]);
+        assert_eq!(reused_of(&wallet), (0, vec![], vec![]));
+    }
+
+    /// A payment dropped from the mempool no longer counts.
+    #[test]
+    fn an_evicted_transaction_reuses_nothing() {
+        let mut wallet = new_wallet();
+        let to = [(KeychainKind::External, 0)];
+        let (kept, dropped) = (payment_to(&wallet, 1, &to), payment_to(&wallet, 2, &to));
+        let gone = dropped.compute_txid();
+        wallet.apply_unconfirmed_txs([(kept, 1), (dropped, 1)]);
+        assert_eq!(reused_of(&wallet).0, 1);
+        wallet.apply_evicted_txs([(gone, 2)]);
+        assert_eq!(reused_of(&wallet), (0, vec![], vec![]));
+    }
+
+    /// Nor does one whose block a reorganisation replaced, once the new
+    /// block spends its coin elsewhere.
+    #[test]
+    fn a_transaction_a_reorganisation_replaced_reuses_nothing() {
+        use bdk_wallet::bitcoin::BlockHash;
+        use bdk_wallet::bitcoin::hashes::Hash;
+        use bdk_wallet::chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
+        let mut wallet = new_wallet();
+        let genesis = wallet.latest_checkpoint().block_id();
+        let block = |height: u32, n: u8| BlockId {
+            height,
+            hash: BlockHash::from_byte_array([n; 32]),
+        };
+        let mut mined = |spends: u8, index: u32, blocks: &[BlockId]| {
+            let payment = payment_to(&wallet, spends, &[(KeychainKind::External, index)]);
+            let anchor = ConfirmationBlockTime {
+                block_id: *blocks.last().unwrap(),
+                confirmation_time: 1_700_000_000,
+            };
+            let mut tx_update = TxUpdate::default();
+            tx_update.anchors.insert((anchor, payment.compute_txid()));
+            tx_update.txs.push(payment.into());
+            let chain = std::iter::once(genesis).chain(blocks.iter().copied());
+            wallet
+                .apply_update(bdk_wallet::Update {
+                    chain: Some(CheckPoint::from_block_ids(chain).unwrap()),
+                    tx_update,
+                    ..Default::default()
+                })
+                .unwrap();
+            reused_of(&wallet).0
+        };
+        assert_eq!(mined(1, 0, &[block(10, 1)]), 0);
+        assert_eq!(mined(2, 0, &[block(10, 1), block(11, 2)]), 1);
+        assert_eq!(mined(2, 1, &[block(10, 1), block(11, 3)]), 0);
+    }
+
+    /// The list stops at its cap, the count and the reused rows do not:
+    /// the filter finds an address far down a long wallet.
+    #[test]
+    fn a_reused_address_past_the_cap_is_counted_and_listed() {
+        let mut wallet = new_wallet();
+        let far = ADDRESS_LIST_CAP as u32 + 50;
+        let _ = wallet
+            .reveal_addresses_to(KeychainKind::External, far)
+            .count();
+        let to = [(KeychainKind::External, far)];
+        let payments = [payment_to(&wallet, 1, &to), payment_to(&wallet, 2, &to)];
+        wallet.apply_unconfirmed_txs(payments.map(|payment| (payment, 1)));
+        assert_eq!(address_list(&wallet).external.len(), ADDRESS_LIST_CAP);
+        assert_eq!(reused_of(&wallet), (1, vec![far], vec![]));
+    }
+
+    /// A descriptor with one address uses it for every payment, by
+    /// nature: nothing is marked, and the list says how many paid it.
+    #[test]
+    fn a_descriptor_with_one_address_marks_nothing() {
+        let fixed = |descriptor: &str, index: u32| {
+            let body = descriptor.split('#').next().unwrap();
+            body.replace("/*", &format!("/{index}"))
+        };
+        let mut wallet = bdk_wallet::Wallet::create(fixed(EXTERNAL, 0), fixed(INTERNAL, 0))
+            .network(bdk_wallet::bitcoin::Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap();
+        let to = [(KeychainKind::External, 0)];
+        let payments = [payment_to(&wallet, 1, &to), payment_to(&wallet, 2, &to)];
+        let txid = payments[0].compute_txid().to_string();
+        wallet.apply_unconfirmed_txs(payments.map(|payment| (payment, 1)));
+
+        let list = address_list(&wallet);
+        assert!(list.external.iter().all(|row| row.used && !row.reused));
+        assert_eq!(
+            list.reuse,
+            AddressReuse::OneAddress {
+                payments: 2,
+                partial: false
+            }
+        );
+        let coins = utxos(&wallet, Network::Signet);
+        assert_eq!(coins.len(), 2);
+        assert!(coins.iter().all(|coin| !coin.reused));
+        let detail = tx_detail(&wallet, Network::Signet, &txid).unwrap();
+        assert!(detail.reused_addresses.is_empty());
+    }
+
+    /// A watched address counts the transactions that paid it, not those
+    /// that only spent from it, among the ones held, and says when older
+    /// ones are left to load.
+    #[test]
+    fn a_watched_address_counts_its_payments_and_marks_nothing() {
+        let tx = |txid: &str, pays: bool| AddressTx {
+            txid: txid.to_owned(),
+            net_sats: 0,
+            fee_sats: None,
+            height: Some(10),
+            timestamp: None,
+            vsize: 100,
+            inputs: vec![],
+            outputs: vec![
+                TxIo {
+                    is_mine: pays,
+                    ..TxIo::default()
+                };
+                2
+            ],
+            extras: None,
+        };
+        let state = AddressWatchState {
+            txs: vec![tx("aa", true), tx("bb", false), tx("cc", true)],
+            truncated: true,
+            ..Default::default()
+        };
+        let list = single_address_list(Some(&state), crate::testkit::ADDRESS);
+        assert!(list.external[0].used && !list.external[0].reused);
+        assert_eq!(
+            list.reuse,
+            AddressReuse::OneAddress {
+                payments: 2,
+                partial: true
+            }
+        );
     }
 
     /// A payment is worth two words: when it shows up, and when a block

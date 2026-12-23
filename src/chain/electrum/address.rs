@@ -126,7 +126,8 @@ pub(crate) async fn fetch_history(
     history_in_rounds_of(target, address, network, from, proxy, CONFIRMED_PER_ROUND).await
 }
 
-async fn state_in_rounds_of(
+/// [`fetch_state`], with rounds of `per_round` confirmed transactions.
+pub(crate) async fn state_in_rounds_of(
     target: &Target,
     address: &str,
     network: Network,

@@ -127,6 +127,10 @@ pub struct TxDetail {
     /// synced by older versions.
     #[serde(default)]
     pub extras: Option<TxExtras>,
+    /// The wallet's own addresses among the inputs and outputs that are
+    /// reused: see [`AddressRow::reused`].
+    #[serde(default)]
+    pub reused_addresses: Vec<String>,
 }
 
 /// Which derivation chain an address or UTXO belongs to.
@@ -151,6 +155,10 @@ pub struct UtxoInfo {
     /// Derivation info; absent for single-address wallets.
     pub keychain: Option<Keychain>,
     pub derivation_index: Option<u32>,
+    /// Whether the address holding it is reused: see
+    /// [`AddressRow::reused`].
+    #[serde(default)]
+    pub reused: bool,
 }
 
 /// One row of the address audit list.
@@ -162,6 +170,52 @@ pub struct AddressRow {
     pub used: bool,
     /// Sum of the unspent outputs currently on this address.
     pub balance_sats: u64,
+    /// Whether at least two transactions paid this address, so that
+    /// whoever knows it can link them. Two outputs of one transaction
+    /// count once, one that was replaced or dropped does not count, and
+    /// one still pending does. A change address counts as any
+    /// other. Never set in a wallet with one address to give
+    /// ([`AddressReuse::OneAddress`]).
+    #[serde(default)]
+    pub reused: bool,
+}
+
+/// What a wallet says of the addresses several transactions paid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AddressReuse {
+    /// A wallet that can give a new address each time.
+    Addresses {
+        /// How many of its addresses are reused, on both keychains and
+        /// past the cap of the lists.
+        count: u32,
+        /// Those addresses, each list capped like the ones of
+        /// [`AddressList`]: the first of its keychain, in derivation
+        /// order, wherever they stand in it.
+        external: Vec<AddressRow>,
+        internal: Vec<AddressRow>,
+        /// True when a keychain had more of them than the cap.
+        truncated: bool,
+    },
+    /// A wallet with one address to give, a watched address or a
+    /// descriptor with no wildcard: every payment goes there by nature.
+    OneAddress {
+        /// How many transactions paid it, among those the wallet holds.
+        payments: u32,
+        /// Older transactions remain to be loaded, and are not counted.
+        partial: bool,
+    },
+}
+
+impl Default for AddressReuse {
+    fn default() -> Self {
+        Self::Addresses {
+            count: 0,
+            external: Vec::new(),
+            internal: Vec::new(),
+            truncated: false,
+        }
+    }
 }
 
 /// Revealed addresses of a wallet, by keychain, capped in size.
@@ -173,6 +227,9 @@ pub struct AddressList {
     pub internal: Vec<AddressRow>,
     /// True when a keychain had more rows than the cap.
     pub truncated: bool,
+    /// The reused addresses of the wallet.
+    #[serde(default)]
+    pub reuse: AddressReuse,
 }
 
 /// One receive address row.

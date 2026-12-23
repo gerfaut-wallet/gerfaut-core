@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `timelock_settings` and `set_timelock_settings` hold what near means (`threshold`, in days or blocks, 30 days by default), which paths count (`paths`), the marks, and the days at which a notification comes again (`reminders`). `set_wallet_timelock_alerts` gives one wallet a threshold and paths of its own, or leaves it out. They live in the vault, and a backup carries them. Builds up to 0.1.1 ignore them and still read the backup.
 - `timelock_notices` composes the notifications due, once for each coin at each limit, for a device that turned on `Preferences.notify_timelocks`. That choice stays on the device, out of backups. The text follows the rules of the transaction notices: no amount, and no name unless details are allowed. A wallet last synced more than two days ago says nothing.
 - `mute_timelock_alert` silences a wallet until its next reminder, its path opening, or another coin coming near, and `TimelockAlert.muted` says which.
+- Reused addresses: `AddressRow` and `UtxoInfo` carry `reused`, and `TxDetail` lists the wallet's own reused addresses in `reused_addresses`. An address is reused once two different transactions paid it, change included. Two outputs of one transaction count once, and a transaction that was replaced or dropped does not count. `AddressList` carries `reuse`: either `addresses`, with their `count` and the rows of each keychain (200 at most), even those past the cap of the list, or `one_address`, for a wallet with one address to give, with the number of `payments` and whether older history is left to load (`partial`). It is computed from what the wallet holds and written nowhere.
 
 ### Changed
 
@@ -32,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Over Electrum, a spend that version 0.1.0 kept as a payment received for its change is read again at the next sync, which corrects its amount. Version 0.1.1 stopped the wrong reading, but left the ones a wallet already held.
 - On a watched address with more transactions than one sync reads, after `load_more_history`, an older transaction left the list when the sync stopped in the middle of its block. The balance was right all along.
+- A sync of a watched address no longer joins a round of new transactions to the ones it held when the two do not meet, which happened when more than a round (1,000) had confirmed since the last sync. The transactions between them were missing and `load_more_history` could not reach them. The list now stops at the round's own cursor, with `truncated` set, and `load_more_history` reads on from there. It also starts again when a sync moves that cursor while it reads. A gap left by an earlier version stays until the wallet is added again.
 
 ### Security
 

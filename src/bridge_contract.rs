@@ -92,8 +92,8 @@ use crate::wallet::policy::{
     TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
 };
 use crate::wallet::snapshot::{
-    AddressEntry, AddressList, AddressRow, BalanceSnapshot, Keychain, NewTx, SyncReport,
-    TotalBalance, TxDetail, TxIo, TxStatus, TxSummary, UtxoInfo, WalletSnapshot,
+    AddressEntry, AddressList, AddressReuse, AddressRow, BalanceSnapshot, Keychain, NewTx,
+    SyncReport, TotalBalance, TxDetail, TxIo, TxStatus, TxSummary, UtxoInfo, WalletSnapshot,
 };
 use crate::wallet::tx_extras::{self, OpReturnData, op_return_of};
 use crate::watch::{
@@ -1246,8 +1246,14 @@ fn wallet() -> Vec<Fixture> {
                 address: address(keychain, index),
                 used: index < used,
                 balance_sats: if index == 0 { 1_000_000 } else { 0 },
+                reused: false,
             })
             .collect()
+    };
+
+    let reused_row = || AddressRow {
+        reused: true,
+        ..rows(CHANGE, 1, 1).remove(0)
     };
 
     let snapshot = WalletSnapshot {
@@ -1401,6 +1407,7 @@ fn wallet() -> Vec<Fixture> {
                         vsize: extras.vsize,
                         fee_rate_sat_vb: Some(340.0 / extras.vsize as f64),
                         extras: Some(extras),
+                        reused_addresses: vec![address(CHANGE, 0)],
                     },
                 ),
                 (
@@ -1412,6 +1419,7 @@ fn wallet() -> Vec<Fixture> {
                         vsize: 0,
                         fee_rate_sat_vb: None,
                         extras: None,
+                        reused_addresses: vec![],
                     },
                 ),
             ],
@@ -1434,6 +1442,7 @@ fn wallet() -> Vec<Fixture> {
                         confirmations: 6,
                         keychain: Some(Keychain::External),
                         derivation_index: Some(0),
+                        reused: false,
                     },
                 ),
                 (
@@ -1447,6 +1456,7 @@ fn wallet() -> Vec<Fixture> {
                         confirmations: 0,
                         keychain: Some(Keychain::Internal),
                         derivation_index: Some(0),
+                        reused: true,
                     },
                 ),
                 (
@@ -1463,6 +1473,7 @@ fn wallet() -> Vec<Fixture> {
                         confirmations: 101,
                         keychain: None,
                         derivation_index: None,
+                        reused: false,
                     },
                 ),
             ],
@@ -1503,6 +1514,29 @@ fn wallet() -> Vec<Fixture> {
                         address: address(RECEIVE, 1),
                         used: false,
                         balance_sats: 0,
+                        reused: false,
+                    },
+                ),
+                ("reused", reused_row()),
+            ],
+        ),
+        fixture(
+            "AddressReuse",
+            vec![
+                (
+                    "addresses",
+                    AddressReuse::Addresses {
+                        count: 1,
+                        external: vec![],
+                        internal: vec![reused_row()],
+                        truncated: false,
+                    },
+                ),
+                (
+                    "one_address",
+                    AddressReuse::OneAddress {
+                        payments: 12,
+                        partial: true,
                     },
                 ),
             ],
@@ -1513,8 +1547,14 @@ fn wallet() -> Vec<Fixture> {
                 "revealed",
                 AddressList {
                     external: rows(RECEIVE, 1, 2),
-                    internal: rows(CHANGE, 1, 1),
+                    internal: vec![reused_row()],
                     truncated: false,
+                    reuse: AddressReuse::Addresses {
+                        count: 1,
+                        external: vec![],
+                        internal: vec![reused_row()],
+                        truncated: false,
+                    },
                 },
             )],
         ),

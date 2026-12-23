@@ -1,0 +1,18 @@
+{
+  "addresses": {
+    "kind": "addresses",
+    "count": 1,
+    "external": [],
+    "internal": [
+      {
+        "index": 0,
+        "address": "tb1qgtw9wgs0gtszee9feyd4fs00wprftdqxkr6f8n",
+        "used": true,
+        "balance_sats": 1000000,
+        "reused": true
+      }
+    ],
+    "truncated": false
+  },
+  "one_address": {"kind": "one_address", "payments": 12, "partial": true}
+}
