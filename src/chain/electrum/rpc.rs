@@ -25,10 +25,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 
 use super::{
-    CLIENT_NAME, MAX_LINE, MAX_READ, PROTOCOL, TIMEOUT, TOR_TIMEOUT, Target, parse, too_long, words,
+    CLIENT_NAME, MAX_LINE, MAX_READ, PROTOCOL, TIMEOUT, TOR_TIMEOUT, Target, parse, too_long,
 };
-use crate::chain::Fault;
 use crate::chain::net::{self, BoxStream, LineReader, LineTooLong};
+use crate::chain::{Fault, server_words};
 
 /// Requests awaiting their answer at any time. ElectrumX, from 1.18 on,
 /// holds small answers back until a kilobyte of them waits or a second
@@ -53,8 +53,8 @@ const ERROR_MAX: usize = 64 << 10;
 /// Why a call came back without its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallError {
-    /// The server answered with an error: its words, kept short, and
-    /// whether it turned the request down for want of memory
+    /// The server answered with an error: its words as it sent them, to
+    /// show only as [`server_words`] leaves them, and whether it turned the request down for want of memory
     /// ([`super::out_of_budget`]), which is an outage of the server
     /// whatever was asked.
     Refused { words: String, busy: bool },
@@ -89,7 +89,7 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::Refused { words, .. } => {
-                write!(f, "the server refused the request: {words}")
+                write!(f, "the server refused the request: {}", server_words(words))
             }
             CallError::TooLong => f.write_str(&too_long(MAX_LINE)),
             CallError::Failed(fault) => write!(f, "{fault}"),
@@ -110,6 +110,14 @@ impl From<CallError> for Fault {
             CallError::Failed(fault) => fault.clone(),
         }
     }
+}
+
+/// The message of a JSON-RPC error, or the error itself without one.
+pub(super) fn message(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .map_or_else(|| error.to_string(), str::to_owned)
 }
 
 /// One request as it goes on the wire, its parameters borrowed: a batch
@@ -352,7 +360,7 @@ impl Connection {
                 let error: Value = serde_json::from_str(error.get()).unwrap_or(Value::Null);
                 if !error.is_null() {
                     let refused = CallError::Refused {
-                        words: words(&error),
+                        words: message(&error),
                         busy: super::out_of_budget(&error),
                     };
                     return Ok((id, Err(refused)));

@@ -18,19 +18,26 @@
 //! host. What the client reads goes through [`Guarded`], which cuts off
 //! a line longer than [`MAX_LINE`].
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
 use bdk_wallet::bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 use electrum_client::raw_client::RawClient;
 use electrum_client::socks::Socks5Stream;
 use electrum_client::{self, ElectrumApi, Param};
+use serde::Deserialize;
+use serde_json::json;
 
+use self::reads::Entry;
+use self::rpc::{CallError, Connection};
 use super::tls::{self, ConnectError, Verdict};
-use super::{Failure, Fault};
+use super::{Failure, Fault, within};
+use crate::network::Network;
 
 pub(crate) mod address;
 pub(crate) mod check;
@@ -347,7 +354,7 @@ pub(crate) fn too_long(limit: usize) -> String {
 }
 
 /// A connected client.
-pub(crate) type Connection = RawClient<Guarded>;
+pub(crate) type Blocking = RawClient<Guarded>;
 
 /// Whether this server is a hidden service: by the URL parser, and by
 /// the host [`parse`] reads out of the address, which is the name a
@@ -366,7 +373,7 @@ fn connect(
     target: &Target,
     proxy: Option<&str>,
     cancel: &Arc<Cancel>,
-) -> Result<Connection, ConnectError> {
+) -> Result<Blocking, ConnectError> {
     let (tls_wanted, host, port) = parse(&target.url).map_err(ConnectError::Io)?;
     let timeout = timeout_for(target);
 
@@ -424,7 +431,7 @@ fn connect(
 
 /// `server.version` is the first call an Electrum server expects, and
 /// the one that fixes the protocol version.
-fn negotiate(raw: &Connection, timeout: Duration) -> Result<(), ConnectError> {
+fn negotiate(raw: &Blocking, timeout: Duration) -> Result<(), ConnectError> {
     raw.raw_call(
         "server.version",
         vec![
@@ -444,7 +451,7 @@ async fn run<T: Send + 'static>(
     target: &Target,
     proxy: Option<&str>,
     deadline: Duration,
-    operation: impl FnOnce(&Connection) -> Result<T, Fault> + Send + 'static,
+    operation: impl FnOnce(&Blocking) -> Result<T, Fault> + Send + 'static,
 ) -> Result<T, Fault> {
     let cancel = Arc::new(Cancel::default());
     let _abort = AbortOnDrop(cancel.clone());
@@ -684,28 +691,30 @@ pub(crate) fn raised(fault: Fault) -> electrum_client::Error {
 /// The message of a JSON-RPC error, as a screen may show it: see
 /// [`crate::chain::server_words`].
 pub(crate) fn words(error: &serde_json::Value) -> String {
-    let message = error
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| error.to_string(), str::to_owned);
-    crate::chain::server_words(&message)
+    crate::chain::server_words(&rpc::message(error))
 }
 
 // --- broadcast ------------------------------------------------------------
 
 /// Hands a transaction to the server, and returns the txid it answers
-/// with. A server short of memory is asked again once ([`patiently`]).
+/// with. A server short of memory is asked again once.
 pub(crate) async fn broadcast(
     target: &Target,
     tx: &Transaction,
     proxy: Option<&str>,
 ) -> Result<Txid, Failure> {
-    let tx = tx.clone();
-    let timeout = timeout_for(target);
-    on_one(target, proxy, move |client| {
-        patiently(|| client.transaction_broadcast(&tx)).map_err(|e| sent_failure(&e, timeout))
+    let hex = serialize_hex(tx);
+    let sent = within(call_deadline(target), async {
+        let mut connection = Connection::open(target, proxy).await?;
+        Ok(connection
+            .call("blockchain.transaction.broadcast", json!([hex]))
+            .await)
     })
-    .await
+    .await;
+    match sent {
+        Ok(answer) => answer.map_err(sent_failure),
+        Err(fault) => Err(Failure::Transport(fault)),
+    }
 }
 
 /// A broadcast that failed, as [`Failure`] reads it: a refusal only when
@@ -713,46 +722,12 @@ pub(crate) async fn broadcast(
 /// software gives it ([`crate::chain::node_verdict`]); anything else, a
 /// server short of memory, "excessive resource usage", a daemon it cannot
 /// reach, an answer that is not the protocol, is the way there failing.
-fn sent_failure(error: &electrum_client::Error, timeout: Duration) -> Failure {
-    match error {
-        electrum_client::Error::AllAttemptsErrored(errors) => match errors.last() {
-            Some(inner) => sent_failure(inner, timeout),
-            None => failure(error, timeout),
-        },
-        electrum_client::Error::Protocol(value) if !out_of_budget(value) => {
-            let message = value
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .map_or_else(|| value.to_string(), str::to_owned);
-            match crate::chain::node_verdict(&message) {
-                Some(words) => Failure::Refused(words),
-                None => failure(error, timeout),
-            }
-        }
-        _ => failure(error, timeout),
-    }
-}
-
-/// `operation`, its own failures as it says them, and the connection's
-/// as failures of the way there.
-async fn on_one<T: Send + 'static>(
-    target: &Target,
-    proxy: Option<&str>,
-    operation: impl FnOnce(&Connection) -> Result<T, Failure> + Send + 'static,
-) -> Result<T, Failure> {
-    run(target, proxy, call_deadline(target), move |client| {
-        Ok(operation(client))
-    })
-    .await
-    .unwrap_or_else(|fault| Err(Failure::Transport(fault)))
-}
-
-/// A failed call that is no broadcast, a lookup or the tip, as the
-/// endpoints of a transaction to send read it: nothing such a call gets
-/// back is the node's verdict on a transaction, so whatever fails is the
-/// way there failing, and the next endpoint may be asked.
-fn failure(error: &electrum_client::Error, timeout: Duration) -> Failure {
-    Failure::Transport(describe(error, timeout))
+fn sent_failure(error: CallError) -> Failure {
+    let verdict = match &error {
+        CallError::Refused { words, busy: false } => crate::chain::node_verdict(words),
+        _ => None,
+    };
+    verdict.map_or_else(|| Failure::Transport(error.into()), Failure::Refused)
 }
 
 /// Whether an error says the server has no such transaction, in the
@@ -760,41 +735,48 @@ fn failure(error: &electrum_client::Error, timeout: Duration) -> Failure {
 /// on the node's "No such mempool or blockchain transaction", the electrs
 /// of Blockstream and mempool.space say "missing transaction" or "not
 /// found". Any other refusal is not that.
-fn no_such_transaction(error: &electrum_client::Error) -> bool {
-    match error {
-        electrum_client::Error::AllAttemptsErrored(errors) => {
-            errors.last().is_some_and(no_such_transaction)
-        }
-        electrum_client::Error::Protocol(value) => {
-            let words = words(value).to_ascii_lowercase();
-            [
-                "no such mempool or blockchain transaction",
-                "missing transaction",
-                "not found",
-            ]
-            .iter()
-            .any(|phrase| words.contains(phrase))
-        }
-        _ => false,
-    }
+fn no_such_transaction(error: &CallError) -> bool {
+    let CallError::Refused { words, .. } = error else {
+        return false;
+    };
+    let words = words.to_ascii_lowercase();
+    [
+        "no such mempool or blockchain transaction",
+        "missing transaction",
+        "not found",
+    ]
+    .iter()
+    .any(|phrase| words.contains(phrase))
 }
 
 /// The transaction `txid` as the server holds it, `None` when it says it
-/// has no such transaction.
+/// has no such transaction: the caller checks what it hashes to.
+/// Whatever fails is the way there failing, and the next endpoint may be
+/// asked: nothing a lookup gets back is the node's verdict on a
+/// transaction.
 pub(crate) async fn fetch_tx(
     target: &Target,
     txid: Txid,
     proxy: Option<&str>,
 ) -> Result<Option<Transaction>, Failure> {
-    let timeout = timeout_for(target);
-    on_one(target, proxy, move |client| {
-        match patiently(|| client.transaction_get(&txid)) {
-            Ok(tx) => Ok(Some(tx)),
-            Err(error) if no_such_transaction(&error) => Ok(None),
-            Err(error) => Err(failure(&error, timeout)),
-        }
+    within(call_deadline(target), async {
+        let mut connection = Connection::open(target, proxy).await?;
+        tx_on(&mut connection, txid).await
     })
     .await
+    .map_err(Failure::Transport)
+}
+
+/// The same, on a connection already open.
+async fn tx_on(connection: &mut Connection, txid: Txid) -> Result<Option<Transaction>, Fault> {
+    let hex: Result<String, _> = connection
+        .call("blockchain.transaction.get", json!([txid]))
+        .await;
+    match hex {
+        Ok(hex) => Ok(Some(reads::decoded(&hex)?)),
+        Err(error) if no_such_transaction(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Transactions of a script's history read, at most, to find the one
@@ -819,40 +801,34 @@ pub(crate) async fn fetch_prevouts(
     outpoints: Vec<OutPoint>,
     proxy: Option<&str>,
 ) -> (Vec<crate::chain::PrevoutFacts>, Option<Failure>) {
-    let timeout = timeout_for(target);
     // A few calls a coin, each a round trip, and a wait when the server
     // is short of memory: room for a large consolidation.
     let deadline = call_deadline(target).saturating_mul(1 + outpoints.len() as u32 / 8);
-    let answered = run(target, proxy, deadline, move |client| {
-        let mut facts = Vec::with_capacity(outpoints.len());
+    let mut facts = Vec::with_capacity(outpoints.len());
+    let read = within(deadline, async {
+        let mut connection = Connection::open(target, proxy).await?;
         for outpoint in outpoints {
-            match prevout_on(client, outpoint, timeout) {
-                Ok(fact) => facts.push(fact),
-                Err(failure) => return Ok((facts, Some(failure))),
-            }
+            facts.push(prevout_on(&mut connection, outpoint).await?);
         }
-        Ok((facts, None))
+        Ok(())
     })
     .await;
-    answered.unwrap_or_else(|fault| (Vec::new(), Some(Failure::Transport(fault))))
+    (facts, read.err().map(Failure::Transport))
 }
 
-/// One coin, on a connection already open: see [`fetch_prevouts`].
-fn prevout_on(
-    client: &Connection,
+/// One coin, on a connection already open: see [`fetch_prevouts`]. Only
+/// a server that says it has no such transaction says the coin is
+/// unknown; anything else that fails is the way there failing.
+async fn prevout_on(
+    connection: &mut Connection,
     outpoint: OutPoint,
-    timeout: Duration,
-) -> Result<crate::chain::PrevoutFacts, Failure> {
-    // Only a server that says it has no such transaction says the coin
-    // is unknown; anything else that fails is the way there failing, and
-    // one short of memory is asked again first.
-    let txout = match patiently(|| client.transaction_get(&outpoint.txid)) {
-        Ok(tx) => crate::chain::output_at(&tx, outpoint).map_err(Failure::Transport)?,
-        Err(error) if no_such_transaction(&error) => None,
-        Err(error) => return Err(failure(&error, timeout)),
+) -> Result<crate::chain::PrevoutFacts, Fault> {
+    let txout = match tx_on(connection, outpoint.txid).await? {
+        Some(tx) => crate::chain::output_at(&tx, outpoint)?,
+        None => None,
     };
     let (spent, spent_by) = match &txout {
-        Some(txout) => spent_status(client, outpoint, &txout.script_pubkey),
+        Some(txout) => spent_status(connection, outpoint, &txout.script_pubkey).await,
         None => (None, None),
     };
     Ok(crate::chain::PrevoutFacts {
@@ -866,21 +842,33 @@ fn prevout_on(
 /// Anything the server refuses or fails to say leaves the question open:
 /// the coin is then neither spent nor unspent, and nothing holds the
 /// broadcast back.
-fn spent_status(
-    client: &Connection,
+async fn spent_status(
+    connection: &mut Connection,
     outpoint: OutPoint,
     script: &bdk_wallet::bitcoin::Script,
 ) -> (Option<bool>, Option<crate::broadcast::SpentBy>) {
-    let Ok(coins) = patiently(|| client.script_list_unspent(script)) else {
+    #[derive(Deserialize)]
+    struct Coin {
+        tx_hash: Txid,
+        tx_pos: u32,
+    }
+    let hash = json!([status::scripthash(script)]);
+    let coins: Result<Vec<Coin>, _> = connection
+        .call("blockchain.scripthash.listunspent", hash.clone())
+        .await;
+    let Ok(coins) = coins else {
         return (None, None);
     };
     if coins
         .iter()
-        .any(|coin| coin.tx_hash == outpoint.txid && coin.tx_pos == outpoint.vout as usize)
+        .any(|coin| OutPoint::new(coin.tx_hash, coin.tx_pos) == outpoint)
     {
         return (Some(false), None);
     }
-    let Ok(history) = patiently(|| client.script_get_history(script)) else {
+    let history: Result<Vec<Entry>, _> = connection
+        .call("blockchain.scripthash.get_history", hash)
+        .await;
+    let Ok(history) = history else {
         return (None, None);
     };
     // Only what came at the coin's height or after can spend it: in the
@@ -904,9 +892,8 @@ fn spent_status(
         .map(|entry| (entry.tx_hash, entry.height))
         .collect();
     let read = candidates.len().min(SPENDER_LOOKUPS);
-    let Ok(txs) =
-        patiently(|| client.batch_transaction_get(candidates[..read].iter().map(|(txid, _)| txid)))
-    else {
+    let txids: Vec<Txid> = candidates[..read].iter().map(|(txid, _)| *txid).collect();
+    let Ok(txs) = reads::fetch_txs(connection, &txids).await else {
         return (None, None);
     };
     for (tx, (txid, height)) in txs.iter().zip(&candidates) {
@@ -934,37 +921,18 @@ fn spent_status(
 }
 
 /// The height of the server's tip, proven as a sync's is
-/// ([`proven_tip`]).
+/// ([`reads::proven_tip`]).
 pub(crate) async fn tip_height(
     target: &Target,
-    network: crate::network::Network,
+    network: Network,
     proxy: Option<&str>,
 ) -> Result<u32, Failure> {
-    let fail = failed(target);
-    run(target, proxy, call_deadline(target), move |client| {
-        proven_tip(client, network, &fail)
+    within(call_deadline(target), async {
+        let mut connection = Connection::open(target, proxy).await?;
+        reads::proven_tip(&mut connection, network).await
     })
     .await
     .map_err(Failure::Transport)
-}
-
-/// The server's tip, refused past any height a chain of `network` can
-/// have reached and in a header without the work of its height
-/// ([`crate::chain::checked_tip`]), its height proven by its coinbase
-/// ([`sync::prove_height`]). Without the last, a server served a real
-/// recent block at whatever height it liked.
-fn proven_tip(
-    client: &Connection,
-    network: crate::network::Network,
-    fail: &impl Fn(electrum_client::Error) -> Fault,
-) -> Result<u32, Fault> {
-    let announced = patiently(|| client.block_headers_subscribe()).map_err(fail)?;
-    let height =
-        u32::try_from(announced.height).map_err(|_| Fault::other(crate::chain::IMPOSSIBLE_TIP))?;
-    let tip = crate::chain::checked_tip(network, height, &announced.header)?;
-    let proof = sync::prove_height(client, network, tip, &announced.header).map_err(fail)?;
-    crate::chain::proof::height::tip_proven(proof)?;
-    Ok(tip)
 }
 
 /// Where a transaction stands, read off the history of one of its
@@ -979,90 +947,60 @@ fn proven_tip(
 /// the transaction waiting.
 pub(crate) async fn tx_standing(
     target: &Target,
-    network: crate::network::Network,
+    network: Network,
     txid: Txid,
     scripts: Vec<ScriptBuf>,
     proxy: Option<&str>,
 ) -> Result<(bool, Option<u32>, u32), Fault> {
-    let fail = failed(target);
-    run(target, proxy, call_deadline(target), move |client| {
-        let tip = proven_tip(client, network, &fail)?;
+    within(call_deadline(target), async {
+        let mut connection = Connection::open(target, proxy).await?;
+        let tip = reads::proven_tip(&mut connection, network).await?;
         let mut refused = None;
         for script in &scripts {
-            // A server short of memory is asked again first: the next
-            // script is for one that refuses this script's history.
-            let history = match patiently(|| client.script_get_history(script)) {
-                Ok(history) => history,
-                Err(error @ electrum_client::Error::Protocol(_)) => {
+            let hash = json!([status::scripthash(script)]);
+            let history: Result<Vec<Entry>, _> = connection
+                .call("blockchain.scripthash.get_history", hash)
+                .await;
+            let history = match history {
+                Err(error @ CallError::Refused { .. }) => {
                     refused = Some(error);
                     continue;
                 }
-                Err(error) => return Err(fail(error)),
+                history => history?,
             };
-            let entry = history.iter().find(|entry| entry.tx_hash == txid);
-            return Ok(match entry {
-                None => (false, None, tip),
-                Some(entry) if entry.height > 0 => {
-                    let height = entry.height as u32;
-                    let proven = proven_on(client, network, txid, height, tip, &fail)?;
-                    (true, proven.then_some(height), tip)
-                }
-                Some(_) => (true, None, tip),
-            });
+            let Some(entry) = history.iter().find(|entry| entry.tx_hash == txid) else {
+                return Ok((false, None, tip));
+            };
+            let height = u32::try_from(entry.height).unwrap_or_default();
+            let proven =
+                height > 0 && proven_on(&mut connection, network, txid, height, tip).await?;
+            return Ok((true, proven.then_some(height), tip));
         }
-        Err(refused.map_or_else(|| Fault::other("the transaction creates nothing"), fail))
+        Err(refused.map_or_else(
+            || Fault::other("the transaction creates nothing"),
+            Fault::from,
+        ))
     })
     .await
 }
 
 /// Whether the server proves that `txid` confirmed at `height`, its tip
-/// at `tip`: see [`crate::chain::proof::check_confirmation`]. `false`
-/// when it is unsure, a block come in since or no branch to be had; an
-/// error, the server's false proof.
-fn proven_on(
-    client: &Connection,
-    network: crate::network::Network,
+/// at `tip` ([`reads::prove`]). `false` when it is unsure, a block come
+/// in since or no branch to be had; an error, the server's false proof.
+async fn proven_on(
+    connection: &mut Connection,
+    network: Network,
     txid: Txid,
     height: u32,
     tip: u32,
-    fail: &impl Fn(electrum_client::Error) -> Fault,
 ) -> Result<bool, Fault> {
-    use crate::chain::proof::{Proof, above_the_tip, check_confirmation, mark_for, recheck};
-    match above_the_tip(height, tip) {
-        Some(Proof::False) => return Err(Fault::false_proof()),
-        Some(_) => return Ok(false),
-        None => {}
-    }
-    let Ok(branch) = patiently(|| client.transaction_get_merkle(&txid, height as usize)) else {
+    let claimed = [(txid, height)];
+    if height > reads::tip_above(connection, network, tip, &claimed).await? {
         return Ok(false);
-    };
-    let mut headers =
-        sync::headers_at(client, network, [height], &Default::default()).map_err(fail)?;
-    let Some(header) = headers.remove(&height) else {
-        return Ok(false);
-    };
-    let marked = mark_for(network, height).is_some();
-    let proof = match check_confirmation(network, height, &header, txid, &branch) {
-        // No block under a mark is ever replaced.
-        Proof::Elsewhere if marked => Proof::False,
-        Proof::Elsewhere => {
-            let again = patiently(|| client.block_header(height as usize)).map_err(fail)?;
-            recheck(network, height, &header, &again, txid, &branch)
-        }
-        verdict => verdict,
-    };
-    let proof = match proof {
-        // Past the marks, the block's height is its coinbase's.
-        Proof::Holds if !marked => {
-            sync::prove_height(client, network, height, &header).map_err(fail)?
-        }
-        verdict => verdict,
-    };
-    match proof {
-        Proof::Holds => Ok(true),
-        Proof::Unsure => Ok(false),
-        Proof::False | Proof::Elsewhere => Err(Fault::false_proof()),
     }
+    let headers = reads::headers_at(connection, network, vec![height], &HashMap::new()).await?;
+    let proven = reads::prove(connection, network, &claimed, &headers).await?;
+    Ok(!proven.is_empty())
 }
 
 #[cfg(test)]
@@ -2272,6 +2210,14 @@ mod tests {
         assert_eq!(certificate_key("[2001:db8::1]:50002"), "2001:db8::1:50002");
     }
 
+    /// What a call fails with when the server answers with this error.
+    fn answered(code: i64, message: &str) -> CallError {
+        CallError::Refused {
+            words: message.to_owned(),
+            busy: out_of_budget(&json!({ "code": code, "message": message })),
+        }
+    }
+
     /// What an Electrum server answers a broadcast with is a refusal only
     /// when it is the node's verdict, in the forms of ElectrumX, Fulcrum,
     /// both electrs of Blockstream and mempool.space, and electrs; a
@@ -2280,8 +2226,6 @@ mod tests {
     /// connection that fails, is the way there failing.
     #[test]
     fn a_refusal_is_told_from_a_failure_of_the_way_there() {
-        use electrum_client::Error;
-        use serde_json::json;
         for (code, message, words) in [
             (
                 1,
@@ -2304,9 +2248,9 @@ mod tests {
                 "Transaction outputs already in utxo set",
             ),
         ] {
-            let refused = Error::Protocol(json!({ "code": code, "message": message }));
+            let refused = answered(code, message);
             assert_eq!(
-                sent_failure(&refused, TIMEOUT),
+                sent_failure(refused),
                 Failure::Refused(words.to_owned()),
                 "{message}"
             );
@@ -2321,19 +2265,15 @@ mod tests {
             (2, "Daemon is unavailable: connection refused"),
             (1, "failed to broadcast transaction: connection refused"),
         ] {
-            let error = Error::Protocol(json!({ "code": code, "message": message }));
             assert!(
-                matches!(sent_failure(&error, TIMEOUT), Failure::Transport(_)),
+                matches!(sent_failure(answered(code, message)), Failure::Transport(_)),
                 "{message}"
             );
         }
-        let cut = Error::AllAttemptsErrored(vec![Error::IOError(std::io::Error::from(
-            std::io::ErrorKind::ConnectionReset,
-        ))]);
-        assert!(matches!(sent_failure(&cut, TIMEOUT), Failure::Transport(_)));
-        let garbled = Error::InvalidResponse(json!("not a txid"));
+        let cut = CallError::Failed(Fault::outage("the connection was closed"));
+        assert!(matches!(sent_failure(cut), Failure::Transport(_)));
         assert!(matches!(
-            sent_failure(&garbled, TIMEOUT),
+            sent_failure(reads::unexpected()),
             Failure::Transport(_)
         ));
     }
@@ -2343,23 +2283,19 @@ mod tests {
     /// refuses for another reason has said nothing of the coin.
     #[test]
     fn only_no_such_transaction_makes_a_coin_unknown() {
-        use electrum_client::Error;
-        use serde_json::json;
         for message in [
             "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
             "daemon error: DaemonError({'code': -5, 'message': 'No such mempool or blockchain transaction. Use gettransaction for wallet transactions.'})",
             "missing transaction",
             "tx not found",
         ] {
-            let error = Error::Protocol(json!({ "code": 1, "message": message }));
-            assert!(no_such_transaction(&error), "{message}");
+            assert!(no_such_transaction(&answered(1, message)), "{message}");
         }
         for message in [
             "response budget exhausted, retry later",
             "excessive resource usage",
         ] {
-            let error = Error::Protocol(json!({ "code": 2, "message": message }));
-            assert!(!no_such_transaction(&error), "{message}");
+            assert!(!no_such_transaction(&answered(2, message)), "{message}");
         }
     }
 

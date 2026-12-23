@@ -299,6 +299,7 @@ async fn history(connection: &mut Connection, hash: &str) -> Result<Vec<Entry>, 
 fn unlisted(error: CallError) -> Fault {
     match error {
         CallError::Refused { words, busy } => {
+            let words = crate::chain::server_words(&words);
             let lower = words.to_ascii_lowercase();
             let about_size = [
                 "too large",

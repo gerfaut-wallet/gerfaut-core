@@ -829,7 +829,7 @@ impl Pass<'_> {
 /// One the server refuses is left out. A run that does not end at its
 /// mark, or a header that is not the one its run holds, refuses the
 /// server ([`Fault::false_proof`]).
-pub(crate) fn headers_at(
+fn headers_at(
     client: &impl ElectrumApi,
     network: Network,
     heights: impl IntoIterator<Item = u32>,
@@ -932,7 +932,7 @@ fn branches(
 /// height read again: another block there is a reorganisation in
 /// between, unsure; the same one, a false proof. A request the server
 /// refuses leaves it unsure. Kept for the session once it holds.
-pub(crate) fn prove_height(
+fn prove_height(
     client: &impl ElectrumApi,
     network: Network,
     height: u32,
@@ -991,7 +991,7 @@ fn judge_height(
 /// [`FULCRUM_BITCOIND_BURST`]: Fulcrum reads a coinbase from bitcoind,
 /// as any transaction. A batch the server refuses part of is asked again
 /// a block at a time, and each refusal leaves its block unsure.
-pub(crate) fn prove_heights(
+fn prove_heights(
     client: &impl ElectrumApi,
     network: Network,
     blocks: &[(u32, Header)],
