@@ -30,12 +30,19 @@ use super::{
 use crate::chain::Fault;
 use crate::chain::net::{self, BoxStream, LineReader, LineTooLong};
 
-/// Requests awaiting their answer at any time: as many as the live
-/// watch keeps, and for the same reason. ElectrumX, from 1.18 on, holds
-/// small answers back until a kilobyte of them waits or a second has
-/// passed, and some forty-byte answers fill that kilobyte; fewer would
-/// wait the second at every round.
-const WINDOW: usize = 32;
+/// Requests awaiting their answer at any time. ElectrumX, from 1.18 on,
+/// holds small answers back until a kilobyte of them waits or a second
+/// has passed, and some forty-byte answers fill that kilobyte; fewer
+/// would wait the second at every round. No more than fifty: on a session
+/// it slows down, ElectrumX serves a few requests at a time, one every two
+/// seconds or so, and a request still waiting after thirty is an error
+/// that costs the session a hundred; a hundred waiting would reach that
+/// well before the session is cut for what it costs.
+pub(crate) const WINDOW: usize = 50;
+/// The same for transactions, which Fulcrum reads from bitcoind: past
+/// fifty of them waiting there, it holds the client back for at least
+/// 200 ms (`bitcoind_throttle`).
+const TX_WINDOW: usize = 40;
 /// Lines that answer nothing asked, in a row, before the server is
 /// taken for one that does not speak the protocol.
 const MAX_STRAY: usize = 1_000;
@@ -51,10 +58,6 @@ pub(crate) enum CallError {
     /// ([`super::out_of_budget`]), which is an outage of the server
     /// whatever was asked.
     Refused { words: String, busy: bool },
-    /// The server turned the request down for want of memory, in these
-    /// words: it is asked again once, a moment later, before a caller
-    /// hears of it as a refusal.
-    Busy(String),
     /// The answer was longer than a line may be.
     TooLong,
     /// The connection failed, or the answer was not the protocol.
@@ -63,23 +66,29 @@ pub(crate) enum CallError {
 
 impl CallError {
     /// A refusal in the server's words.
+    #[cfg(test)]
     pub(crate) fn refused(words: impl Into<String>) -> CallError {
         CallError::Refused {
             words: words.into(),
             busy: false,
         }
     }
+}
 
-    /// What a caller hears of a refusal for want of memory.
-    fn busy(words: String) -> CallError {
-        CallError::Refused { words, busy: true }
+/// The answer to a call, `None` where the server refused it: what it
+/// would have said is then unknown, and the rest goes on without it.
+pub(crate) fn unless_refused<T>(answer: Result<T, CallError>) -> Result<Option<T>, CallError> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(CallError::Refused { .. }) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CallError::Refused { words, .. } | CallError::Busy(words) => {
+            CallError::Refused { words, .. } => {
                 write!(f, "the server refused the request: {words}")
             }
             CallError::TooLong => f.write_str(&too_long(MAX_LINE)),
@@ -94,9 +103,7 @@ impl std::fmt::Display for CallError {
 impl From<CallError> for Fault {
     fn from(error: CallError) -> Fault {
         match &error {
-            CallError::Refused { busy: true, .. } | CallError::Busy(_) => {
-                Fault::outage(error.to_string())
-            }
+            CallError::Refused { busy: true, .. } => Fault::outage(error.to_string()),
             CallError::Refused { busy: false, .. } | CallError::TooLong => {
                 Fault::other(error.to_string())
             }
@@ -186,13 +193,29 @@ impl Connection {
         method: &str,
         params: Value,
     ) -> Result<T, CallError> {
-        let mut answer = None;
-        self.batch(method, vec![params], |_, result| {
-            answer = Some(result);
+        let mut answers = self
+            .each(method, vec![params], |_, answer| Ok(answer))
+            .await?;
+        answers.remove(0)
+    }
+
+    /// The same method for each of `params`, and what `read` makes of each
+    /// answer, in their order: see [`Self::batch`]. The first error of
+    /// `read` ends it.
+    pub(crate) async fn each<T: DeserializeOwned, U>(
+        &mut self,
+        method: &str,
+        params: Vec<Value>,
+        mut read: impl FnMut(usize, Result<T, CallError>) -> Result<U, CallError>,
+    ) -> Result<Vec<U>, CallError> {
+        let mut answers: Vec<Option<U>> = params.iter().map(|_| None).collect();
+        self.batch(method, params, |index, answer| {
+            answers[index] = Some(read(index, answer)?);
             Ok(())
         })
         .await?;
-        answer.unwrap_or_else(|| Err(CallError::Failed(Fault::other("no answer"))))
+        let whole: Option<Vec<U>> = answers.into_iter().collect();
+        whole.ok_or_else(|| CallError::Failed(Fault::other("no answer")))
     }
 
     /// The same method for each of `params`, a window at a time. Each
@@ -216,11 +239,10 @@ impl Connection {
             method,
             params.iter().enumerate(),
             |index, result| match result {
-                Err(CallError::Busy(_)) if patient => {
+                Err(CallError::Refused { busy: true, .. }) if patient => {
                     busy.push(index);
                     Ok(())
                 }
-                Err(CallError::Busy(words)) => each(index, Err(CallError::busy(words))),
                 result => each(index, result),
             },
         )
@@ -232,11 +254,7 @@ impl Connection {
         tokio::time::sleep(super::busy_pause()).await;
         busy.sort_unstable();
         let again = busy.into_iter().map(|index| (index, &params[index]));
-        self.round(method, again, |index, result| match result {
-            Err(CallError::Busy(words)) => each(index, Err(CallError::busy(words))),
-            result => each(index, result),
-        })
-        .await
+        self.round(method, again, each).await
     }
 
     /// The requests of `queue`, each the index of its parameters and
@@ -247,9 +265,13 @@ impl Connection {
         mut queue: impl Iterator<Item = (usize, &Value)>,
         mut each: impl FnMut(usize, Result<T, CallError>) -> Result<(), CallError>,
     ) -> Result<(), CallError> {
+        let window = match method {
+            "blockchain.transaction.get" => TX_WINDOW,
+            _ => WINDOW,
+        };
         let mut waiting: HashMap<u64, usize> = HashMap::new();
         loop {
-            while waiting.len() < WINDOW {
+            while waiting.len() < window {
                 let Some((index, params)) = queue.next() else {
                     break;
                 };
@@ -329,10 +351,11 @@ impl Connection {
                 }
                 let error: Value = serde_json::from_str(error.get()).unwrap_or(Value::Null);
                 if !error.is_null() {
-                    if super::out_of_budget(&error) {
-                        return Ok((id, Err(CallError::Busy(words(&error)))));
-                    }
-                    return Ok((id, Err(CallError::refused(words(&error)))));
+                    let refused = CallError::Refused {
+                        words: words(&error),
+                        busy: super::out_of_budget(&error),
+                    };
+                    return Ok((id, Err(refused)));
                 }
             }
             let text = envelope.result.map_or("null", RawValue::get);

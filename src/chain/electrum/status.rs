@@ -125,13 +125,11 @@ impl<'a> Check<'a> {
     }
 
     /// What to do with the history the server listed: read when no
-    /// status was heard for the script, or when it cannot be spelled as
-    /// one (`None`, a height past what a status holds); otherwise see
-    /// [`verdict`]. [`Verdict::AskAgain`] comes once at most: the answer
-    /// to it is read or set aside.
-    pub(crate) fn verdict(&mut self, listed: Option<&[Entry]>) -> Verdict {
-        let status = self.told.and_then(|told| told.status_of(self.script));
-        let (Some(status), Some(listed)) = (status, listed) else {
+    /// status was heard for the script, otherwise see [`verdict`].
+    /// [`Verdict::AskAgain`] comes once at most: the answer to it is read
+    /// or set aside.
+    pub(crate) fn verdict(&mut self, listed: &[Entry]) -> Verdict {
+        let Some(status) = self.told.and_then(|told| told.status_of(self.script)) else {
             return Verdict::Read;
         };
         let verdict = verdict(listed, status.as_deref(), self.expected, self.asked_again);

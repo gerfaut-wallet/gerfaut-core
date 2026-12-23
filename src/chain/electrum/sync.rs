@@ -253,7 +253,7 @@ fn stood_by(
             .iter()
             .map(|entry| (entry.tx_hash, entry.height))
             .collect();
-        match check.verdict(Some(&listed)) {
+        match check.verdict(&listed) {
             Verdict::Read => return Ok(Some(history)),
             Verdict::SetAside => return Ok(None),
             Verdict::AskAgain => history = client.script_get_history(script)?,
