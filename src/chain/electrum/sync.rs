@@ -53,8 +53,13 @@ const CHAIN_SUFFIX: u32 = 8;
 /// with.
 const NEVER_MEETS: &str = "the server's chain never meets the wallet's";
 
-/// Runs a plan on an open connection.
-pub(crate) async fn run(connection: &mut Connection, plan: Plan) -> Result<Synced, Fault> {
+/// Runs a plan on an open connection, whose server just `announced` its
+/// tip.
+pub(crate) async fn run(
+    connection: &mut Connection,
+    announced: (u32, Header),
+    plan: Plan,
+) -> Result<Synced, Fault> {
     let Plan {
         network,
         tip,
@@ -71,7 +76,7 @@ pub(crate) async fn run(connection: &mut Connection, plan: Plan) -> Result<Synce
         .values()
         .map(|anchor| anchor.block_id.height)
         .collect();
-    let chain = Chain::read(connection, &tip, network, start_time, &confirmed).await?;
+    let chain = Chain::read(connection, announced, &tip, network, start_time, &confirmed).await?;
     let mut pass = Pass {
         held: &held,
         told: told.as_ref(),
@@ -226,13 +231,13 @@ impl Chain {
     /// ([`proven_in_place`]).
     async fn read(
         connection: &mut Connection,
+        (height, announced): (u32, Header),
         local: &CheckPoint,
         network: Network,
         now: u64,
         confirmed: &BTreeSet<u32>,
     ) -> Result<Self, Fault> {
         let limit = height_limit(network, now);
-        let (height, announced) = reads::announced_tip(connection).await?;
         if height > limit {
             return Err(Fault::other(IMPOSSIBLE_TIP));
         }

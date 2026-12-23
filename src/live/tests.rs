@@ -691,7 +691,7 @@ async fn a_narrow_sync_a_day_after_a_complete_one_reads_it_all() {
 
     let before = server.state.lock().unwrap().asked.len();
     manager
-        .sync_wallet_read(&wallet, moved.clone(), None)
+        .sync_wallet_read(&wallet, moved.clone(), None, &Spare::default())
         .await
         .unwrap();
     assert_eq!(histories_since(&server, before), 1, "recent: that script");
@@ -699,7 +699,7 @@ async fn a_narrow_sync_a_day_after_a_complete_one_reads_it_all() {
     let old = age(&manager, &wallet).await;
     let before = server.state.lock().unwrap().asked.len();
     manager
-        .sync_wallet_read(&wallet, moved, None)
+        .sync_wallet_read(&wallet, moved, None, &Spare::default())
         .await
         .unwrap();
     // The one address shown, and the 20 past it.
@@ -842,7 +842,12 @@ async fn a_sync_never_takes_a_watch_server_of_another_network() {
             (Network::Mainnet, endpoint(&ours)),
         ] {
             let (_, answered) = manager
-                .sync_wallet_read(wallet, Reach::Checked, Some(told.clone()))
+                .sync_wallet_read(
+                    wallet,
+                    Reach::Checked,
+                    Some(told.clone()),
+                    &Spare::default(),
+                )
                 .await
                 .unwrap();
             assert_eq!(answered, Some(endpoint(&ours)), "{told:?}");
@@ -852,6 +857,7 @@ async fn a_sync_never_takes_a_watch_server_of_another_network() {
                 wallet,
                 Reach::Checked,
                 Some((Network::Signet, endpoint(&ours))),
+                &Spare::default(),
             )
             .await
             .unwrap();

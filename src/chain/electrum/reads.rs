@@ -54,16 +54,16 @@ pub(crate) async fn announced_tip(connection: &mut Connection) -> Result<(u32, H
     Ok((height, decoded(&tip.hex)?))
 }
 
-/// The server's tip, refused past any height a chain of `network` can
-/// have reached and in a header without the work of its height
-/// ([`checked_tip`]), its height proven by its coinbase
+/// The tip a server `announced`, refused past any height a chain of
+/// `network` can have reached and in a header without the work of its
+/// height ([`checked_tip`]), its height proven by its coinbase
 /// ([`prove_height`]). Without the last, a server served a real recent
 /// block at whatever height it liked.
 pub(crate) async fn proven_tip(
     connection: &mut Connection,
     network: Network,
+    (height, header): (u32, Header),
 ) -> Result<u32, Fault> {
-    let (height, header) = announced_tip(connection).await?;
     let height = checked_tip(network, height, &header)?;
     height::tip_proven(prove_height(connection, network, height, &header).await?)?;
     Ok(height)

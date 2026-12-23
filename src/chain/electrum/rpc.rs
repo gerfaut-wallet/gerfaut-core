@@ -169,7 +169,11 @@ struct Envelope<'a> {
 pub(crate) struct Connection {
     reader: LineReader<ReadHalf<BoxStream>>,
     writer: WriteHalf<BoxStream>,
+    /// The id of the next request, never used twice: an answer given up on
+    /// that comes late is no answer to another request.
     next_id: u64,
+    /// Requests sent whose answer has not come.
+    owed: usize,
     /// How long the server may send nothing of an answer it owes.
     timeout: Duration,
     /// Bytes read since the connection opened, and how many it may.
@@ -204,11 +208,29 @@ impl Connection {
             reader: LineReader::new(reader, MAX_LINE),
             writer,
             next_id: 0,
+            owed: 0,
             timeout,
             read: 0,
             read_max: MAX_READ,
             pauses: super::PAUSES,
         }
+    }
+
+    /// Readies a connection that served one sync for the next, which may
+    /// read as much and wait as often as on a new one.
+    pub(super) fn renew(&mut self) {
+        self.read = 0;
+        self.pauses = super::PAUSES;
+    }
+
+    /// The requests sent since the connection opened.
+    pub(super) fn asked(&self) -> u64 {
+        self.next_id
+    }
+
+    /// The answers the server still owes.
+    pub(super) fn owed(&self) -> usize {
+        self.owed
     }
 
     /// `server.version`, the call that fixes the protocol, and the
@@ -314,6 +336,7 @@ impl Connection {
             }
             let (id, result) = self.receive::<T>(&waiting).await?;
             if let Some(index) = waiting.remove(&id) {
+                self.owed -= 1;
                 each(index, result)?;
             }
         }
@@ -336,7 +359,10 @@ impl Connection {
             self.writer.flush().await
         };
         match tokio::time::timeout(self.timeout, write).await {
-            Ok(Ok(())) => Ok(id),
+            Ok(Ok(())) => {
+                self.owed += 1;
+                Ok(id)
+            }
             Ok(Err(error)) => Err(CallError::Failed(Fault::of_io(&error, None))),
             // A server that takes no more of what it is sent is as
             // down as one that sends nothing back.
@@ -737,6 +763,35 @@ mod tests {
         assert!(Fault::from(refused.unwrap_err()).is_outage());
         drop(connection);
         assert_eq!(heard.await.unwrap(), 7);
+    }
+
+    /// What a connection may read and how often it waits are counted for
+    /// each sync, not for all those it serves.
+    #[tokio::test]
+    async fn a_kept_connection_counts_anew_for_each_sync() {
+        let server = FakeElectrum::start().await;
+        let target = Target::new(format!("tcp://{}", server.address), None);
+        let network = crate::network::Network::Signet;
+        let spare = super::super::spare::Spare::default();
+        let mut loan = spare.borrow(network, &target, None).await.unwrap();
+        // As a sync that read and waited all it could.
+        loan.connection.read_max = loan.connection.read;
+        loan.connection.pauses = 0;
+        spare.give_back(loan);
+        let mut loan = spare.borrow(network, &target, None).await.unwrap();
+        assert_eq!(server.state.lock().unwrap().connections.len(), 1);
+        loan.connection.read_max = MAX_READ;
+        server
+            .state
+            .lock()
+            .unwrap()
+            .busy
+            .insert("blockchain.block.header", 1);
+        let genesis = loan
+            .connection
+            .call::<String>("blockchain.block.header", json!([0]))
+            .await;
+        assert!(genesis.is_ok(), "{genesis:?}");
     }
 
     /// A request the server refuses costs its own answer and no other: the

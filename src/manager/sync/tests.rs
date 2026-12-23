@@ -274,10 +274,19 @@ async fn more_new_payments_than_a_round_reads_leave_no_hole() {
             panic!("an Electrum server");
         };
         let network = Network::Signet;
-        let watch = state_in_rounds_of(target, ADDRESS, network, None, 2, &held, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let watch = state_in_rounds_of(
+            target,
+            ADDRESS,
+            network,
+            None,
+            2,
+            &held,
+            None,
+            &Spare::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         apply_address_state(
             &mut state,
             &record.meta,

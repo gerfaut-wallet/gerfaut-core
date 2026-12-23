@@ -1,8 +1,9 @@
 //! Electrum backend: what is asked of the user's own server, a wallet
 //! ([`sync`]), an address ([`address`]), one transaction, a broadcast.
 //!
-//! Every operation opens a connection of its own ([`rpc::Connection`])
-//! and runs on it as a future, under a deadline: whoever stops waiting,
+//! Every operation opens a connection of its own ([`rpc::Connection`]),
+//! but for the wallets one `sync_all` reads in turn ([`spare`]), and runs
+//! on it as a future, under a deadline: whoever stops waiting,
 //! the deadline passed or the future dropped, closes the socket there and
 //! then, and nothing of it goes on in a thread. The one exception reads a
 //! certificate for the settings screen ([`inspect`]).
@@ -17,6 +18,7 @@ use serde_json::json;
 
 use self::reads::Entry;
 use self::rpc::{CallError, Connection};
+use self::spare::Spare;
 use super::tls::{self, Verdict};
 use super::{Failure, Fault, Plan, within};
 use crate::network::Network;
@@ -25,6 +27,7 @@ pub(crate) mod address;
 pub(crate) mod check;
 pub(crate) mod reads;
 pub(crate) mod rpc;
+pub(crate) mod spare;
 pub(crate) mod status;
 pub(crate) mod sync;
 
@@ -229,10 +232,13 @@ pub(crate) async fn sync(
     plan: Plan,
     proxy: Option<&str>,
     deadline: Duration,
+    spare: &Spare,
 ) -> Result<super::Synced, Fault> {
     within(deadline, async {
-        let mut connection = Connection::open(target, proxy).await?;
-        sync::run(&mut connection, plan).await
+        let mut loan = spare.borrow(plan.network, target, proxy).await?;
+        let synced = sync::run(&mut loan.connection, loan.announced, plan).await?;
+        spare.give_back(loan);
+        Ok(synced)
     })
     .await
 }
@@ -517,7 +523,8 @@ pub(crate) async fn tip_height(
 ) -> Result<u32, Failure> {
     within(call_deadline(target), async {
         let mut connection = Connection::open(target, proxy).await?;
-        reads::proven_tip(&mut connection, network).await
+        let announced = reads::announced_tip(&mut connection).await?;
+        reads::proven_tip(&mut connection, network, announced).await
     })
     .await
     .map_err(Failure::Transport)
@@ -542,7 +549,8 @@ pub(crate) async fn tx_standing(
 ) -> Result<(bool, Option<u32>, u32), Fault> {
     within(call_deadline(target), async {
         let mut connection = Connection::open(target, proxy).await?;
-        let tip = reads::proven_tip(&mut connection, network).await?;
+        let announced = reads::announced_tip(&mut connection).await?;
+        let tip = reads::proven_tip(&mut connection, network, announced).await?;
         let mut refused = None;
         for script in &scripts {
             let hash = json!([status::scripthash(script)]);
@@ -668,9 +676,15 @@ mod tests {
             told: None,
         };
         let target = Target::new(format!("tcp://{}", server.address), None);
-        sync(&target, plan, None, Duration::from_secs(60))
-            .await
-            .unwrap();
+        sync(
+            &target,
+            plan,
+            None,
+            Duration::from_secs(60),
+            &Spare::default(),
+        )
+        .await
+        .unwrap();
         let waits = server.state.lock().unwrap().timed_flushes;
         assert!(waits < 10, "{waits} waits");
     }
@@ -712,9 +726,15 @@ mod tests {
                 told: None,
             };
             let target = Target::new(format!("tcp://{}", server.address), None);
-            sync(&target, plan, None, Duration::from_secs(60))
-                .await
-                .unwrap();
+            sync(
+                &target,
+                plan,
+                None,
+                Duration::from_secs(60),
+                &Spare::default(),
+            )
+            .await
+            .unwrap();
             let state = server.state.lock().unwrap();
             assert_eq!(state.held_most, batch, "gap {stop_gap}");
             let read = state
@@ -783,9 +803,15 @@ mod tests {
                 told: None,
             };
             let target = Target::new(format!("tcp://{}", server.address), None);
-            let synced = sync(&target, plan, None, Duration::from_secs(60))
-                .await
-                .unwrap();
+            let synced = sync(
+                &target,
+                plan,
+                None,
+                Duration::from_secs(60),
+                &Spare::default(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 synced
                     .update
@@ -871,9 +897,15 @@ mod tests {
                 told: None,
             };
             let target = Target::new(format!("tcp://{}", server.address), None);
-            let synced = sync(&target, plan, None, Duration::from_secs(60))
-                .await
-                .unwrap();
+            let synced = sync(
+                &target,
+                plan,
+                None,
+                Duration::from_secs(60),
+                &Spare::default(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 synced
                     .update
@@ -938,9 +970,15 @@ mod tests {
             told: None,
         };
         let target = Target::new(format!("tcp://{}", server.address), None);
-        sync(&target, plan, None, Duration::from_secs(60))
-            .await
-            .unwrap();
+        sync(
+            &target,
+            plan,
+            None,
+            Duration::from_secs(60),
+            &Spare::default(),
+        )
+        .await
+        .unwrap();
         let state = server.state.lock().unwrap();
         assert_eq!(state.held_most, 50);
         let read = state
@@ -1007,9 +1045,15 @@ mod tests {
                 told: None,
             };
             let target = Target::new(format!("tcp://{}", server.address), None);
-            let synced = sync(&target, plan, None, Duration::from_secs(60))
-                .await
-                .unwrap();
+            let synced = sync(
+                &target,
+                plan,
+                None,
+                Duration::from_secs(60),
+                &Spare::default(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 synced
                     .update
@@ -1146,6 +1190,22 @@ mod tests {
         (server, target, plan)
     }
 
+    /// A sync that runs out of time closes the connection it was given,
+    /// and leaves none to the next.
+    #[tokio::test]
+    async fn a_sync_out_of_time_leaves_no_connection() {
+        let (server, target, plan) = stalled_on("blockchain.block.headers").await;
+        let spare = Spare::default();
+        let loan = spare.borrow(plan.network, &target, None).await.unwrap();
+        spare.give_back(loan);
+        let late = sync(&target, plan, None, Duration::from_secs(1), &spare).await;
+        assert!(late.is_err());
+        until("the connection closed", || server.closed() == 1).await;
+        server.state.lock().unwrap().stall = None;
+        spare.borrow(Network::Signet, &target, None).await.unwrap();
+        assert_eq!(server.state.lock().unwrap().connections.len(), 2);
+    }
+
     /// Waits for `seen`, for ten seconds at most: a machine busy with the
     /// rest of the suite may be slow to get there.
     async fn until(what: &str, seen: impl Fn() -> bool) {
@@ -1165,7 +1225,7 @@ mod tests {
         let (server, target, plan) = stalled_on("blockchain.headers.subscribe").await;
         let deadline = Duration::from_secs(1);
         let started = Instant::now();
-        let outcome = sync(&target, plan, None, deadline).await;
+        let outcome = sync(&target, plan, None, deadline, &Spare::default()).await;
         assert_eq!(
             outcome.err().as_ref().map(Fault::detail),
             Some("no answer within 1 s")
@@ -1181,7 +1241,16 @@ mod tests {
         let runtime = || tokio::runtime::Runtime::new().unwrap();
         let (servers, clients) = (runtime(), runtime());
         let (server, target, plan) = servers.block_on(stalled_on("blockchain.headers.subscribe"));
-        clients.spawn(async move { sync(&target, plan, None, Duration::from_secs(3600)).await });
+        clients.spawn(async move {
+            sync(
+                &target,
+                plan,
+                None,
+                Duration::from_secs(3600),
+                &Spare::default(),
+            )
+            .await
+        });
         let asked = || server.state.lock().unwrap().asked.len() == 2;
         servers.block_on(until("the request", asked));
         let dropped = Instant::now();

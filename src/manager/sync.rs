@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::chain::tor::TorUse;
-use crate::chain::{self, Endpoint};
+use crate::chain::{self, Endpoint, Spare};
 use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::network::Network;
 use crate::now_secs;
@@ -240,6 +240,13 @@ impl WalletManager {
     /// a replacement paying the same amount leaves the counters as they
     /// were.
     pub async fn sync_wallet(&self, id: &str) -> CoreResult<SyncReport> {
+        self.sync_wallet_with(id, &Spare::default()).await
+    }
+
+    /// [`Self::sync_wallet`], on the connection `spare` holds when it
+    /// leads to the server asked, and back into it once the wallet is
+    /// read.
+    async fn sync_wallet_with(&self, id: &str, spare: &Spare) -> CoreResult<SyncReport> {
         // Syncing from the moment it is asked for, the wait below
         // included.
         let turn = self.sync_turn(id);
@@ -250,7 +257,7 @@ impl WalletManager {
         if let Some(network) = network {
             self.live_first_pass(network).await;
         }
-        let read = self.sync_wallet_read(id, reach, None).await;
+        let read = self.sync_wallet_read(id, reach, None, spare).await;
         turn.end().await;
         let (report, _) = read?;
         self.live_offer(&report);
@@ -265,7 +272,8 @@ impl WalletManager {
     /// Asked for by the person, it does not wait for the first session
     /// of the live watch.
     pub async fn rescan_wallet(&self, id: &str) -> CoreResult<SyncReport> {
-        let (report, _) = self.sync_wallet_read(id, Reach::Full, None).await?;
+        let spare = Spare::default();
+        let (report, _) = self.sync_wallet_read(id, Reach::Full, None, &spare).await?;
         self.live_offer(&report);
         Ok(report)
     }
@@ -324,9 +332,10 @@ impl WalletManager {
         id: &str,
         reach: Reach,
         prefer: Option<(Network, Endpoint)>,
+        spare: &Spare,
     ) -> CoreResult<(SyncReport, Option<Endpoint>)> {
         let turn = self.sync_turn(id);
-        let read = self.sync_wallet_in_turn(id, reach, prefer).await;
+        let read = self.sync_wallet_in_turn(id, reach, prefer, spare).await;
         turn.end().await;
         read
     }
@@ -336,6 +345,7 @@ impl WalletManager {
         id: &str,
         reach: Reach,
         prefer: Option<(Network, Endpoint)>,
+        spare: &Spare,
     ) -> CoreResult<(SyncReport, Option<Endpoint>)> {
         let arrived = Instant::now();
         let slot = match self.syncing.lock() {
@@ -356,7 +366,8 @@ impl WalletManager {
             return Ok((report, None));
         }
         let started = Instant::now();
-        let (report, read, answered) = match self.sync_wallet_alone(id, reach, prefer).await {
+        let (report, read, answered) = match self.sync_wallet_alone(id, reach, prefer, spare).await
+        {
             Ok(done) => done,
             Err(error) => {
                 // Kept while the wallet's turn is still held: no later
@@ -388,6 +399,7 @@ impl WalletManager {
         id: &str,
         reach: Reach,
         prefer: Option<(Network, Endpoint)>,
+        spare: &Spare,
     ) -> CoreResult<(SyncReport, Reach, Endpoint)> {
         let (network, kind) = {
             let state = self.state.lock().await;
@@ -396,7 +408,7 @@ impl WalletManager {
         };
         let result = self
             .on_current_route(network, || {
-                self.sync_wallet_on_route(id, reach.clone(), prefer.clone())
+                self.sync_wallet_on_route(id, reach.clone(), prefer.clone(), spare)
             })
             .await;
         if let WalletKind::SingleAddress { address } = &kind
@@ -412,6 +424,7 @@ impl WalletManager {
         id: &str,
         reach: Reach,
         prefer: Option<(Network, Endpoint)>,
+        spare: &Spare,
     ) -> CoreResult<(SyncReport, Reach, Endpoint)> {
         let started = Instant::now();
 
@@ -439,16 +452,21 @@ impl WalletManager {
                     proxy.as_deref(),
                     started,
                     reach,
+                    spare,
                 )
                 .await
             }
             WalletKind::SingleAddress { address } => self
-                .read_address_wallet(&meta, address, &endpoints, proxy.as_deref(), started)
+                .read_address_wallet(&meta, address, &endpoints, proxy.as_deref(), started, spare)
                 .await
                 .map(|(report, answered)| (report, Reach::Full, answered)),
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "what one sync hands down; a struct would only rename them"
+    )]
     async fn sync_descriptor_wallet(
         &self,
         meta: &StoredMeta,
@@ -457,6 +475,7 @@ impl WalletManager {
         proxy: Option<&str>,
         started: Instant,
         reach: Reach,
+        spare: &Spare,
     ) -> CoreResult<(SyncReport, Reach, Endpoint)> {
         let reach = reach_for(reach, meta, gap_limit, now_secs());
         let mut attempts = Attempts::default();
@@ -472,7 +491,7 @@ impl WalletManager {
             };
             plan.told = self.told_on(endpoint);
 
-            let response = chain::sync_engine(endpoint, plan, proxy).await;
+            let response = chain::sync_engine(endpoint, plan, proxy, spare).await;
             match response {
                 Err(detail) => attempts.failed(endpoint, &detail),
                 Ok(synced) => {
@@ -513,6 +532,7 @@ impl WalletManager {
         endpoints: &[Endpoint],
         proxy: Option<&str>,
         started: Instant,
+        spare: &Spare,
     ) -> CoreResult<(SyncReport, Endpoint)> {
         let mut attempts = Attempts::default();
         // What the wallet holds: what the server lists as it was is not
@@ -534,6 +554,7 @@ impl WalletManager {
                 proxy,
                 &held,
                 told.as_ref(),
+                spare,
             )
             .await;
             match fetched {
@@ -719,19 +740,38 @@ impl WalletManager {
     /// Syncs every wallet of a network (or all of them), sequentially:
     /// public backends are shared infrastructure, not something to
     /// hammer in parallel. One failure does not stop the others.
+    ///
+    /// Those an Electrum server answers share one connection ([`Spare`]).
+    /// Between two wallets it waits with nobody reading: a change to the
+    /// way to the servers closes it there and then, as
+    /// [`Self::on_current_route`] closes the one a sync is using.
     pub async fn sync_all(&self, network: Option<Network>) -> SyncAllReport {
-        let metas = self.list_wallets(network).await;
-        let mut report = SyncAllReport {
-            reports: Vec::new(),
-            failures: Vec::new(),
-        };
-        for meta in metas {
-            match self.sync_wallet(&meta.id).await {
-                Ok(sync) => report.reports.push(sync),
-                Err(error) => report.failures.push(SyncFailure::of(meta.id, &error)),
+        let spare = Spare::default();
+        let mut moved = self.state.lock().await.route_moved.subscribe();
+        let left = async {
+            while moved.changed().await.is_ok() {
+                spare.close();
             }
+            std::future::pending::<std::convert::Infallible>().await
+        };
+        let syncs = async {
+            let mut report = SyncAllReport {
+                reports: Vec::new(),
+                failures: Vec::new(),
+            };
+            for meta in self.list_wallets(network).await {
+                match self.sync_wallet_with(&meta.id, &spare).await {
+                    Ok(sync) => report.reports.push(sync),
+                    Err(error) => report.failures.push(SyncFailure::of(meta.id, &error)),
+                }
+            }
+            report
+        };
+        tokio::select! {
+            biased;
+            never = left => match never {},
+            report = syncs => report,
         }
-        report
     }
 }
 
@@ -1240,6 +1280,8 @@ mod foretold;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod together;
 
 pub(crate) use state::SyncBoard;
 #[cfg(test)]

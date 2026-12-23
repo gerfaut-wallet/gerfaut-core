@@ -1055,7 +1055,14 @@ mod servers {
         network: Network,
     ) -> Result<Synced, crate::chain::Fault> {
         let target = Target::new(format!("tcp://{}", server.address), None);
-        crate::chain::electrum::sync(&target, plan(network), None, Duration::from_secs(30)).await
+        crate::chain::electrum::sync(
+            &target,
+            plan(network),
+            None,
+            Duration::from_secs(30),
+            &crate::chain::Spare::default(),
+        )
+        .await
     }
 
     /// Where each transaction of an update confirmed.
@@ -1640,9 +1647,14 @@ mod servers {
                 ..plan(Network::Mainnet)
             };
             let target = Target::new(format!("tcp://{}", electrum.address), None);
-            let synced =
-                crate::chain::electrum::sync(&target, fooled_plan, None, Duration::from_secs(30))
-                    .await;
+            let synced = crate::chain::electrum::sync(
+                &target,
+                fooled_plan,
+                None,
+                Duration::from_secs(30),
+                &crate::chain::Spare::default(),
+            )
+            .await;
             if fresh {
                 let synced = synced.unwrap();
                 assert_eq!(synced.drop_above, Some(963_647));
@@ -1732,9 +1744,14 @@ mod servers {
                 }
                 let target = Target::new(format!("tcp://{}", server.address), None);
                 let plan = with_a_block_1_of_its_own(top);
-                let synced =
-                    crate::chain::electrum::sync(&target, plan, None, Duration::from_secs(30))
-                        .await;
+                let synced = crate::chain::electrum::sync(
+                    &target,
+                    plan,
+                    None,
+                    Duration::from_secs(30),
+                    &crate::chain::Spare::default(),
+                )
+                .await;
                 if mined {
                     let synced = synced.unwrap();
                     if top.is_none() {
@@ -1959,6 +1976,7 @@ mod servers {
                 with_a_block_of_its_own(height),
                 None,
                 Duration::from_secs(30),
+                &crate::chain::Spare::default(),
             )
             .await;
             height::forget(hash);
@@ -2030,7 +2048,14 @@ mod servers {
         let sync = |server: &FakeElectrum, plan: Plan| {
             let target = Target::new(format!("tcp://{}", server.address), None);
             async move {
-                crate::chain::electrum::sync(&target, plan, None, Duration::from_secs(30)).await
+                crate::chain::electrum::sync(
+                    &target,
+                    plan,
+                    None,
+                    Duration::from_secs(30),
+                    &crate::chain::Spare::default(),
+                )
+                .await
             }
         };
         height::forget(hash);
@@ -2141,9 +2166,17 @@ mod servers {
         network: Network,
     ) -> Result<crate::wallet::AddressWatchState, crate::chain::Fault> {
         let target = Target::new(format!("tcp://{}", server.address), None);
-        crate::chain::electrum::address::fetch_state(&target, address, network, None, &[], None)
-            .await
-            .map(|state| state.expect("nothing is set aside with no status heard"))
+        crate::chain::electrum::address::fetch_state(
+            &target,
+            address,
+            network,
+            None,
+            &[],
+            None,
+            &crate::chain::Spare::default(),
+        )
+        .await
+        .map(|state| state.expect("nothing is set aside with no status heard"))
     }
 
     /// A payment to the address, with the transaction it spends, listed
