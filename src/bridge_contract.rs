@@ -78,6 +78,10 @@ use crate::price::{
     PriceReading, PriceSource, PriceTrouble, SourceEntry, TroubleKind, price_table,
 };
 use crate::store::{Settings, TxStage};
+use crate::timelock::{
+    AlertPaths, MutedUntil, Threshold, TimelockAlert, TimelockAlerts, TimelockAlertsChange,
+    TimelockStanding, WalletTimelockAlerts,
+};
 use crate::updates::UpdateStatus;
 use crate::wallet::meta::{
     CachedTotals, SyncFailureStamp, SyncStamp, WalletIcon, WalletKind, WalletMeta,
@@ -307,6 +311,7 @@ fn fixtures() -> Vec<Fixture> {
     all.extend(files());
     all.extend(broadcasts());
     all.extend(settings());
+    all.extend(timelocks());
     all.extend(prices());
     all.extend(live());
     all.extend(errors());
@@ -1019,6 +1024,7 @@ fn savings() -> WalletMeta {
             tx_count: 2,
         },
         live_pinned: true,
+        timelock_alerts: Default::default(),
     }
 }
 
@@ -1039,6 +1045,7 @@ fn fresh() -> WalletMeta {
         complete_at: None,
         cached: CachedTotals::default(),
         live_pinned: false,
+        timelock_alerts: Default::default(),
     }
 }
 
@@ -1073,6 +1080,7 @@ fn donations() -> WalletMeta {
             tx_count: 1,
         },
         live_pinned: false,
+        timelock_alerts: Default::default(),
     }
 }
 
@@ -1319,6 +1327,16 @@ fn wallet() -> Vec<Fixture> {
                     "failed",
                     WalletMeta {
                         last_failure: Some(sync_failure_stamp()),
+                        ..savings()
+                    },
+                ),
+                (
+                    "own_timelock_alerts",
+                    WalletMeta {
+                        timelock_alerts: WalletTimelockAlerts {
+                            threshold: Some(Threshold::Blocks { value: 1_008 }),
+                            ..WalletTimelockAlerts::default()
+                        },
                         ..savings()
                     },
                 ),
@@ -1621,6 +1639,7 @@ fn read_policy(descriptor: &str, script: ScriptKind, coins: Vec<Coin>) -> Policy
         coins,
         tip_height: Some(TIP),
         now_unix: NOW,
+        close_seconds: 86_400 * 30,
     })
     .expect("a test policy")
 }
@@ -1636,6 +1655,7 @@ fn policies() -> Vec<(&'static str, PolicySnapshot)> {
         coins: vec![],
         tip_height: None,
         now_unix: NOW,
+        close_seconds: 86_400 * 30,
     })
     .expect("a test policy");
     vec![
@@ -2121,6 +2141,7 @@ fn files() -> Vec<Fixture> {
                         backends: vec![backend, cleartext],
                         electrum_hosts: vec!["electrum.example.org:50002".to_owned()],
                         gap_limit: Some(35),
+                        timelock_alerts: Some(timelock_alerts()),
                     },
                 ),
                 (
@@ -2132,6 +2153,7 @@ fn files() -> Vec<Fixture> {
                         backends: vec![],
                         electrum_hosts: vec![],
                         gap_limit: None,
+                        timelock_alerts: None,
                     },
                 ),
             ],
@@ -2506,6 +2528,150 @@ fn broadcasts() -> Vec<Fixture> {
     ]
 }
 
+// --- timelock alerts -----------------------------------------------------
+
+/// Every alert on, away from its defaults.
+fn timelock_alerts() -> TimelockAlerts {
+    TimelockAlerts {
+        threshold: Threshold::Days { value: 60 },
+        paths: AlertPaths::Recovery,
+        badge: true,
+        on_top: true,
+        reminders: vec![30, 7, 1],
+    }
+}
+
+/// The recovery path of one coin in two opens in twelve days.
+fn closing_alert() -> TimelockAlert {
+    TimelockAlert {
+        wallet_id: SAVINGS.to_owned(),
+        path: "Recovery".to_owned(),
+        role: BranchRole::Recovery,
+        standing: TimelockStanding::Closing {
+            until: Remaining {
+                remaining_blocks: Some(1_728),
+                remaining_seconds: Some(1_036_800),
+                unlocks_at_unix: Some(NOW + 1_036_800),
+            },
+        },
+        coins: 1,
+        of: 2,
+        badge: true,
+        on_top: true,
+        muted: None,
+        as_of: NOW - 120,
+    }
+}
+
+/// The recovery path of the only coin opened.
+fn open_alert() -> TimelockAlert {
+    TimelockAlert {
+        standing: TimelockStanding::Open,
+        of: 1,
+        ..closing_alert()
+    }
+}
+
+fn timelocks() -> Vec<Fixture> {
+    let muted = TimelockAlert {
+        badge: false,
+        on_top: false,
+        muted: Some(MutedUntil::Reminder { days: 7 }),
+        ..closing_alert()
+    };
+    let thresholds = vec![
+        ("days", Threshold::Days { value: 30 }),
+        ("blocks", Threshold::Blocks { value: 1_008 }),
+    ];
+    reaches_every("Threshold", &thresholds, 2, |threshold| match threshold {
+        Threshold::Days { .. } => 0,
+        Threshold::Blocks { .. } => 1,
+    });
+    let standings = vec![
+        ("closing", closing_alert().standing),
+        ("open", TimelockStanding::Open),
+    ];
+    reaches_every("TimelockStanding", &standings, 2, |it| match it {
+        TimelockStanding::Closing { .. } => 0,
+        TimelockStanding::Open => 1,
+    });
+    let mutes = vec![
+        ("reminder", MutedUntil::Reminder { days: 7 }),
+        ("opening", MutedUntil::Opening),
+        ("another_coin", MutedUntil::AnotherCoin),
+    ];
+    reaches_every("MutedUntil", &mutes, 3, |it| match it {
+        MutedUntil::Reminder { .. } => 0,
+        MutedUntil::Opening => 1,
+        MutedUntil::AnotherCoin => 2,
+    });
+    vec![
+        fixture("Threshold", thresholds),
+        variants("AlertPaths", every!(AlertPaths { Recovery, All })),
+        fixture(
+            "TimelockAlerts",
+            vec![
+                ("default", TimelockAlerts::default()),
+                ("chosen", timelock_alerts()),
+            ],
+        ),
+        fixture(
+            "TimelockAlertsChange",
+            vec![
+                ("nothing", TimelockAlertsChange::default()),
+                (
+                    "badge",
+                    TimelockAlertsChange {
+                        badge: Some(true),
+                        ..TimelockAlertsChange::default()
+                    },
+                ),
+                (
+                    "everything",
+                    TimelockAlertsChange {
+                        threshold: Some(Threshold::Days { value: 60 }),
+                        paths: Some(AlertPaths::Recovery),
+                        badge: Some(true),
+                        on_top: Some(true),
+                        reminders: Some(vec![30, 7, 1]),
+                    },
+                ),
+            ],
+        ),
+        fixture(
+            "WalletTimelockAlerts",
+            vec![
+                ("default", WalletTimelockAlerts::default()),
+                (
+                    "off",
+                    WalletTimelockAlerts {
+                        enabled: false,
+                        ..WalletTimelockAlerts::default()
+                    },
+                ),
+                (
+                    "own_rules",
+                    WalletTimelockAlerts {
+                        enabled: true,
+                        threshold: Some(Threshold::Blocks { value: 1_008 }),
+                        paths: Some(AlertPaths::Recovery),
+                    },
+                ),
+            ],
+        ),
+        fixture("TimelockStanding", standings),
+        fixture("MutedUntil", mutes),
+        fixture(
+            "TimelockAlert",
+            vec![
+                ("closing", closing_alert()),
+                ("open", open_alert()),
+                ("muted", muted),
+            ],
+        ),
+    ]
+}
+
 // --- settings, lock, preferences, updates --------------------------------
 
 fn settings() -> Vec<Fixture> {
@@ -2516,6 +2682,7 @@ fn settings() -> Vec<Fixture> {
         fiat_currency: FiatCurrency::Chf,
         price_source: PriceSource::MempoolSpace,
         notify_new_tx: true,
+        notify_timelocks: true,
         explorer_ack: true,
     };
     let pin = AppLock {
@@ -2560,6 +2727,7 @@ fn settings() -> Vec<Fixture> {
             socks_proxy: Some("127.0.0.1:9150".to_owned()),
         },
         preferences: chosen,
+        timelock_alerts: timelock_alerts(),
         retired_servers: BTreeMap::new(),
     }
     .with_retired_servers();
@@ -2644,6 +2812,7 @@ fn settings() -> Vec<Fixture> {
                         fiat_currency: Some(FiatCurrency::Chf),
                         price_source: Some(PriceSource::MempoolSpace),
                         notify_new_tx: Some(true),
+                        notify_timelocks: Some(true),
                         explorer_ack: Some(true),
                     },
                 ),
@@ -3162,7 +3331,8 @@ fn live() -> Vec<Fixture> {
             "NoticeKind",
             every!(NoticeKind {
                 Transaction,
-                Dropped
+                Dropped,
+                Timelock
             }),
         ),
         fixture(
@@ -3180,6 +3350,14 @@ fn live() -> Vec<Fixture> {
                 ),
                 ("dropped", first(vec![live_tx(TxStage::Dropped)], &told)),
                 ("the_rest", counted),
+                (
+                    "timelock",
+                    notice::compose_timelock(&closing_alert(), &told),
+                ),
+                (
+                    "timelock_discreet",
+                    notice::compose_timelock(&open_alert(), &discreet),
+                ),
                 ("test", notice::test_notice()),
             ],
         ),

@@ -1,0 +1,9 @@
+{
+  "default": {"enabled": true},
+  "off": {"enabled": false},
+  "own_rules": {
+    "enabled": true,
+    "threshold": {"unit": "blocks", "value": 1008},
+    "paths": "recovery"
+  }
+}

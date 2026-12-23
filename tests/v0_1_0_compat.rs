@@ -102,6 +102,7 @@ fn wallet(
         complete_at: None,
         cached: CachedTotals::default(),
         live_pinned: false,
+        timelock_alerts: Default::default(),
     }
 }
 
@@ -113,6 +114,7 @@ fn v0_1_0_wallets() -> Vec<WalletMeta> {
         WalletMeta {
             icon: WalletIcon::PiggyBank,
             live_pinned: true,
+            timelock_alerts: Default::default(),
             ..wallet(
                 "d6c712fa-5b32-49b8-ac59-8a99676b448c",
                 "Savings",
@@ -236,6 +238,7 @@ async fn assert_v0_1_0_vault(manager: &WalletManager) {
             fiat_currency: FiatCurrency::Usd,
             price_source: PriceSource::Coingecko,
             notify_new_tx: true,
+            notify_timelocks: false,
             explorer_ack: true,
         }
     );

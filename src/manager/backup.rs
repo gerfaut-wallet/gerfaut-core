@@ -73,6 +73,7 @@ impl WalletManager {
                     labels: record.meta.labels.clone(),
                     created_at: record.meta.created_at,
                     live_pinned: record.meta.live_pinned,
+                    timelock_alerts: record.meta.timelock_alerts,
                     icon: record.meta.icon,
                     last_receive_index: handed_out.get(&record.meta.id).copied(),
                 })
@@ -86,6 +87,10 @@ impl WalletManager {
                     .include_settings
                     .then(|| settings.electrum_certs.clone()),
                 gap_limit: options.include_settings.then_some(settings.gap_limit),
+                timelock_alerts: options
+                    .include_settings
+                    .then(|| settings.timelock_alerts.clone())
+                    .filter(|alerts| !alerts.is_default()),
             }
         };
         // The key derivation is slow on purpose: not under the lock.
@@ -146,6 +151,7 @@ impl WalletManager {
                 .collect(),
             electrum_hosts: plan.certs.into_keys().collect(),
             gap_limit: restored_gap_limit(&payload),
+            timelock_alerts: payload.timelock_alerts.clone(),
             wallets: plan
                 .wallets
                 .into_iter()
@@ -186,7 +192,8 @@ impl WalletManager {
     /// networks, the certificates accepted for the servers in service
     /// afterwards are added but never replaced (a fingerprint that
     /// changed is exactly what pinning refuses to switch in silence),
-    /// the gap limit is bounded like [`Self::set_gap_limit`]. What is
+    /// the gap limit is bounded like [`Self::set_gap_limit`], the timelock
+    /// alerts, when it carries some, replace the ones here. What is
     /// restored and what is pinned is decided by [`plan_restore`], the
     /// plan the preview shows, engines included: nothing is refused here
     /// that the preview let through. A wallet whose material does not
@@ -268,6 +275,7 @@ impl WalletManager {
                         );
                         meta.labels = wallet.labels.clone();
                         meta.live_pinned = wallet.live_pinned;
+                        meta.timelock_alerts = wallet.timelock_alerts;
                         meta.icon = wallet.icon;
                         pending.push(record_with(meta, engine.map(|engine| *engine))?);
                     }
@@ -320,6 +328,9 @@ impl WalletManager {
                     // The plan pins no host the vault pins already.
                     settings.electrum_certs.extend(plan.certs);
                     settings.gap_limit = gap_limit;
+                    if let Some(alerts) = &payload.timelock_alerts {
+                        settings.timelock_alerts = alerts.clone();
+                    }
                 }
                 for (record, engine) in pending {
                     if let Some(engine) = engine {

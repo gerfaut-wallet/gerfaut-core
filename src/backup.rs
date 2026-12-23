@@ -26,6 +26,7 @@ use crate::error::{CoreError, CoreResult, VaultError};
 use crate::network::Network;
 use crate::store::VaultKey;
 use crate::store::cipher::{self, BACKUP_MAGIC};
+use crate::timelock::{TimelockAlerts, WalletTimelockAlerts};
 use crate::wallet::meta::{WalletIcon, WalletKind, WalletMeta};
 
 /// Payload schema version written by this build.
@@ -79,6 +80,11 @@ pub struct BackupWallet {
     /// with no wallet pinned reads as one written before pinning.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_pinned: bool,
+    /// What its timelock alerts do their own way: see
+    /// [`WalletMeta::timelock_alerts`]. Left out while they follow the
+    /// settings.
+    #[serde(default, skip_serializing_if = "WalletTimelockAlerts::is_default")]
+    pub timelock_alerts: WalletTimelockAlerts,
     /// The icon chosen for it: see [`WalletIcon`]. Left out while it is
     /// the generic wallet, so such a backup reads as one written before
     /// icons rode along; a build that does not know the field, or the
@@ -109,12 +115,20 @@ pub struct BackupPayload {
     pub electrum_certs: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_limit: Option<u32>,
+    /// The timelock alerts, left out while they are the defaults, so
+    /// such a backup reads as one written before them. A build that does
+    /// not know the field keeps its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timelock_alerts: Option<TimelockAlerts>,
 }
 
 impl BackupPayload {
     /// True when the export carried settings.
     pub fn has_settings(&self) -> bool {
-        self.backends.is_some() || self.electrum_certs.is_some() || self.gap_limit.is_some()
+        self.backends.is_some()
+            || self.electrum_certs.is_some()
+            || self.gap_limit.is_some()
+            || self.timelock_alerts.is_some()
     }
 }
 
@@ -165,6 +179,11 @@ pub struct BackupPreview {
     /// when the backup carries no settings, or none for the gap limit.
     #[serde(default)]
     pub gap_limit: Option<u32>,
+    /// The timelock alerts the settings would put in place, when the
+    /// backup carries some: the switch that notifies is not among them,
+    /// each device keeps its own.
+    #[serde(default)]
+    pub timelock_alerts: Option<TimelockAlerts>,
 }
 
 /// One backend a backup would put in place.
@@ -464,6 +483,7 @@ mod tests {
                     labels: BTreeMap::from([("addr:tb1q".to_owned(), "rent".to_owned())]),
                     created_at: 1_754_000_000,
                     live_pinned: true,
+                    timelock_alerts: Default::default(),
                     icon: WalletIcon::default(),
                     last_receive_index: None,
                 },
@@ -477,6 +497,7 @@ mod tests {
                     labels: BTreeMap::new(),
                     created_at: 1_754_000_001,
                     live_pinned: false,
+                    timelock_alerts: Default::default(),
                     icon: WalletIcon::default(),
                     last_receive_index: None,
                 },
@@ -493,6 +514,7 @@ mod tests {
                 "AB:CD".to_owned(),
             )])),
             gap_limit: Some(50),
+            timelock_alerts: None,
         }
     }
 
@@ -516,6 +538,7 @@ mod tests {
             backends: None,
             electrum_certs: None,
             gap_limit: None,
+            timelock_alerts: None,
             ..payload()
         };
         assert!(!bare.has_settings());

@@ -315,6 +315,7 @@ fn descriptor_update(
         drop_above: None,
         orders: listed,
         set_aside: false,
+        tip_time: top.chain.last()?.time,
     };
     Some(Some((synced, Reach::Scripts(scripts))))
 }

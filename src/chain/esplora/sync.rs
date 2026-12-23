@@ -327,6 +327,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
         orders: Vec::new(),
         drop_above: dropped,
         set_aside: false,
+        tip_time: tip_header.time,
     })
 }
 

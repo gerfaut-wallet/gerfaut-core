@@ -8,6 +8,7 @@
     "fiat_currency": "chf",
     "price_source": "mempool_space",
     "notify_new_tx": true,
+    "notify_timelocks": true,
     "explorer_ack": true
   }
 }

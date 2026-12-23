@@ -1,0 +1,5 @@
+{
+  "reminder": {"kind": "reminder", "days": 7},
+  "opening": {"kind": "opening"},
+  "another_coin": {"kind": "another_coin"}
+}

@@ -75,7 +75,14 @@
       }
     ],
     "electrum_hosts": ["electrum.example.org:50002"],
-    "gap_limit": 35
+    "gap_limit": 35,
+    "timelock_alerts": {
+      "threshold": {"unit": "days", "value": 60},
+      "paths": "recovery",
+      "badge": true,
+      "on_top": true,
+      "reminders": [30, 7, 1]
+    }
   },
   "wallets_only": {
     "created_at": 1749913600,
@@ -138,6 +145,7 @@
     "has_settings": false,
     "backends": [],
     "electrum_hosts": [],
-    "gap_limit": null
+    "gap_limit": null,
+    "timelock_alerts": null
   }
 }

@@ -57,6 +57,10 @@ pub struct Preferences {
     /// Off by default: watching keeps a connection open, which tells the
     /// server how long the app stays up.
     pub notify_new_tx: bool,
+    /// A notification when a timelock of a wallet comes near, at each
+    /// reminder, and when its path opens: see [`crate::timelock`]. Off by
+    /// default, and out of backups: a device is told to notify by hand.
+    pub notify_timelocks: bool,
     /// The warning before a transaction opens in an external explorer was
     /// read and accepted: it is not shown again.
     pub explorer_ack: bool,
@@ -71,6 +75,7 @@ impl Default for Preferences {
             fiat_currency: FiatCurrency::Eur,
             price_source: PriceSource::MempoolSpace,
             notify_new_tx: false,
+            notify_timelocks: false,
             explorer_ack: false,
         }
     }
@@ -87,6 +92,7 @@ struct Stored {
     fiat_currency: FiatCurrency,
     price_source: PriceSource,
     notify_new_tx: bool,
+    notify_timelocks: bool,
     explorer_ack: bool,
 }
 
@@ -99,6 +105,7 @@ impl Default for Stored {
             fiat_currency,
             price_source,
             notify_new_tx,
+            notify_timelocks,
             explorer_ack,
         } = Preferences::default();
         Stored {
@@ -108,6 +115,7 @@ impl Default for Stored {
             fiat_currency,
             price_source,
             notify_new_tx,
+            notify_timelocks,
             explorer_ack,
         }
     }
@@ -122,6 +130,7 @@ impl From<Stored> for Preferences {
             fiat_currency,
             price_source,
             notify_new_tx,
+            notify_timelocks,
             explorer_ack,
         } = stored;
         Preferences {
@@ -131,6 +140,7 @@ impl From<Stored> for Preferences {
             fiat_currency,
             price_source,
             notify_new_tx,
+            notify_timelocks,
             explorer_ack,
         }
         .quotable()
@@ -157,6 +167,8 @@ pub struct PreferencesChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notify_new_tx: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_timelocks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub explorer_ack: Option<bool>,
 }
 
@@ -179,6 +191,7 @@ impl Preferences {
             fiat_currency,
             price_source,
             notify_new_tx,
+            notify_timelocks,
             explorer_ack,
         } = *change;
         self.unit = unit.unwrap_or(self.unit);
@@ -187,6 +200,7 @@ impl Preferences {
         self.fiat_currency = fiat_currency.unwrap_or(self.fiat_currency);
         self.price_source = price_source.unwrap_or(self.price_source);
         self.notify_new_tx = notify_new_tx.unwrap_or(self.notify_new_tx);
+        self.notify_timelocks = notify_timelocks.unwrap_or(self.notify_timelocks);
         self.explorer_ack = explorer_ack.unwrap_or(self.explorer_ack);
         self.quotable()
     }
@@ -264,6 +278,7 @@ fn adopt_with(
         fiat_currency: variant(app_prefs, LEGACY_FIAT_CURRENCY).unwrap_or(defaults.fiat_currency),
         price_source: variant(app_prefs, LEGACY_PRICE_SOURCE).unwrap_or(defaults.price_source),
         notify_new_tx: switch(LEGACY_NOTIFY_NEW_TX).unwrap_or(defaults.notify_new_tx),
+        notify_timelocks: defaults.notify_timelocks,
         explorer_ack: switch(LEGACY_EXPLORER_ACK).unwrap_or(defaults.explorer_ack),
     }
     .quotable();
@@ -331,6 +346,7 @@ mod tests {
             fiat_currency: FiatCurrency::Try,
             price_source: PriceSource::Coingecko,
             notify_new_tx: true,
+            notify_timelocks: true,
             explorer_ack: true,
         };
         assert_eq!(
@@ -342,6 +358,7 @@ mod tests {
                 "fiat_currency": "try",
                 "price_source": "coingecko",
                 "notify_new_tx": true,
+                "notify_timelocks": true,
                 "explorer_ack": true,
             })
         );
@@ -398,6 +415,7 @@ mod tests {
                 fiat_currency: FiatCurrency::Jpy,
                 price_source: PriceSource::MempoolSpace,
                 notify_new_tx: true,
+                notify_timelocks: false,
                 explorer_ack: true,
             }
         );
@@ -532,6 +550,7 @@ mod tests {
                 // Kraken left the sources: mempool.space quotes the same.
                 price_source: PriceSource::MempoolSpace,
                 notify_new_tx: true,
+                notify_timelocks: false,
                 explorer_ack: true,
             }
         );

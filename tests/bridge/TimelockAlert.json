@@ -1,0 +1,52 @@
+{
+  "closing": {
+    "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13",
+    "path": "Recovery",
+    "role": "recovery",
+    "standing": {
+      "kind": "closing",
+      "until": {
+        "remaining_blocks": 1728,
+        "remaining_seconds": 1036800,
+        "unlocks_at_unix": 1751036800
+      }
+    },
+    "coins": 1,
+    "of": 2,
+    "badge": true,
+    "on_top": true,
+    "muted": null,
+    "as_of": 1749999880
+  },
+  "open": {
+    "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13",
+    "path": "Recovery",
+    "role": "recovery",
+    "standing": {"kind": "open"},
+    "coins": 1,
+    "of": 1,
+    "badge": true,
+    "on_top": true,
+    "muted": null,
+    "as_of": 1749999880
+  },
+  "muted": {
+    "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13",
+    "path": "Recovery",
+    "role": "recovery",
+    "standing": {
+      "kind": "closing",
+      "until": {
+        "remaining_blocks": 1728,
+        "remaining_seconds": 1036800,
+        "unlocks_at_unix": 1751036800
+      }
+    },
+    "coins": 1,
+    "of": 2,
+    "badge": false,
+    "on_top": false,
+    "muted": {"kind": "reminder", "days": 7},
+    "as_of": 1749999880
+  }
+}
