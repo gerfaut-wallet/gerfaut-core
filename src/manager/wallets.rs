@@ -452,23 +452,10 @@ impl WalletManager {
                 let engine = ensure_engine(&mut state, id)?;
                 Ok(views::address_list(engine))
             }
-            WalletKind::SingleAddress { address } => {
-                let (used, balance_sats) = record
-                    .address_state
-                    .as_ref()
-                    .map(|s| (!s.txs.is_empty(), views::address_balance(s).total))
-                    .unwrap_or((false, 0));
-                Ok(AddressList {
-                    external: vec![crate::wallet::snapshot::AddressRow {
-                        index: 0,
-                        address: address.clone(),
-                        used,
-                        balance_sats,
-                    }],
-                    internal: Vec::new(),
-                    truncated: false,
-                })
-            }
+            WalletKind::SingleAddress { address } => Ok(views::single_address_list(
+                record.address_state.as_ref(),
+                address,
+            )),
         }
     }
 

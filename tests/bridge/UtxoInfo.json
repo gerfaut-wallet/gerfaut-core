@@ -7,7 +7,8 @@
     "status": {"state": "confirmed", "height": 799995, "timestamp": 1749997000},
     "confirmations": 6,
     "keychain": "external",
-    "derivation_index": 0
+    "derivation_index": 0,
+    "reused": false
   },
   "change_pending": {
     "txid": "0e9fd1596c4b1dfca8ddcd36c567f11da43cf17968a5b912f0e67c5198f643f1",
@@ -17,7 +18,8 @@
     "status": {"state": "pending"},
     "confirmations": 0,
     "keychain": "internal",
-    "derivation_index": 0
+    "derivation_index": 0,
+    "reused": true
   },
   "watched_address": {
     "txid": "3433844a443e80708d701b27c3442d17911a71d7269f6495309237829d82fbc3",
@@ -27,6 +29,7 @@
     "status": {"state": "confirmed", "height": 799900, "timestamp": 1749940000},
     "confirmations": 101,
     "keychain": null,
-    "derivation_index": null
+    "derivation_index": null,
+    "reused": false
   }
 }
