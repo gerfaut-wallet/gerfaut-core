@@ -30,7 +30,7 @@
 //! its block, both from the server that listed it, as an Electrum
 //! server's are. Two requests for the first confirmation of a block, one
 //! for each other one in it; none for a confirmation the wallet holds.
-//! One in the first years of the chain is chained to its checkpoint too
+//! One in the first years of the chain is chained to its mark too
 //! ([`read_chains`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -50,8 +50,8 @@ use futures_util::future::try_join_all;
 use super::page::PageTx;
 use super::{Client, Counts, PAGE, PARALLEL_REQUESTS};
 use crate::chain::proof::{
-    Proof, above_the_tip, chain_to_checkpoint, chained, chains_to_read, chains_up_to,
-    check_confirmation, esplora_chains, height, recheck, work_proves,
+    HeaderReads, Proof, above_the_tip, chain_to_mark, chained, chains_up_to, check_confirmation,
+    esplora_chains, height, recheck, work_proves,
 };
 use crate::chain::{
     BEHIND, CHAIN_MOVED, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts,
@@ -72,11 +72,11 @@ const LATEST: usize = 10;
 const BLOCKS_PER_REQUEST: u32 = 10;
 
 /// Requests one proving of confirmations may spend chaining them to
-/// their checkpoints ([`crate::chain::proof::esplora_chains`]): two
-/// periods at worst, four on average, about what the first sync of a
-/// wallet of a few dozen addresses costs. A confirmation whose period
-/// does not fit is left unconfirmed, and the next sync goes on, the
-/// periods chained being kept for the session.
+/// their marks ([`crate::chain::proof::esplora_chains`]): some sixty
+/// runs at worst, a hundred on average, about what the first sync of a
+/// wallet of a few dozen addresses costs. A confirmation whose run does
+/// not fit is left unconfirmed, and the next sync goes on, the runs read
+/// being kept for the session.
 const CHAIN_REQUESTS_MAX: u32 = 404;
 
 /// A block as Esplora sums it up: its height, and every field of its
@@ -728,8 +728,8 @@ async fn prove(
 /// [`above_the_tip`] without a request.
 ///
 /// A confirmation in one of the first periods of the chain, whose
-/// header costs next to nothing to forge, is chained to the checkpoint
-/// that ends its period ([`read_chains`]). One later on stands on its
+/// header costs next to nothing to forge, is chained to the mark that
+/// follows it ([`read_chains`]). One later on stands on its
 /// header's work, as Esplora sends headers ten at a time and chaining
 /// them all would cost more requests than the rest of the sync (see
 /// [`crate::chain::proof`]), and on its block's coinbase for its height
@@ -881,13 +881,13 @@ async fn prove_below_the_tip(
     Ok(times)
 }
 
-/// The chains to their checkpoints that `blocks`, proven at their
+/// The runs to their marks that `blocks`, proven at their
 /// heights in periods Esplora chains, need and this session has not
 /// read: by the height each starts at, as [`chained`] takes them. Each
-/// is read down from the end of its period, as many requests as
-/// [`CHAIN_REQUESTS_MAX`] leaves, the periods that do not fit left out:
+/// is read down from its mark, as many requests as
+/// [`CHAIN_REQUESTS_MAX`] leaves, the runs that do not fit left out:
 /// their confirmations are unsure, as are those of a chain a request
-/// failed in. A chain that does not end at its checkpoint refuses the
+/// failed in. A run that does not end at its mark refuses the
 /// server ([`crate::chain::proof::FALSE_PROOF`]).
 async fn read_chains(
     client: &Client,
@@ -896,7 +896,8 @@ async fn read_chains(
 ) -> Result<HashMap<u32, Vec<BlockHash>>, Fault> {
     let mut budget = CHAIN_REQUESTS_MAX;
     let mut read = HashMap::new();
-    for (from, count) in chains_to_read(network, blocks) {
+    let heights = blocks.iter().map(|(height, _)| *height);
+    for (from, count) in HeaderReads::of(network, heights).runs {
         let cost = count.div_ceil(BLOCKS_PER_REQUEST);
         if cost > budget {
             continue;
@@ -906,13 +907,13 @@ async fn read_chains(
             Ok(None) => continue,
             // A chain the server did not finish sending, down, rate
             // limited or turning a request away, proves nothing either
-            // way: its confirmations, and those of the periods after it,
+            // way: its confirmations, and those of the runs after it,
             // stay unsure, and the sync goes on. Failing the sync instead
             // would fail every sync of an old wallet on a server that
             // limits these reads, and send them all to the next server.
             Err(_) => break,
         };
-        let hashes = chain_to_checkpoint(network, from, &headers).ok_or_else(Fault::false_proof)?;
+        let hashes = chain_to_mark(network, from, &headers).ok_or_else(Fault::false_proof)?;
         read.insert(from, hashes);
     }
     Ok(read)

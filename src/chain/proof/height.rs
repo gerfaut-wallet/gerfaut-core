@@ -15,7 +15,7 @@
 //! elsewhere, a server would have to mine one.
 //!
 //! A height needs no request when the block is a checkpoint, the block
-//! the session's chain to a checkpoint holds there, or one this session
+//! the session's run to a mark holds there, or one this session
 //! proved already ([`known`]): by its coinbase, or chained to a block so
 //! proven, as the latest blocks a server sends are to its tip. What is
 //! proven is kept by network and hash, whatever server it was read

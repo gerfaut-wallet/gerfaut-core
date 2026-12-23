@@ -18,47 +18,50 @@
 //!
 //! A header alone costs only its period's work, and a server picks the
 //! height it claims: in the first years of the chain that work is close
-//! to nothing. So over Electrum, a confirmation in a period whose forged
-//! header would cost less than [`CHAIN_BELOW_DIFFICULTY`] is chained: the
-//! headers from its block to the end of its period, 2,016 at most, in
-//! one request unless a server sends fewer at a time, must follow one
-//! another up to the hash the checkpoints give for that block
-//! ([`chain_to_checkpoint`]). The periods
-//! read are kept for the session, whichever kind of server they were
-//! read from.
+//! to nothing. So a block the table covers is bound to one of its marks
+//! ([`mark_for`]): the hash of one block in every [`MARK_STEP`], up to
+//! the last checkpoint. The headers from the block to the mark that
+//! follows it, 63 at most, must follow one another up to that hash
+//! ([`chain_to_mark`]): the real blocks, which no amount of work can
+//! stand in for, each at its height. Over Electrum every block the marks
+//! cover is read that way, its own header among the run's
+//! ([`HeaderReads`]). The runs read are kept for the session, whichever
+//! kind of server they were read from.
 //!
 //! Esplora sends ten headers a request (`/blocks/:height`, ten blocks
-//! down from that height, every field of their headers), so a period
-//! costs up to 202 requests to chain, 101 on average, where Electrum
-//! sends it in one. Chaining every period Electrum chains would cost an
-//! old wallet ten times its first sync, and get the IP banned on
-//! blockstream.info. Over Esplora, only the periods whose forged header
-//! costs less than [`ESPLORA_CHAIN_BELOW_DIFFICULTY`] are chained, the
-//! first five years of the chain, 404 requests at most each time a sync
-//! proves its confirmations ([`esplora_chains`]); one past that budget
-//! is left unconfirmed, never refused. A confirmation from 2014 on
-//! stands on its header's work, about ten dollars of it then and up
-//! from there. Past the last checkpoint, there is no hash to chain to
+//! down from that height, every field of their headers), so a run costs
+//! up to seven requests there, where Electrum sends it in one, dozens
+//! at a time. Over Esplora, only the blocks of the periods whose forged
+//! header costs less than [`ESPLORA_CHAIN_BELOW_DIFFICULTY`] are
+//! chained, the first five years of the chain, 404 requests at most each
+//! time a sync proves its confirmations ([`esplora_chains`]); one past
+//! that budget is left unconfirmed, never refused. A confirmation from
+//! 2014 on stands on its header's work, about ten dollars of it then and
+//! up from there. Past the last mark, there is no hash to chain to
 //! either way, and the work of a recent block is the price of a forged
 //! confirmation, as it is for any wallet that reads headers.
 //!
 //! Work proves a block was mined, not where it sits. Within the table a
-//! header carries the `bits` of its period exactly, and wherever no
-//! chain to a checkpoint binds a block to its height, the coinbase of
-//! the block does ([`height`]): the tip of every server, and the block of
-//! a confirmation past what is chained.
+//! header carries the `bits` of its period exactly, and wherever no run
+//! to a mark binds a block to its height, the coinbase of the block does
+//! ([`height`]): the tip of every server, and the block of a
+//! confirmation past what is chained.
 //!
-//! The chain is read down from the end of the period, to the checkpoint
-//! that follows the block. The one before it proves nothing: a forger
-//! builds on the real block that ends the previous period as easily as
-//! on any other.
+//! The run goes up to the mark that follows the block. The one before it
+//! proves nothing: a forger builds on a real block as easily as on any
+//! other.
 //!
-//! The table is written again before each release, from the checkpoints
-//! of the latest Electrum release:
+//! The tables are written again before each release: the targets from the
+//! checkpoints of the latest Electrum release, then the marks from every
+//! header of the chain up to the last of those checkpoints, 80 bytes
+//! each, end to end. Every period of them must chain from one checkpoint
+//! to the next, so the marks are as sure as the checkpoints, whoever
+//! sent the headers:
 //!
 //! ```text
 //! curl -sSfLo /tmp/checkpoints.json https://raw.githubusercontent.com/spesmilo/electrum/<commit>/electrum/chains/mainnet/checkpoints.json
 //! GERFAUT_WRITE_TARGETS=/tmp/checkpoints.json GERFAUT_TARGETS_COMMIT=<commit> cargo test --lib the_target_table
+//! GERFAUT_WRITE_MARKS=<headers> cargo test --lib the_marks_table -- --nocapture
 //! cargo test --lib chain::proof
 //! ```
 //!
@@ -83,7 +86,7 @@
 //! the same branch for a transaction: such a branch proves nothing, and
 //! refuses no server ([`Proof::Unsure`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 
 use bdk_wallet::bitcoin::block::Header;
@@ -125,6 +128,17 @@ pub(crate) const UNPROVEN_REORGANISATION: &str =
 /// Blocks between two retargets.
 const RETARGET_PERIOD: u32 = 2_016;
 
+/// Blocks between two marks: thirty-two marks a period, the last of them
+/// its checkpoint.
+const MARK_STEP: u32 = 63;
+const _: () = assert!(RETARGET_PERIOD.is_multiple_of(MARK_STEP));
+
+/// The hash of the last block of each [`MARK_STEP`] of mainnet, blocks
+/// 62, 125, 188 and so on up to the last checkpoint, 32 bytes each, in
+/// the order they are hashed. Written by `the_marks_table` in `tests.rs`,
+/// never edited; a mark once published never changes.
+static MARKS: &[u8] = include_bytes!("proof/marks.bin");
+
 /// Periods past the table over which the target may grow four times
 /// easier each: sixteen times easier in all. The difficulty of mainnet
 /// never fell to half of what it was in any year of its history.
@@ -147,7 +161,7 @@ const BRANCH_MAX: usize = 32;
 /// could serve the real blocks of the chain at the heights it liked.
 /// Held to its period, a header is at most one period away from where
 /// it claims to be; what binds it to its very height is chaining to a
-/// checkpoint, or its coinbase ([`height`]).
+/// mark, or its coinbase ([`height`]).
 pub(crate) fn has_proof_of_work(network: Network, height: u32, header: &Header) -> bool {
     let Some(easiest) = easiest_target(network, height) else {
         return true;
@@ -438,65 +452,51 @@ pub(crate) fn forget_proven_coins(server: &str) {
     proven.retain(|(_, at, _), _| !at.contains(server));
 }
 
-/// The difficulty under which a header alone does not prove a
-/// confirmation over Electrum, and its block is chained to its period's
-/// checkpoint ([`chain_to_checkpoint`]): 4 × 10^14.
+/// The mark a block at `height` chains to: its height and hash, the
+/// first one from `height` up, the block itself when it is one. `None`
+/// on another network than mainnet, and past the last mark, where the
+/// coinbase of a block is what binds it to its height ([`height`]).
+pub(crate) fn mark_for(network: Network, height: u32) -> Option<(u32, BlockHash)> {
+    if network != Network::Mainnet {
+        return None;
+    }
+    let index = height / MARK_STEP;
+    let hash = MARKS.as_chunks().0.get(index as usize)?;
+    let hash = BlockHash::from_byte_array(*hash);
+    Some(((index + 1) * MARK_STEP - 1, hash))
+}
+
+/// The difficulty under which a confirmation read over Esplora is
+/// chained to its mark: 2^32, the first 145 periods, blocks up to
+/// 292,319 (March 2014).
 ///
 /// A forged header costs its difficulty times 2^32 hashes. Hashrate rents
 /// for about $50 a day per PH/s, what mining earns at the time of writing
 /// (October 2026: some 3.2 BTC a block at about $100,000, over some
-/// 900 EH/s), which puts 2^32 hashes at about $2.5 × 10^-9, and a header
-/// of this difficulty at about $1,000,000. Every period that has a
-/// checkpoint is easier than that today, the last at 1.26 × 10^14.
-const CHAIN_BELOW_DIFFICULTY: u128 = 400_000_000_000_000;
-
-/// The checkpoint a confirmation at `height` must chain to over
-/// Electrum, when one is needed ([`CHAIN_BELOW_DIFFICULTY`]): the height
-/// and hash of the last block of its period. None on another network
-/// than mainnet, in a period past the checkpoints, or in a period whose
-/// work proves enough.
-pub(crate) fn checkpoint_for(network: Network, height: u32) -> Option<(u32, BlockHash)> {
-    checkpoint_below(network, height, CHAIN_BELOW_DIFFICULTY)
-}
-
-/// The checkpoint at the end of the period of `height`, when the
-/// difficulty of that period is under `difficulty`.
-fn checkpoint_below(network: Network, height: u32, difficulty: u128) -> Option<(u32, BlockHash)> {
-    if network != Network::Mainnet {
-        return None;
-    }
-    let period = (height / RETARGET_PERIOD) as usize;
-    let end = targets::MAINNET_ENDS.get(period)?.parse().ok()?;
-    let bits = CompactTarget::from_consensus(targets::MAINNET_BITS[period]);
-    let params = Params::new(network.to_bitcoin());
-    (Target::from_compact(bits).difficulty(&params) < difficulty)
-        .then_some(((period as u32 + 1) * RETARGET_PERIOD - 1, end))
-}
-
-/// The difficulty under which a confirmation read over Esplora is
-/// chained to its checkpoint: 2^32, the first 145 periods, blocks up to
-/// 292,319 (March 2014).
-///
-/// Under it, a forged header costs fewer than 2^64 hashes, about $11 at
-/// the price of [`CHAIN_BELOW_DIFFICULTY`], and nothing at all in the
-/// first periods, which a CPU mines in minutes. Above it, the chain would
-/// cost too much: Esplora sends ten headers a request, so a period takes
-/// 101 requests on average and 202 at most, once per wallet, as a
-/// confirmation the wallet holds is not proven again. A wallet in use
-/// since 2014, a payment or two a month, touches a hundred periods or
-/// more, some 10,000 requests to chain, where its whole first sync costs
-/// about 1,200 (a hundred addresses, five hundred confirmations,
-/// measured against a server of the tests); blockstream.info bans an IP
-/// well before that. Under the bound, a descriptor wallet seldom pays
-/// anything, wallets that export an extended public key being few before
-/// 2014; an address watched since the early years does, a few hundred
-/// requests, once.
+/// 900 EH/s), which puts 2^32 hashes at about $2.5 × 10^-9. Under this
+/// bound, a forged header costs fewer than 2^64 hashes, about $11, and
+/// nothing at all in the first periods, which a CPU mines in minutes.
+/// Above it, a run costs up to seven requests, as Esplora sends ten
+/// headers a request, once per wallet, as a confirmation the wallet
+/// holds is not proven again. A wallet in use since 2014, a payment or
+/// two a month, touches a hundred runs or more, some hundreds of
+/// requests to chain, where its whole first sync costs about 1,200 (a
+/// hundred addresses, five hundred confirmations, measured against a
+/// server of the tests), and blockstream.info bans an IP that asks too
+/// much. Under the bound, a descriptor wallet seldom pays anything,
+/// wallets that export an extended public key being few before 2014; an
+/// address watched since the early years does, once.
 const ESPLORA_CHAIN_BELOW_DIFFICULTY: u128 = 1 << 32;
 
 /// Whether a confirmation at `height`, read over Esplora, is to be
-/// chained to its checkpoint ([`ESPLORA_CHAIN_BELOW_DIFFICULTY`]).
+/// chained to its mark ([`ESPLORA_CHAIN_BELOW_DIFFICULTY`]).
 pub(crate) fn esplora_chains(network: Network, height: u32) -> bool {
-    checkpoint_below(network, height, ESPLORA_CHAIN_BELOW_DIFFICULTY).is_some()
+    let Some(bits) = period_bits(network, height).filter(|_| mark_for(network, height).is_some())
+    else {
+        return false;
+    };
+    let target = Target::from_compact(CompactTarget::from_consensus(bits));
+    target.difficulty(Params::new(network.to_bitcoin())) < ESPLORA_CHAIN_BELOW_DIFFICULTY
 }
 
 /// Whether `headers`, the server's from `from` up, prove the blocks it
@@ -523,25 +523,25 @@ pub(crate) fn chains_up_to(
             .all(|(height, header)| has_proof_of_work(network, height, header))
 }
 
-/// The hashes of the blocks from `from` to the end of its period, read
-/// from `headers`, when they follow one another up to the hash the
-/// checkpoints give for that end ([`checkpoint_for`]): the real blocks,
-/// which no amount of work can stand in for. Remembered for the session.
-/// `None` when they do not, or when no checkpoint applies.
-pub(crate) fn chain_to_checkpoint(
+/// The hashes of the blocks from `from` up to its mark ([`mark_for`]),
+/// read from `headers`, when they follow one another up to the hash of
+/// that mark: the real blocks, which no amount of work can stand in for.
+/// Remembered for the session. `None` when they do not, or when no mark
+/// covers them.
+pub(crate) fn chain_to_mark(
     network: Network,
     from: u32,
     headers: &[Header],
 ) -> Option<Vec<BlockHash>> {
-    let (end, end_hash) = checkpoint_for(network, from)?;
-    if u32::try_from(headers.len()).ok()? != end.checked_sub(from)? + 1 {
+    let (mark, mark_hash) = mark_for(network, from)?;
+    if u32::try_from(headers.len()).ok()? != mark.checked_sub(from)? + 1 {
         return None;
     }
     let hashes: Vec<BlockHash> = headers.iter().map(Header::block_hash).collect();
     let chained = headers
         .windows(2)
         .all(|pair| pair[1].prev_blockhash == pair[0].block_hash());
-    if !chained || hashes.last() != Some(&end_hash) {
+    if !chained || hashes.last() != Some(&mark_hash) {
         return None;
     }
     remember_chained(from, &hashes);
@@ -549,23 +549,23 @@ pub(crate) fn chain_to_checkpoint(
 }
 
 /// What chaining says of a confirmation proven in the block `hash` at
-/// `height`: [`Proof::Holds`] when no chaining is needed or the block is
-/// the one the chain to the checkpoint holds there, [`Proof::False`] when
-/// it holds another, [`Proof::Unsure`] when that chain could not be read.
-/// `read` holds the chains this sync read, by the height they start at
-/// ([`chain_to_checkpoint`]); the session's are asked too.
+/// `height`: [`Proof::Holds`] when no mark covers it or the block is the
+/// one the run to its mark holds there, [`Proof::False`] when it holds
+/// another, [`Proof::Unsure`] when that run could not be read. `read`
+/// holds the runs this sync read, by the height they start at
+/// ([`chain_to_mark`]); the session's are asked too.
 pub(crate) fn chained(
     network: Network,
     height: u32,
     hash: BlockHash,
     read: &HashMap<u32, Vec<BlockHash>>,
 ) -> Proof {
-    let Some((end, _)) = checkpoint_for(network, height) else {
+    let Some((mark, _)) = mark_for(network, height) else {
         return Proof::Holds;
     };
     let in_read = read.iter().find_map(|(from, hashes)| {
-        let in_period = *from <= height && from + hashes.len() as u32 - 1 == end;
-        in_period.then(|| hashes[(height - from) as usize])
+        let in_run = *from <= height && from + hashes.len() as u32 - 1 == mark;
+        in_run.then(|| hashes[(height - from) as usize])
     });
     match in_read.or_else(|| chained_before(height)) {
         Some(real) if real == hash => Proof::Holds,
@@ -574,60 +574,106 @@ pub(crate) fn chained(
     }
 }
 
-/// The chains to the checkpoints that the confirmations of `proven`,
-/// blocks proven at their heights, need and this session has not read:
-/// for each period, the lowest height to read from, and how many headers.
-pub(crate) fn chains_to_read(network: Network, proven: &[(u32, BlockHash)]) -> Vec<(u32, u32)> {
-    let mut lowest: HashMap<u32, (u32, u32)> = HashMap::new();
-    for (height, _) in proven {
-        let Some((end, _)) = checkpoint_for(network, *height) else {
-            continue;
-        };
-        if chained_before(*height).is_some() {
-            continue;
-        }
-        let entry = lowest.entry(end).or_insert((*height, end));
-        entry.0 = entry.0.min(*height);
-    }
-    let mut reads: Vec<(u32, u32)> = lowest
-        .into_values()
-        .map(|(from, end)| (from, end - from + 1))
-        .collect();
-    reads.sort_unstable();
-    reads
+/// How the headers of blocks a wallet asks about are read over Electrum:
+/// those a mark covers in a run up to it, which binds them to their
+/// heights ([`chain_to_mark`]), the others alone. A block whose run the
+/// session holds is read alone too: only hashes are kept, and its header
+/// must be the one that hashes to it.
+pub(crate) struct HeaderReads {
+    /// The runs to read: the height each starts at, and how many headers.
+    pub(crate) runs: Vec<(u32, u32)>,
+    /// The blocks to read alone, by height.
+    pub(crate) alone: Vec<u32>,
+    /// Among them, those the session holds the hash of, taken now: what
+    /// it holds may be forgotten before they are read.
+    held: HashMap<u32, BlockHash>,
 }
 
-/// A chain to a checkpoint: the height it starts at, and the hashes from
-/// there to the end of the period.
-type Chain = (u32, Vec<BlockHash>);
+impl HeaderReads {
+    /// What the blocks at `heights` need, each height counted once.
+    pub(crate) fn of(network: Network, heights: impl IntoIterator<Item = u32>) -> Self {
+        let heights: BTreeSet<u32> = heights.into_iter().collect();
+        let mut lowest: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut alone = Vec::new();
+        let mut held = HashMap::new();
+        for height in heights {
+            let Some((mark, _)) = mark_for(network, height) else {
+                alone.push(height);
+                continue;
+            };
+            // The lowest height of a run comes first: the others are in it.
+            if lowest.contains_key(&mark) {
+                continue;
+            }
+            match chained_before(height) {
+                Some(hash) => {
+                    held.insert(height, hash);
+                    alone.push(height);
+                }
+                None => {
+                    lowest.insert(mark, height);
+                }
+            }
+        }
+        let runs = lowest
+            .into_iter()
+            .map(|(mark, from)| (from, mark - from + 1))
+            .collect();
+        HeaderReads { runs, alone, held }
+    }
 
-/// The chains to the checkpoints read in this session, by period.
-static CHAINED: LazyLock<Mutex<HashMap<u32, Chain>>> = LazyLock::new(Default::default);
+    /// Whether `header`, read alone at `height`, is not the block the
+    /// session holds there: no block under a mark is ever replaced, so
+    /// the server that sent it lies.
+    pub(crate) fn contradicts(&self, height: u32, header: &Header) -> bool {
+        self.held
+            .get(&height)
+            .is_some_and(|held| *held != header.block_hash())
+    }
+}
 
-/// Periods kept chained at most: some 64 KiB each.
-const CHAINED_MAX: usize = 64;
+/// A run to a mark: the height it starts at, and the hashes from there
+/// to the mark.
+type Run = (u32, Vec<BlockHash>);
 
-/// The block the session's chain to the checkpoints holds at `height`.
+/// The runs to the marks read in this session, by the place of their
+/// mark in the table.
+static CHAINED: LazyLock<Mutex<HashMap<u32, Run>>> = LazyLock::new(Default::default);
+
+/// Runs kept at most: some 2 KiB each, 4 MiB in all.
+const CHAINED_MAX: usize = 2_048;
+
+/// The block the session's run to a mark holds at `height`, on mainnet.
 fn chained_before(height: u32) -> Option<BlockHash> {
     let chained = CHAINED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (from, hashes) = chained.get(&(height / RETARGET_PERIOD))?;
+    let (from, hashes) = chained.get(&(height / MARK_STEP))?;
     hashes.get(height.checked_sub(*from)? as usize).copied()
 }
 
-/// Keeps a chain to a checkpoint for the session, unless one that starts
-/// lower is kept already.
+/// Keeps a run to a mark for the session, unless one that starts lower
+/// is kept already.
 fn remember_chained(from: u32, hashes: &[BlockHash]) {
     let mut chained = CHAINED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let period = from / RETARGET_PERIOD;
-    if chained.get(&period).is_some_and(|(kept, _)| *kept <= from) {
+    let mark = from / MARK_STEP;
+    if chained.get(&mark).is_some_and(|(kept, _)| *kept <= from) {
         return;
     }
     if chained.len() >= CHAINED_MAX {
         chained.clear();
     }
-    chained.insert(period, (from, hashes.to_vec()));
+    chained.insert(mark, (from, hashes.to_vec()));
+}
+
+/// Forgets the runs read below `height`: a test that counts what a proof
+/// costs starts from none.
+#[cfg(test)]
+pub(crate) fn forget_runs_below(height: u32) {
+    CHAINED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|mark, _| *mark * MARK_STEP >= height);
 }

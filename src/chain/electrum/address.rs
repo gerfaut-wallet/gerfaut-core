@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use bdk_wallet::bitcoin::block::Header;
 use bdk_wallet::bitcoin::consensus::encode::deserialize_hex;
-use bdk_wallet::bitcoin::{BlockHash, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
+use bdk_wallet::bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -40,8 +40,8 @@ use super::status::{Check, Told, Verdict, scripthash};
 use super::{MAX_LINE, Target};
 use crate::chain::esplora::{HISTORY_PAGES_PER_ROUND, HistoryRound, parse_address};
 use crate::chain::proof::{
-    Proof, ProvenCoin, above_the_tip, chain_to_checkpoint, chained, chains_to_read,
-    check_confirmation, checkpoint_for, height, proven_coin, recheck, remember_coin,
+    HeaderReads, Proof, ProvenCoin, above_the_tip, chain_to_mark, check_confirmation, height,
+    mark_for, proven_coin, recheck, remember_coin,
 };
 use crate::chain::{Fault, KEEP_MAX, Kept};
 use crate::network::Network;
@@ -187,7 +187,7 @@ pub(crate) async fn state_in_rounds_of(
                 .filter(|height| !times.contains_key(height)),
         )
         .collect();
-    let headers = block_headers(&mut connection, heights).await?;
+    let headers = block_headers(&mut connection, network, tip, heights).await?;
     let unsure = prove(&mut connection, network, tip, &unproven, &headers).await?;
     let read_again = ReadAgain {
         server: &target.url,
@@ -270,7 +270,7 @@ async fn history_in_rounds_of(
     let mut txs = read(&mut connection, &round, &ours, network, &kept, &[], &listed).await?;
     let unproven = unproven(&round, &[]);
     let heights: Vec<u32> = unproven.iter().map(|(_, height)| *height).collect();
-    let headers = block_headers(&mut connection, heights).await?;
+    let headers = block_headers(&mut connection, network, tip, heights).await?;
     let unsure = prove(&mut connection, network, tip, &unproven, &headers).await?;
     for tx in &mut txs {
         if unsure.contains(&tx.txid) {
@@ -689,43 +689,63 @@ async fn check_network(connection: &mut Connection, network: Network) -> Result<
 }
 
 /// The headers of a round, by height: those asked for, those the server
-/// sent, and the words of its refusal for those it would not.
+/// sent, and those it would not.
 struct Headers {
     asked: HashSet<u32>,
     found: HashMap<u32, Header>,
-    refused: HashMap<u32, String>,
+    refused: HashSet<u32>,
 }
 
 /// The headers of the blocks at these heights, the first ones first.
-/// Past [`MAX_HEADERS`] distinct heights the rest are not read. A header
-/// the server cannot send leaves its transactions without a time, or, to
-/// be proven, unproven.
+/// Past [`MAX_HEADERS`] distinct heights the rest are not read, nor is
+/// one above `tip`, which the server had not reached. Those a mark
+/// covers come from the run that binds them to it, as a descriptor
+/// wallet's do ([`HeaderReads`]): a run that does not end there, or a
+/// header that is not the one it holds, refuses the server. A header the
+/// server cannot send leaves its transactions without a time, or, to be
+/// proven, unproven.
 async fn block_headers(
     connection: &mut Connection,
+    network: Network,
+    tip: u32,
     heights: impl IntoIterator<Item = u32>,
 ) -> Result<Headers, Fault> {
-    let mut seen = HashSet::new();
+    let mut asked = HashSet::new();
     let heights: Vec<u32> = heights
         .into_iter()
-        .filter(|height| seen.insert(*height))
+        .filter(|height| *height <= tip && asked.insert(*height))
         .take(MAX_HEADERS)
         .collect();
     let mut headers = Headers {
         asked: heights.iter().copied().collect(),
         found: HashMap::new(),
-        refused: HashMap::new(),
+        refused: HashSet::new(),
     };
+    let reads = HeaderReads::of(network, heights);
+    for (from, run) in chains_from(connection, &reads.runs).await? {
+        chain_to_mark(network, from, &run).ok_or_else(Fault::false_proof)?;
+        headers.found.extend((from..).zip(run));
+    }
+    for (from, count) in &reads.runs {
+        if !headers.found.contains_key(from) {
+            headers.refused.extend(*from..from + count);
+        }
+    }
     connection
         .batch::<String>(
             "blockchain.block.header",
-            heights.iter().map(|height| json!([height])).collect(),
+            reads.alone.iter().map(|height| json!([height])).collect(),
             |index, answer| {
+                let height = reads.alone[index];
                 match answer.map(|hex| deserialize_hex::<Header>(&hex)) {
                     Ok(Ok(header)) => {
-                        headers.found.insert(heights[index], header);
+                        if reads.contradicts(height, &header) {
+                            return Err(CallError::Failed(Fault::false_proof()));
+                        }
+                        headers.found.insert(height, header);
                     }
-                    Err(CallError::Refused { words, .. }) => {
-                        headers.refused.insert(heights[index], words);
+                    Err(CallError::Refused { .. }) => {
+                        headers.refused.insert(height);
                     }
                     // Not a header: what it would prove is a false proof.
                     Ok(Err(_)) | Err(_) => {}
@@ -764,11 +784,9 @@ fn unproven(round: &[Picked], held: &[AddressTx]) -> Vec<(Txid, u32)> {
 /// listed the history, those whose branch leads into a block that
 /// replaced the one read ([`recheck`]), and those in a block that came in
 /// since the server gave `tip` ([`above_the_tip`]). One further above it
-/// refuses the server. An early confirmation is then chained to its
-/// checkpoint ([`chains_to_read`]): a chain that does not end there, or
-/// holds another block, refuses the server; one it would not send leaves
-/// the confirmation unsure. Past the checkpoints, the height of the block
-/// is proven by its coinbase ([`prove_height`]).
+/// refuses the server, as does a branch that leads elsewhere under a
+/// mark, where no block is ever replaced. Past the marks, the height of
+/// the block is proven by its coinbase ([`prove_height`]).
 async fn prove(
     connection: &mut Connection,
     network: Network,
@@ -777,7 +795,7 @@ async fn prove(
     headers: &Headers,
 ) -> Result<HashSet<String>, Fault> {
     let mut unsure = HashSet::new();
-    let mut proven: Vec<(Txid, u32, BlockHash)> = Vec::new();
+    let mut proven: Vec<(Txid, u32, Header)> = Vec::new();
     for (txid, height) in unproven {
         match above_the_tip(*height, tip) {
             Some(Proof::False) => return Err(Fault::false_proof()),
@@ -805,9 +823,7 @@ async fn prove(
             |index, answer| {
                 let (txid, height) = unproven[index];
                 verdicts[index] = match (answer, headers.found.get(&height)) {
-                    _ if !headers.asked.contains(&height)
-                        || headers.refused.contains_key(&height) =>
-                    {
+                    _ if !headers.asked.contains(&height) || headers.refused.contains(&height) => {
                         (Proof::Unsure, None)
                     }
                     (Ok(branch), Some(header)) => (
@@ -823,6 +839,7 @@ async fn prove(
         .await?;
     for ((txid, height), (verdict, branch)) in unproven.iter().zip(verdicts) {
         let verdict = match (verdict, branch, headers.found.get(height)) {
+            (Proof::Elsewhere, ..) if mark_for(network, *height).is_some() => Proof::False,
             (Proof::Elsewhere, Some(branch), Some(first)) => {
                 match header_again(connection, *height).await? {
                     Some(again) => recheck(network, *height, first, &again, *txid, &branch),
@@ -832,7 +849,7 @@ async fn prove(
             (verdict, _, _) => verdict,
         };
         match (verdict, headers.found.get(height)) {
-            (Proof::Holds, Some(header)) => proven.push((*txid, *height, header.block_hash())),
+            (Proof::Holds, Some(header)) => proven.push((*txid, *height, *header)),
             (Proof::Unsure, _) => {
                 unsure.insert(txid.to_string());
             }
@@ -840,35 +857,18 @@ async fn prove(
         }
     }
 
-    // Then the chains to the checkpoints the early ones need.
-    let blocks: Vec<(u32, BlockHash)> = proven
+    // Then the heights of the blocks past the marks by their coinbase,
+    // once a block, the blocks of a batch asked together.
+    let to_bind: Vec<(u32, Header)> = proven
         .iter()
-        .map(|(_, height, hash)| (*height, *hash))
-        .collect();
-    let mut read = HashMap::new();
-    for (from, headers) in chains_from(connection, &chains_to_read(network, &blocks)).await? {
-        let hashes = chain_to_checkpoint(network, from, &headers).ok_or_else(Fault::false_proof)?;
-        read.insert(from, hashes);
-    }
-    // And the heights of the blocks past the checkpoints by their
-    // coinbase, once a block, the blocks of a batch asked together.
-    let chained: Vec<(Txid, u32, Proof)> = proven
-        .into_iter()
-        .map(|(txid, at, hash)| (txid, at, chained(network, at, hash, &read)))
-        .collect();
-    let unbound =
-        |at: u32, verdict: Proof| verdict == Proof::Holds && checkpoint_for(network, at).is_none();
-    let to_bind: Vec<(u32, Header)> = chained
-        .iter()
-        .filter(|(_, at, verdict)| unbound(*at, *verdict))
-        .filter_map(|(_, at, _)| headers.found.get(at).map(|header| (*at, *header)))
+        .filter(|(_, at, _)| mark_for(network, *at).is_none())
+        .map(|(_, at, header)| (*at, *header))
         .collect();
     let heights = prove_heights(connection, network, &to_bind).await?;
-    for (txid, at, verdict) in chained {
-        let verdict = if unbound(at, verdict) {
-            heights.get(&at).copied().unwrap_or(Proof::Unsure)
-        } else {
-            verdict
+    for (txid, at, _) in proven {
+        let verdict = match mark_for(network, at) {
+            Some(_) => Proof::Holds,
+            None => heights.get(&at).copied().unwrap_or(Proof::Unsure),
         };
         match verdict {
             Proof::Holds => {}
@@ -888,48 +888,43 @@ struct HeadersAnswer {
     hex: String,
 }
 
-/// Chains to the checkpoints read at once: see
-/// [`crate::chain::electrum::sync::chains_from`], whose limit this is.
-const CHAINS_AT_ONCE: usize = 8;
-
-/// The headers of each of `reads`, a start and a count, a few reads at a
-/// time, each as [`headers_from`] reads one: what a server sends short of
-/// the count is asked for again, and a read it refuses is left out.
+/// The headers of each of `reads`, a start and a count, as many reads at
+/// once as the connection has requests waiting, each as [`headers_from`]
+/// reads one: what a server sends short of the count is asked for again,
+/// and a read it refuses is left out.
 async fn chains_from(
     connection: &mut Connection,
     reads: &[(u32, u32)],
 ) -> Result<Vec<(u32, Vec<Header>)>, Fault> {
-    let mut chains = Vec::with_capacity(reads.len());
-    for batch in reads.chunks(CHAINS_AT_ONCE) {
-        let params = batch
-            .iter()
-            .map(|(from, count)| json!([from, count]))
-            .collect();
-        let mut answers: Vec<Option<Vec<Header>>> = vec![None; batch.len()];
-        connection
-            .batch::<HeadersAnswer>("blockchain.block.headers", params, |index, result| {
-                match result {
-                    Ok(answer) => answers[index] = Some(headers_in(&answer)?),
-                    Err(CallError::Refused { .. }) => {}
-                    Err(other) => return Err(other),
-                }
-                Ok(())
-            })
-            .await?;
-        for ((from, count), answer) in batch.iter().zip(answers) {
-            let Some(mut headers) = answer else {
-                continue;
-            };
-            headers.truncate(*count as usize);
-            let got = headers.len() as u32;
-            if got < *count && got > 0 {
-                match headers_from(connection, from + got, count - got).await? {
-                    Some(more) => headers.extend(more),
-                    None => continue,
-                }
+    let params = reads
+        .iter()
+        .map(|(from, count)| json!([from, count]))
+        .collect();
+    let mut answers: Vec<Option<Vec<Header>>> = vec![None; reads.len()];
+    connection
+        .batch::<HeadersAnswer>("blockchain.block.headers", params, |index, result| {
+            match result {
+                Ok(answer) => answers[index] = Some(headers_in(&answer)?),
+                Err(CallError::Refused { .. }) => {}
+                Err(other) => return Err(other),
             }
-            chains.push((*from, headers));
+            Ok(())
+        })
+        .await?;
+    let mut chains = Vec::with_capacity(reads.len());
+    for ((from, count), answer) in reads.iter().zip(answers) {
+        let Some(mut headers) = answer else {
+            continue;
+        };
+        headers.truncate(*count as usize);
+        let got = headers.len() as u32;
+        if got < *count && got > 0 {
+            match headers_from(connection, from + got, count - got).await? {
+                Some(more) => headers.extend(more),
+                None => continue,
+            }
         }
+        chains.push((*from, headers));
     }
     Ok(chains)
 }
@@ -2121,7 +2116,9 @@ mod tests {
             kept: &tight,
         };
         let mut connection = Connection::open(&target(&server), None).await.unwrap();
-        let headers = block_headers(&mut connection, [90]).await.unwrap();
+        let headers = block_headers(&mut connection, Network::Signet, 100, [90])
+            .await
+            .unwrap();
         let refused = read_again
             .prove(&mut connection, &[(paid, 90)], &headers)
             .await

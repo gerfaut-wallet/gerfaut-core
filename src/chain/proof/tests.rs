@@ -14,6 +14,11 @@ use super::*;
 const WRITE: &str = "GERFAUT_WRITE_TARGETS";
 /// The commit of Electrum that file was read at, written in the table.
 const COMMIT: &str = "GERFAUT_TARGETS_COMMIT";
+/// The variable that has [`the_marks_table`] write the marks again, from
+/// the file of raw headers it names.
+const WRITE_MARKS: &str = "GERFAUT_WRITE_MARKS";
+/// The SHA-256 of the marks: a file damaged on its way shows here.
+const MARKS_SHA256: &str = "689475fba059c9b13b174561ddb28e5ffd87740847ea8459fb3f16f47c542f42";
 
 /// Real mainnet headers, each the last block of its period and named by
 /// the checkpoints: the first rise of the target's difficulty (period
@@ -288,6 +293,83 @@ pub(super) const MAINNET_BITS: &[u32] = &[
     out.push_str("];\n");
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/chain/proof/targets.rs");
     std::fs::write(file, out).unwrap();
+}
+
+/// The marks stand as the checkpoints would have them: thirty-two a
+/// period, the last of each its checkpoint, and each the hash of a block
+/// mined under the target of its period. With [`WRITE_MARKS`] set, they
+/// are written again instead, from every header of mainnet up to the
+/// last checkpoint, 80 bytes each, end to end:
+///
+/// ```text
+/// GERFAUT_WRITE_MARKS=<headers> cargo test --lib the_marks_table -- --nocapture
+/// ```
+#[test]
+fn the_marks_table() {
+    use bdk_wallet::bitcoin::hashes::sha256;
+    if let Ok(path) = std::env::var(WRITE_MARKS) {
+        let marks = marks_of(&std::fs::read(path).unwrap());
+        assert!(
+            marks.starts_with(MARKS),
+            "a mark once published never changes"
+        );
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/chain/proof/marks.bin");
+        std::fs::write(file, &marks).unwrap();
+        println!(
+            "{} marks, SHA-256 {}",
+            marks.len() / 32,
+            sha256::Hash::hash(&marks)
+        );
+        return;
+    }
+    assert_eq!(sha256::Hash::hash(MARKS).to_string(), MARKS_SHA256);
+    let ends = targets::MAINNET_ENDS;
+    let a_period = (RETARGET_PERIOD / MARK_STEP) as usize;
+    assert_eq!(MARKS.len(), ends.len() * a_period * 32);
+    for (period, marks) in MARKS.chunks(a_period * 32).enumerate() {
+        let bits = CompactTarget::from_consensus(targets::MAINNET_BITS[period]);
+        let hashes: Vec<BlockHash> = marks
+            .chunks(32)
+            .map(|hash| BlockHash::from_byte_array(hash.try_into().unwrap()))
+            .collect();
+        for hash in &hashes {
+            assert!(Target::from_compact(bits).is_met_by(*hash), "{hash}");
+        }
+        assert_eq!(hashes[a_period - 1].to_string(), ends[period], "{period}");
+    }
+}
+
+/// The marks of the chain whose headers, block 0 first, are in `raw`:
+/// refused unless every period follows from the checkpoint before it to
+/// its own, each header with the work and the `bits` of its period.
+fn marks_of(raw: &[u8]) -> Vec<u8> {
+    let ends = targets::MAINNET_ENDS;
+    let blocks = ends.len() * RETARGET_PERIOD as usize;
+    assert_eq!(
+        raw.len(),
+        blocks * 80,
+        "headers of blocks 0 to {}",
+        blocks - 1
+    );
+    let mut marks = Vec::with_capacity(blocks / MARK_STEP as usize * 32);
+    let mut below = BlockHash::all_zeros();
+    for (height, raw) in (0..).zip(raw.chunks(80)) {
+        let header: Header = bdk_wallet::bitcoin::consensus::deserialize(raw).unwrap();
+        assert_eq!(header.prev_blockhash, below, "{height}");
+        assert!(
+            has_proof_of_work(Network::Mainnet, height, &header),
+            "{height}"
+        );
+        below = header.block_hash();
+        if (height + 1) % RETARGET_PERIOD == 0 {
+            let end = ends[(height / RETARGET_PERIOD) as usize];
+            assert_eq!(below.to_string(), end, "{height}");
+        }
+        if (height + 1) % MARK_STEP == 0 {
+            marks.extend_from_slice(below.as_byte_array());
+        }
+    }
+    marks
 }
 
 /// The pairs of `checkpoints.json`, a list of `["<hash>", <target>]`,
@@ -567,33 +649,18 @@ fn a_branch_into_another_block_is_read_again() {
     );
 }
 
-/// Every period with a checkpoint is chained over Electrum today, as
-/// the difficulty under which a forged header costs less than a million
-/// dollars is above all of them; past the checkpoints, nothing is to
-/// chain to, and other networks chain nothing.
+/// The real headers under the last mark chain to it, others do not, and
+/// what the session read vouches for later syncs. Past the marks there is
+/// nothing to chain to.
 #[test]
-fn early_periods_chain_to_their_checkpoint() {
-    let ends = targets::MAINNET_ENDS;
-    let genesis_end: BlockHash = ends[0].parse().unwrap();
-    assert_eq!(
-        checkpoint_for(Network::Mainnet, 1_000),
-        Some((2_015, genesis_end))
-    );
-    assert_eq!(
-        checkpoint_for(Network::Mainnet, 963_640),
-        Some((963_647, REAL[3].1.parse().unwrap()))
-    );
-    assert_eq!(checkpoint_for(Network::Mainnet, 963_648), None);
-    assert_eq!(checkpoint_for(Network::Signet, 1_000), None);
-    assert_eq!(checkpoint_for(Network::Testnet4, 1_000), None);
-
+fn headers_chain_to_their_mark() {
     // The real headers under the last checkpoint chain to it.
     let real: Vec<Header> = BELOW_LAST
         .iter()
         .map(|hex| header(hex))
         .chain([last_checkpoint()])
         .collect();
-    let hashes = chain_to_checkpoint(Network::Mainnet, 963_640, &real).unwrap();
+    let hashes = chain_to_mark(Network::Mainnet, 963_640, &real).unwrap();
     assert_eq!(hashes.len(), 8);
     let read = HashMap::from([(963_640, hashes)]);
     let at = |height: u32| real[(height - 963_640) as usize].block_hash();
@@ -606,22 +673,13 @@ fn early_periods_chain_to_their_checkpoint() {
         Proof::False
     );
     // One short, one out of order, one forged: no chain.
-    assert_eq!(
-        chain_to_checkpoint(Network::Mainnet, 963_640, &real[1..]),
-        None
-    );
+    assert_eq!(chain_to_mark(Network::Mainnet, 963_640, &real[1..]), None);
     let mut swapped = real.clone();
     swapped.swap(2, 3);
-    assert_eq!(
-        chain_to_checkpoint(Network::Mainnet, 963_640, &swapped),
-        None
-    );
+    assert_eq!(chain_to_mark(Network::Mainnet, 963_640, &swapped), None);
     let mut forged = real.clone();
     forged[7].nonce ^= 1;
-    assert_eq!(
-        chain_to_checkpoint(Network::Mainnet, 963_640, &forged),
-        None
-    );
+    assert_eq!(chain_to_mark(Network::Mainnet, 963_640, &forged), None);
     // What the session read vouches for later syncs, below where it
     // starts it does not.
     assert_eq!(
@@ -632,18 +690,12 @@ fn early_periods_chain_to_their_checkpoint() {
         chained(Network::Mainnet, 963_639, at(963_640), &HashMap::new()),
         Proof::Unsure
     );
-    assert_eq!(
-        chains_to_read(Network::Mainnet, &[(963_645, at(963_645))]),
-        []
-    );
-    assert_eq!(
-        chains_to_read(
-            Network::Mainnet,
-            &[(1_000, genesis_end), (1_500, genesis_end)]
-        ),
-        [(1_000, 1_016)]
-    );
-    // A period past the checkpoints needs no chain.
+    let reads = HeaderReads::of(Network::Mainnet, [963_645]);
+    assert!(reads.runs.is_empty());
+    assert_eq!(reads.alone, [963_645]);
+    assert!(!reads.contradicts(963_645, &real[5]));
+    assert!(reads.contradicts(963_645, &real[4]));
+    // A block past the marks needs no run.
     assert_eq!(
         chained(Network::Mainnet, 963_648, at(963_640), &HashMap::new()),
         Proof::Holds
@@ -961,6 +1013,8 @@ mod servers {
     use crate::chain::electrum::Target;
     use crate::chain::{Held, Plan, Reading, Synced};
     use crate::testkit::{FakeElectrum, header_at, nowhere, script, transaction};
+
+    mod marks;
 
     /// The script the wallet of these tests is paid to.
     fn ours() -> String {
@@ -1361,11 +1415,11 @@ mod servers {
     /// The genesis block's own transaction, claimed confirmed at height
     /// 1,000 under the genesis header: a header of the first period, the
     /// work of difficulty one, which a server mines in seconds. Over
-    /// Electrum, its block does not chain to the checkpoint of its period,
+    /// Electrum, its block does not chain to the mark that follows it,
     /// and the server is refused, for a descriptor wallet and a watched
     /// address alike, where the header's work alone let it through.
     #[tokio::test]
-    async fn an_early_electrum_confirmation_must_chain_to_its_checkpoint() {
+    async fn an_early_electrum_confirmation_must_chain_to_its_mark() {
         let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
         let coinbase = genesis.txdata[0].clone();
         let early = || async {
@@ -2510,12 +2564,12 @@ mod servers {
     /// The genesis block's own transaction, claimed confirmed at height
     /// 1,000 under the genesis header: the work of difficulty one, which
     /// a server mines in seconds. Over Esplora too its block is chained
-    /// to the checkpoint of its period, read down from it ten blocks a
+    /// to the mark that follows it, read down from it ten blocks a
     /// request, and the server is refused, for a descriptor wallet and a
     /// watched address alike, where the header's work alone let it
     /// through.
     #[tokio::test]
-    async fn an_early_esplora_confirmation_must_chain_to_its_checkpoint() {
+    async fn an_early_esplora_confirmation_must_chain_to_its_mark() {
         let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
         let early = |server: &FakeMempool| {
             let mut state = server.state.lock().unwrap();
@@ -2532,8 +2586,8 @@ mod servers {
             refused.is_false_proof() && refused.contains(FALSE_PROOF),
             "{refused}"
         );
-        // From 2,015 down to 1,000: 102 requests of ten.
-        assert_eq!(asked(&server, "/blocks/"), 102);
+        // From 1,007 down to 1,000: one request of ten.
+        assert_eq!(asked(&server, "/blocks/"), 1);
 
         let server = mainnet_mempool(10).await;
         let listed = early(&server);
@@ -2615,7 +2669,7 @@ mod servers {
                 1_000,
                 genesis.header.time,
             )];
-            state.blocks_refused.insert(1_505);
+            state.blocks_refused.insert(1_007);
         }
         let state = esplora_address(&server, Network::Mainnet).await.unwrap();
         assert_eq!(state.txs[0].height, None);
@@ -2626,21 +2680,31 @@ mod servers {
         assert!(refused.is_false_proof(), "{refused}");
     }
 
-    /// A confirmation whose chain does not fit in what a sync may spend
-    /// on chains is left unconfirmed, never taken for a false proof: the
-    /// genesis header at height 10, from a server that lists one block a
-    /// request, would cost two thousand of them.
+    /// A confirmation whose run does not fit in what a sync may spend on
+    /// them is left unconfirmed, never taken for a false proof: seven old
+    /// blocks, each at the start of its run, from a server that lists one
+    /// block a request. Six runs cost 378 requests, and the seventh is
+    /// cut at the 404th.
     #[tokio::test]
     async fn an_early_esplora_confirmation_past_the_budget_is_unsure() {
-        let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
+        let _first = marks::first_blocks().await;
         let server = mainnet_mempool(1).await;
         {
             let mut state = server.state.lock().unwrap();
-            state.served.insert(10, genesis.header);
-            state.address_txs = vec![listed_coinbase(&genesis.txdata[0], 10, genesis.header.time)];
+            for height in 0..marks::FIRST_COUNT {
+                state.served.insert(height, marks::first(height));
+            }
+            state.address_txs = marks::COINBASES[1..]
+                .iter()
+                .map(|(height, hex)| {
+                    let coinbase: Transaction = deserialize_hex(hex).unwrap();
+                    listed_coinbase(&coinbase, *height, marks::first(*height).time)
+                })
+                .collect();
         }
         let state = esplora_address(&server, Network::Mainnet).await.unwrap();
-        assert_eq!(state.txs[0].height, None);
+        let confirmed = state.txs.iter().filter(|tx| tx.height.is_some()).count();
+        assert_eq!((state.txs.len(), confirmed), (7, 6));
         assert_eq!(asked(&server, "/blocks/"), 404);
     }
 
