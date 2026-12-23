@@ -10,7 +10,10 @@
 //! fingerprint included. Every answer is one line of at most
 //! [`super::MAX_LINE`] bytes, a connection reads [`super::MAX_READ`] at
 //! most, every answer together, requests go out a window at a time, and
-//! each answer has the socket timeout of the server to arrive in.
+//! each answer has the socket timeout of the server to start arriving
+//! in, then again after each part of it: a long history over a slow line
+//! takes the time it takes, and the caller's deadline ends a server that
+//! drips.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -129,7 +132,7 @@ pub(crate) struct Connection {
     reader: LineReader<ReadHalf<BoxStream>>,
     writer: WriteHalf<BoxStream>,
     next_id: u64,
-    /// How long each answer may take to arrive.
+    /// How long the server may send nothing of an answer it owes.
     timeout: Duration,
     /// Bytes read since the connection opened, and how many it may.
     read: usize,
@@ -155,8 +158,8 @@ impl Connection {
     }
 
     /// A connection over a stream already open, TLS and all, before any
-    /// call: [`Self::version`] is the one to make first. Each answer gets
-    /// `timeout` to arrive.
+    /// call: [`Self::version`] is the one to make first. The server may
+    /// send nothing of an answer for `timeout`.
     pub(crate) fn over(stream: BoxStream, timeout: Duration) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         Connection {
@@ -295,35 +298,15 @@ impl Connection {
     /// The next answer to one of the requests `waiting` for one. Lines
     /// that answer nothing asked, notifications among them, are read
     /// and dropped, within the time the answer has: lines that answer
-    /// nothing take from it as much as silence does.
+    /// nothing take from it as much as silence does. The parts of a line
+    /// still arriving each start that time again.
     async fn receive<T: DeserializeOwned>(
         &mut self,
         waiting: &HashMap<u64, usize>,
     ) -> Result<(u64, Result<T, CallError>), CallError> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         for _ in 0..MAX_STRAY {
-            let line = match tokio::time::timeout_at(deadline, self.reader.next_line()).await {
-                Err(_) => {
-                    return Err(CallError::Failed(Fault::outage(format!(
-                        "timed out after {} s",
-                        self.timeout.as_secs()
-                    ))));
-                }
-                Ok(Err(error)) if LineTooLong::is(&error) => {
-                    return Err(CallError::TooLong);
-                }
-                Ok(Err(error)) => {
-                    return Err(CallError::Failed(Fault::outage(format!(
-                        "the connection was closed: {error}"
-                    ))));
-                }
-                Ok(Ok(None)) => {
-                    return Err(CallError::Failed(Fault::outage(
-                        "the connection was closed",
-                    )));
-                }
-                Ok(Ok(Some(line))) => line,
-            };
+            let line = self.line(deadline).await?;
             self.read = self.read.saturating_add(line.len());
             if self.read > self.read_max {
                 return Err(CallError::Failed(Fault::other(format!(
@@ -360,6 +343,29 @@ impl Connection {
         Err(CallError::Failed(Fault::other(
             "the server sends answers to nothing it was asked",
         )))
+    }
+
+    /// The next line, which starts to arrive by `deadline`, and of which
+    /// the server never sends nothing for longer than the timeout.
+    async fn line(&mut self, mut deadline: tokio::time::Instant) -> Result<Vec<u8>, CallError> {
+        let outage = |words: String| CallError::Failed(Fault::outage(words));
+        loop {
+            if let Some(line) = self.reader.held_line() {
+                return Ok(line);
+            }
+            match tokio::time::timeout_at(deadline, self.reader.read_more()).await {
+                Ok(Ok(true)) => deadline = tokio::time::Instant::now() + self.timeout,
+                Ok(Ok(false)) => return Err(outage("the connection was closed".to_owned())),
+                Ok(Err(error)) if LineTooLong::is(&error) => return Err(CallError::TooLong),
+                Ok(Err(error)) => {
+                    return Err(outage(format!("the connection was closed: {error}")));
+                }
+                Err(_) => {
+                    let waited = self.timeout.as_secs();
+                    return Err(outage(format!("timed out after {waited} s")));
+                }
+            }
+        }
     }
 }
 
@@ -407,6 +413,55 @@ mod tests {
             CallError::Failed(Fault::outage("timed out after 1 s"))
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A long answer over a slow line takes the time it takes, as long as
+    /// some of it keeps coming; one that stops half-way is given up on
+    /// once nothing came for the time an answer has; and one that never
+    /// ends is given up on by whoever asked, at their own deadline.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_timed_while_nothing_of_it_comes() {
+        const SILENCE: Duration = Duration::from_secs(20);
+        let slow = |parts: usize, wait: Duration, end: bool| {
+            use tokio::io::AsyncWriteExt;
+            let (client, mut server) = tokio::io::duplex(1 << 20);
+            tokio::spawn(async move {
+                let _ = server.write_all(br#"{"id":0,"result":""#).await;
+                for _ in 0..parts {
+                    tokio::time::sleep(wait).await;
+                    let _ = server.write_all(b"ab").await;
+                }
+                if end {
+                    let _ = server.write_all(b"\"}\n").await;
+                }
+                std::future::pending::<()>().await;
+            });
+            Connection::over(Box::new(client), SILENCE)
+        };
+        let ask = |mut connection: Connection| async move {
+            connection
+                .call::<String>("blockchain.transaction.get", json!(["00"]))
+                .await
+        };
+        let started = tokio::time::Instant::now();
+        let read = ask(slow(10, Duration::from_secs(15), true)).await;
+        assert_eq!(read.unwrap(), "ab".repeat(10));
+        assert!(started.elapsed() >= Duration::from_secs(150));
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            ask(slow(2, Duration::from_secs(1), false)).await,
+            Err(CallError::Failed(Fault::outage("timed out after 20 s")))
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= SILENCE && waited <= SILENCE + Duration::from_secs(3),
+            "{waited:?}"
+        );
+
+        let dripping = slow(usize::MAX, Duration::from_secs(1), false);
+        let deadline = Duration::from_secs(600);
+        assert!(tokio::time::timeout(deadline, ask(dripping)).await.is_err());
     }
 
     /// A JSON-RPC error reads as a refusal in its words, a null one as

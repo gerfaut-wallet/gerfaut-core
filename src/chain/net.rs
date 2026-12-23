@@ -266,34 +266,49 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     /// The next line without its end, `None` once the stream is closed.
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         loop {
-            if let Some(offset) = self.buffer[self.scanned..].iter().position(|b| *b == b'\n') {
-                let end = self.scanned + offset;
-                let mut line = self.buffer[self.start..end].to_vec();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                self.start = end + 1;
-                self.scanned = self.start;
+            if let Some(line) = self.held_line() {
                 return Ok(Some(line));
             }
-            // No line end in what is held: the lines already handed out
-            // go, once, before more is read.
-            self.buffer.drain(..self.start);
-            self.start = 0;
-            self.scanned = self.buffer.len();
-            if self.buffer.len() > self.limit {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    LineTooLong,
-                ));
-            }
-            let mut chunk = [0u8; 4096];
-            let read = self.inner.read(&mut chunk).await?;
-            if read == 0 {
+            if !self.read_more().await? {
                 return Ok(None);
             }
-            self.buffer.extend_from_slice(&chunk[..read]);
         }
+    }
+
+    /// The next line without its end, when it was read whole already.
+    pub(crate) fn held_line(&mut self) -> Option<Vec<u8>> {
+        let Some(offset) = self.buffer[self.scanned..].iter().position(|b| *b == b'\n') else {
+            self.scanned = self.buffer.len();
+            return None;
+        };
+        let end = self.scanned + offset;
+        let mut line = self.buffer[self.start..end].to_vec();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        self.start = end + 1;
+        self.scanned = self.start;
+        Some(line)
+    }
+
+    /// Waits for more of the line to come, once: `false` when the stream
+    /// is closed. For a caller that times the bytes of a line, not the
+    /// line.
+    pub(crate) async fn read_more(&mut self) -> std::io::Result<bool> {
+        // The lines already handed out go, once, before more is read.
+        self.buffer.drain(..self.start);
+        self.scanned -= self.start;
+        self.start = 0;
+        if self.buffer.len() > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                LineTooLong,
+            ));
+        }
+        let mut chunk = [0u8; 4096];
+        let read = self.inner.read(&mut chunk).await?;
+        self.buffer.extend_from_slice(&chunk[..read]);
+        Ok(read > 0)
     }
 }
 
