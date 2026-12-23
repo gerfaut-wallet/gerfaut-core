@@ -18,18 +18,12 @@ use super::attempts::{Isolate, Routes};
 const REMEMBERED: usize = 32;
 
 /// The circuits of the built-in client, by identity: each has a handle of
-/// its own on the one bootstrapped client, and the routes to the onion
-/// services it reached ([`Routes`]), a second attempt included.
+/// its own on the one bootstrapped client, and the routes to the hosts it
+/// reached ([`Routes`]), a second attempt included.
 pub(super) struct Circuits<C> {
     bootstrapped: C,
     /// The most recently used last.
-    known: Mutex<Vec<(String, Arc<Own<C>>)>>,
-}
-
-/// What one identity goes out on.
-struct Own<C> {
-    client: C,
-    onion: Routes<C>,
+    known: Mutex<Vec<(String, Arc<Routes<C>>)>>,
 }
 
 impl<C: Isolate> Circuits<C> {
@@ -40,7 +34,7 @@ impl<C: Isolate> Circuits<C> {
         }
     }
 
-    fn of(&self, identity: &str) -> Arc<Own<C>> {
+    fn of(&self, identity: &str) -> Arc<Routes<C>> {
         let mut known = self
             .known
             .lock()
@@ -51,11 +45,7 @@ impl<C: Isolate> Circuits<C> {
                 if known.len() == REMEMBERED {
                     known.remove(0);
                 }
-                let client = self.bootstrapped.isolated();
-                Arc::new(Own {
-                    onion: Routes::new(client.clone()),
-                    client,
-                })
+                Arc::new(Routes::new(self.bootstrapped.isolated()))
             }
         };
         known.push((identity.to_owned(), own.clone()));
@@ -63,8 +53,7 @@ impl<C: Isolate> Circuits<C> {
     }
 
     /// The upstream side of a `CONNECT` made under `identity`, opened by
-    /// `open`: a host in the clear in one attempt, an onion service in two
-    /// ([`super::attempts`]).
+    /// `open`, in two attempts ([`super::attempts`]).
     pub(super) async fn connect<S, F, O>(
         &self,
         identity: &str,
@@ -76,12 +65,7 @@ impl<C: Isolate> Circuits<C> {
         O: Fn(C, String, u16) -> F,
         F: Future<Output = io::Result<S>>,
     {
-        let own = self.of(identity);
-        if crate::chain::is_onion_host(&host) {
-            own.onion.connect(host, port, open).await
-        } else {
-            open(own.client.clone(), host, port).await
-        }
+        self.of(identity).connect(host, port, open).await
     }
 }
 
@@ -161,22 +145,24 @@ mod tests {
         assert_eq!(client_of(&circuits, "a", "example.org", &[]).await, 1);
     }
 
-    /// An onion service that hangs moves the identity that waited on it to
-    /// a second client, which is neither that of another identity nor
-    /// taken by one.
+    /// A host that hangs, a site as an onion service, moves the identity
+    /// that waited on it to a second client, which is neither that of
+    /// another identity nor taken by one.
     #[tokio::test(start_paused = true)]
     async fn a_second_attempt_stays_within_its_identity() {
-        let circuits = circuits();
-        let a = client_of(&circuits, "a", ONION, &[]).await;
-        let b = client_of(&circuits, "b", ONION, &[]).await;
-        let second = client_of(&circuits, "a", ONION, &[a]).await;
-        assert!(![BOOTSTRAPPED, a, b].contains(&second), "{second}");
-        // It stays there, and the other stays where it was.
-        assert_eq!(client_of(&circuits, "a", ONION, &[]).await, second);
-        assert_eq!(client_of(&circuits, "b", ONION, &[]).await, b);
-        // One hang on each side: still no client in common.
-        let other = client_of(&circuits, "b", ONION, &[b]).await;
-        assert!(![BOOTSTRAPPED, a, b, second].contains(&other), "{other}");
+        for host in [ONION, "example.org"] {
+            let circuits = circuits();
+            let a = client_of(&circuits, "a", host, &[]).await;
+            let b = client_of(&circuits, "b", host, &[]).await;
+            let second = client_of(&circuits, "a", host, &[a]).await;
+            assert!(![BOOTSTRAPPED, a, b].contains(&second), "{second}");
+            // It stays there, and the other stays where it was.
+            assert_eq!(client_of(&circuits, "a", host, &[]).await, second);
+            assert_eq!(client_of(&circuits, "b", host, &[]).await, b);
+            // One hang on each side: still no client in common.
+            let other = client_of(&circuits, "b", host, &[b]).await;
+            assert!(![BOOTSTRAPPED, a, b, second].contains(&other), "{other}");
+        }
     }
 
     /// The least recently used is forgotten first, and comes back on new
