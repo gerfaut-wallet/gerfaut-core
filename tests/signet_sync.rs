@@ -14,6 +14,18 @@ fn key() -> VaultKey {
     VaultKey::Raw([1u8; 32])
 }
 
+/// The client a test finds its material with, before it opens a vault.
+/// reqwest is built without a crypto provider of its own, and the core
+/// installs one only when a vault opens.
+fn client() -> reqwest::Client {
+    let _ =
+        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "talks to public signet infrastructure"]
 async fn descriptor_wallet_full_scan_reaches_the_tip() {
@@ -83,13 +95,12 @@ async fn every_public_signet_server_can_sync_a_wallet() {
 #[tokio::test]
 #[ignore = "talks to public signet infrastructure"]
 async fn address_wallet_sees_real_history() {
-    // Pick an address with guaranteed history: an output of a recent
-    // confirmed transaction on signet. Try each public instance, same
+    // Pick an address with guaranteed history, and little of it: an
+    // output of a recent confirmed transaction on signet. The first
+    // transaction of a block pays a miner, whose address holds more
+    // history than a public server gives. Try each public instance, same
     // fallback logic the product itself uses.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap();
+    let client = client();
     let mut found = None;
     for base in Network::Signet.default_esplora_urls() {
         let fetch = async {
@@ -110,17 +121,34 @@ async fn address_wallet_sees_real_history() {
                 .json()
                 .await
                 .ok()?;
-            txs.as_array()?
+            let paid = txs
+                .as_array()?
                 .iter()
+                .skip(1)
                 .flat_map(|tx| tx["vout"].as_array().into_iter().flatten())
-                .find_map(|vout| vout["scriptpubkey_address"].as_str().map(str::to_owned))
+                .filter_map(|vout| vout["scriptpubkey_address"].as_str());
+            for address in paid.take(10) {
+                let stats: serde_json::Value = client
+                    .get(format!("{base}/address/{address}"))
+                    .send()
+                    .await
+                    .ok()?
+                    .json()
+                    .await
+                    .ok()?;
+                let count = stats["chain_stats"]["tx_count"].as_u64()?;
+                if (1..=50).contains(&count) {
+                    return Some(address.to_owned());
+                }
+            }
+            None
         };
         if let Some(address) = fetch.await {
             found = Some(address);
             break;
         }
     }
-    let address = found.expect("at least one public signet instance answers");
+    let address = found.expect("a public signet instance names a quiet address");
     let address = address.as_str();
 
     let dir = tempfile::tempdir().unwrap();
@@ -145,16 +173,13 @@ async fn address_wallet_sees_real_history() {
 
 /// A transaction already in the chain exercises every broadcast path
 /// without signing anything: the preview reads its inputs as spent,
-/// the node refuses it by name, and the status finds it confirmed.
+/// the node knows it already, and the status finds it confirmed.
 #[tokio::test]
 #[ignore = "talks to public signet infrastructure"]
 async fn broadcast_paths_answer_on_a_mined_transaction() {
-    use gerfaut_core::broadcast::TxWarningKind;
+    use gerfaut_core::broadcast::{TxReadiness, TxWarningKind};
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap();
+    let client = client();
     // A recent non-coinbase transaction, whatever instance answers.
     let mut hex = None;
     for base in Network::Signet.default_esplora_urls() {
@@ -205,7 +230,9 @@ async fn broadcast_paths_answer_on_a_mined_transaction() {
         .preview_transaction(&hex, Network::Signet)
         .await
         .unwrap();
-    assert!(preview.ready(), "a mined transaction is fully signed");
+    // Every input signed, and its coins spent in a block: no signature
+    // is asked for, and the network is sure to refuse it.
+    assert_eq!(preview.readiness, TxReadiness::Refused);
     assert!(preview.fee_sats.is_some(), "prevouts come from the chain");
     assert!(
         preview
@@ -216,16 +243,19 @@ async fn broadcast_paths_answer_on_a_mined_transaction() {
         preview.warnings
     );
 
-    let refused = manager
-        .broadcast_transaction(Network::Signet, &hex)
-        .await
-        .unwrap_err()
-        .to_string();
-    // The node's own words, whichever instance answered.
-    assert!(
-        refused.contains("already") || refused.contains("spent") || refused.contains("conflict"),
-        "{refused}"
-    );
+    // A node that still holds an output of it says it has it already,
+    // which is as good as sent. Once every output is spent it only finds
+    // the inputs gone, and refuses in its own words.
+    match manager.broadcast_transaction(Network::Signet, &hex).await {
+        Ok(report) => assert_eq!(report.txid, preview.txid),
+        Err(refused) => {
+            let refused = refused.to_string();
+            assert!(
+                refused.contains("spent") || refused.contains("conflict"),
+                "{refused}"
+            );
+        }
+    }
 
     let status = manager
         .transaction_status(Network::Signet, &hex)

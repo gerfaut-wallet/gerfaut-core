@@ -399,6 +399,52 @@ async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
     );
 }
 
+/// Asked for no wallet at all, as when every one of the backup is
+/// watched already, a restore still brings them up to the backup, adds
+/// none, and changes nothing else they hold here.
+#[tokio::test]
+async fn a_restore_of_no_wallet_still_catches_the_watched_ones_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, text, behind) = watched_and_further_backup(dir.path()).await;
+    manager
+        .rename_wallet(&behind, "Renamed here")
+        .await
+        .unwrap();
+    let before = manager.list_wallets(None).await;
+    let settings = async || serde_json::to_value(manager.settings().await).unwrap();
+    let settings_before = settings().await;
+
+    let report = manager
+        .import_backup(
+            &text,
+            BACKUP_PASSWORD,
+            &ImportChoices {
+                indexes: Some(vec![]),
+                ..ImportChoices::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(report.added.is_empty(), "{:?}", report.added);
+    assert!(!report.settings_applied);
+    let caught_up: Vec<(&str, u32)> = report
+        .caught_up
+        .iter()
+        .map(|wallet| (wallet.name.as_str(), wallet.last_receive_index))
+        .collect();
+    assert_eq!(caught_up, [("Renamed here", 9)]);
+    assert_eq!(manager.list_wallets(None).await, before);
+    assert_eq!(settings().await, settings_before);
+    assert_eq!(
+        handed_out(&manager).await,
+        [
+            ("Renamed here".to_owned(), Some(9)),
+            ("Ahead".to_owned(), Some(30)),
+        ]
+    );
+}
+
 /// A restore whose save fails catches nothing up: the watched wallet
 /// offers the addresses it offered before, in this session and the next.
 #[tokio::test]

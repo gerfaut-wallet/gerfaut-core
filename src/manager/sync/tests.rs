@@ -123,6 +123,61 @@ fn a_replaced_transaction_is_not_resurrected() {
     );
 }
 
+/// A round that ends in the middle of a block leaves the rest of it
+/// unread: what was held past the cursor stays, in its place, and one
+/// held before it that the round no longer lists is gone. A cursor that
+/// moved to another block since says nothing of that block.
+#[test]
+fn the_block_a_round_stops_in_keeps_what_the_round_did_not_reach() {
+    let tx = |txid: &str, height: u32| AddressTx {
+        txid: txid.to_owned(),
+        net_sats: 0,
+        fee_sats: None,
+        height: Some(height),
+        timestamp: None,
+        vsize: 100,
+        inputs: vec![],
+        outputs: vec![],
+        extras: None,
+    };
+    let held_after = |previous: Vec<AddressTx>| {
+        let previous = AddressWatchState {
+            txs: previous,
+            history_cursor: Some("dd".to_owned()),
+            truncated: true,
+            ..Default::default()
+        };
+        let mut fresh = AddressWatchState {
+            txs: vec![tx("aa", 900), tx("bb", 500)],
+            history_cursor: Some("bb".to_owned()),
+            truncated: true,
+            ..Default::default()
+        };
+        keep_older_history(&mut fresh, &previous);
+        assert_eq!(fresh.history_cursor.as_deref(), Some("dd"));
+        fresh.txs.into_iter().map(|tx| tx.txid).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        held_after(vec![
+            tx("aa", 900),
+            tx("gone", 500),
+            tx("bb", 500),
+            tx("cc", 500),
+            tx("dd", 100),
+        ]),
+        ["aa", "bb", "cc", "dd"]
+    );
+    assert_eq!(
+        held_after(vec![
+            tx("aa", 900),
+            tx("gone", 500),
+            tx("bb", 499),
+            tx("dd", 100),
+        ]),
+        ["aa", "bb", "dd"]
+    );
+}
+
 #[tokio::test]
 async fn load_more_history_refuses_descriptor_wallets() {
     let dir = tempfile::tempdir().unwrap();

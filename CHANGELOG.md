@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Over Electrum, a spend that version 0.1.0 kept as a payment received for its change is read again at the next sync, which corrects its amount. Version 0.1.1 stopped the wrong reading, but left the ones a wallet already held.
+- On a watched address with more transactions than one sync reads, after `load_more_history`, an older transaction left the list when the sync stopped in the middle of its block. The balance was right all along.
 
 ### Security
 

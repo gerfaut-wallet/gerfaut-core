@@ -1100,9 +1100,14 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// inside the fresh window is authoritative in `watch` (a replacement or
 /// a reorg must not be resurrected).
 ///
-/// The round ends at its cursor. What `watch` holds past it are older
-/// transactions the sync read again, an earlier version having read them
-/// wrong: each takes the place of the one held.
+/// The round ends at its cursor, which may leave the rest of that block
+/// unread. Both servers list a block's transactions in one order, so
+/// those held past the cursor in the same block were not reached and are
+/// kept; one held before it was, and is gone.
+///
+/// What `watch` holds past the cursor are older transactions the sync
+/// read again, an earlier version having read them wrong: each takes the
+/// place of the one held.
 fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchState) {
     let round = watch
         .history_cursor
@@ -1113,12 +1118,27 @@ fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchStat
     let Some(oldest_fresh) = watch.txs.iter().filter_map(|tx| tx.height).min() else {
         return;
     };
+    // Where the round stopped in what was held, if it stopped short and
+    // that transaction is still in the block it was in.
+    let stopped_at = watch.history_cursor.as_ref().and_then(|cursor| {
+        previous
+            .txs
+            .iter()
+            .position(|tx| tx.txid == *cursor && tx.height == Some(oldest_fresh))
+    });
     let known: std::collections::HashSet<&str> =
         watch.txs.iter().map(|tx| tx.txid.as_str()).collect();
     let older: Vec<AddressTx> = previous
         .txs
         .iter()
-        .filter(|tx| tx.height.is_some_and(|height| height < oldest_fresh))
+        .enumerate()
+        .filter(|(at, tx)| {
+            tx.height.is_some_and(|height| {
+                height < oldest_fresh
+                    || (height == oldest_fresh && stopped_at.is_some_and(|stop| *at > stop))
+            })
+        })
+        .map(|(_, tx)| tx)
         .filter(|tx| !known.contains(tx.txid.as_str()))
         .map(|held| {
             reread
