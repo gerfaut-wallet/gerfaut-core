@@ -577,6 +577,17 @@ impl WalletManager {
     }
 
     async fn load_more_on_route(&self, id: &str) -> CoreResult<u32> {
+        loop {
+            if let Some(added) = self.load_round(id).await? {
+                return Ok(added);
+            }
+        }
+    }
+
+    /// Reads one older round and appends it. `None` when a sync moved the
+    /// cursor while it was read: the round no longer follows what the list
+    /// ends with, and is dropped.
+    async fn load_round(&self, id: &str) -> CoreResult<Option<u32>> {
         let (meta, config, certs, cursor) = {
             let state = self.state.lock().await;
             let record = find_record(&state.payload, id)?;
@@ -594,7 +605,7 @@ impl WalletManager {
             });
         };
         let Some(cursor) = cursor else {
-            return Ok(0);
+            return Ok(Some(0));
         };
         let endpoints = self.sync_endpoints(&meta, &config, &certs, None)?;
         let proxy = self.tor_proxy_for(&endpoints).await?;
@@ -615,8 +626,11 @@ impl WalletManager {
                     let mut state = self.state.lock().await;
                     let record = find_record_mut(&mut state.payload, id)?;
                     let Some(watch) = record.address_state.as_mut() else {
-                        return Ok(0);
+                        return Ok(Some(0));
                     };
+                    if watch.history_cursor.as_ref() != Some(&cursor) {
+                        return Ok(None);
+                    }
                     let known: std::collections::HashSet<String> =
                         watch.txs.iter().map(|tx| tx.txid.clone()).collect();
                     let fresh: Vec<_> = round
@@ -633,7 +647,7 @@ impl WalletManager {
                     state.vault.save(&state.payload)?;
                     drop(state);
                     self.answered_after(endpoint, &attempts.down);
-                    return Ok(added);
+                    return Ok(Some(added));
                 }
             }
         }
@@ -1109,6 +1123,12 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// those held past the cursor in the same block were not reached and are
 /// kept; one held before it was, and is gone.
 ///
+/// A round that stops at its cursor without reaching a transaction held
+/// confirmed says nothing of what lies between the two: more may have
+/// confirmed since than one round reads. Nothing older is kept then, and
+/// the history goes on from the round's own cursor, rather than leave a
+/// gap in the list that nothing names.
+///
 /// What `watch` holds past the cursor are older transactions the sync
 /// read again, an earlier version having read them wrong: each takes the
 /// place of the one held.
@@ -1122,6 +1142,18 @@ fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchStat
     let Some(oldest_fresh) = watch.txs.iter().filter_map(|tx| tx.height).min() else {
         return;
     };
+    let held: std::collections::HashMap<&str, u32> = previous
+        .txs
+        .iter()
+        .filter_map(|tx| Some((tx.txid.as_str(), tx.height?)))
+        .collect();
+    let reaches_held = watch
+        .txs
+        .iter()
+        .any(|tx| tx.height.is_some() && held.get(tx.txid.as_str()).copied() == tx.height);
+    if watch.history_cursor.is_some() && !reaches_held {
+        return;
+    }
     // Where the round stopped in what was held, if it stopped short and
     // that transaction is still in the block it was in.
     let stopped_at = watch.history_cursor.as_ref().and_then(|cursor| {

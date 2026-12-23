@@ -5,6 +5,7 @@ use super::*;
 use crate::chain::BackendConfig;
 use crate::input::parse_input;
 use crate::manager::tests::support::{MULTIPATH, manager};
+use bdk_wallet::bitcoin::Txid;
 
 #[test]
 fn deep_history_survives_a_sync() {
@@ -176,6 +177,184 @@ fn the_block_a_round_stops_in_keeps_what_the_round_did_not_reach() {
         ]),
         ["aa", "bb", "dd"]
     );
+}
+
+/// Two transactions held unconfirmed went into the block the round stops
+/// in, one past the cursor. Nothing held confirmed is in the round, so
+/// nothing says the rest of that block was read before: the round keeps
+/// its own cursor, and "load older" reads on from there.
+#[test]
+fn a_round_that_reaches_nothing_held_keeps_its_own_cursor() {
+    let tx = |txid: &str, height: Option<u32>| AddressTx {
+        txid: txid.to_owned(),
+        net_sats: 0,
+        fee_sats: None,
+        height,
+        timestamp: None,
+        vsize: 100,
+        inputs: vec![],
+        outputs: vec![],
+        extras: None,
+    };
+    let previous = AddressWatchState {
+        txs: vec![
+            tx("p1", None),
+            tx("p2", None),
+            tx("old", Some(100)),
+            tx("older", Some(50)),
+        ],
+        history_cursor: Some("older".to_owned()),
+        truncated: true,
+        ..Default::default()
+    };
+    let mut fresh = AddressWatchState {
+        txs: vec![tx("new", Some(900)), tx("p1", Some(500))],
+        history_cursor: Some("p1".to_owned()),
+        truncated: true,
+        ..Default::default()
+    };
+    keep_older_history(&mut fresh, &previous);
+    let ids: Vec<&str> = fresh.txs.iter().map(|t| t.txid.as_str()).collect();
+    assert_eq!(ids, ["new", "p1"]);
+    assert_eq!(fresh.history_cursor.as_deref(), Some("p1"));
+    assert!(fresh.truncated);
+}
+
+/// `count` payments to the watched address of the tests, each alone in
+/// its block from height 1 on, given to `server`: their ids, oldest first.
+fn paid_in_blocks(server: &crate::testkit::FakeElectrum, count: u32) -> Vec<Txid> {
+    use crate::testkit::{ADDRESS_SCRIPT, nowhere, transaction};
+    (1..=count)
+        .map(|n| {
+            let payment = transaction(&[nowhere(0xee, n)], &[(ADDRESS_SCRIPT, 1_000)]);
+            server.add_tx(&payment);
+            payment.compute_txid()
+        })
+        .collect()
+}
+
+/// The watched address of the tests over `server`, which lists the first
+/// `listed` of `paid` ([`paid_in_blocks`]).
+fn lists(server: &crate::testkit::FakeElectrum, paid: &[Txid], listed: usize) {
+    let history: Vec<(Txid, i64)> = paid[..listed].iter().copied().zip(1..).collect();
+    server.set_history(crate::testkit::ADDRESS_SCRIPT, &history);
+    server.state.lock().unwrap().height = listed as u32;
+}
+
+/// More payments than one round reads confirm between two syncs: the
+/// list stops where the round did, says so, and "load older" reads the
+/// gap. Joined to what was held, the list had a hole nothing named.
+#[tokio::test]
+async fn more_new_payments_than_a_round_reads_leave_no_hole() {
+    use crate::chain::electrum::address::state_in_rounds_of;
+    use crate::testkit::ADDRESS;
+    let server = crate::testkit::FakeElectrum::start().await;
+    let paid = paid_in_blocks(&server, 6);
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    manager
+        .set_backend(Network::Signet, server.backend())
+        .await
+        .unwrap();
+    let parsed = parse_input(ADDRESS).unwrap();
+    let wallet = manager
+        .add_wallet("Watch", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    // A sync, its rounds two transactions long.
+    let sync = async || {
+        let mut state = manager.state.lock().await;
+        let record = find_record(&state.payload, &wallet.id).unwrap().clone();
+        let held = record.address_state.unwrap_or_default().txs;
+        let (config, certs) = state.chain_setup(Network::Signet);
+        let endpoint = chain::endpoints(&config, Network::Signet, &certs)
+            .unwrap()
+            .remove(0);
+        let Endpoint::Electrum(target) = &endpoint else {
+            panic!("an Electrum server");
+        };
+        let network = Network::Signet;
+        let watch = state_in_rounds_of(target, ADDRESS, network, None, 2, &held, None)
+            .await
+            .unwrap()
+            .unwrap();
+        apply_address_state(
+            &mut state,
+            &record.meta,
+            watch,
+            &endpoint,
+            Instant::now(),
+            true,
+        )
+        .unwrap();
+    };
+    lists(&server, &paid, 2);
+    sync().await;
+    lists(&server, &paid, paid.len());
+    sync().await;
+    let snapshot = manager.wallet_snapshot(&wallet.id).await.unwrap();
+    assert!(snapshot.truncated);
+    assert_eq!(snapshot.txs.len(), 2);
+
+    while manager.load_more_history(&wallet.id).await.unwrap() > 0 {}
+    let snapshot = manager.wallet_snapshot(&wallet.id).await.unwrap();
+    assert!(!snapshot.truncated);
+    let listed: Vec<String> = snapshot.txs.into_iter().map(|tx| tx.txid).collect();
+    let newest_first: Vec<String> = paid.iter().rev().map(Txid::to_string).collect();
+    assert_eq!(listed, newest_first);
+}
+
+/// A sync that ends while an older round is read may bring the list back
+/// up to its own cursor: the round read from the old one would leave a
+/// gap over it, so the older history is read again from the new one.
+#[tokio::test]
+async fn older_history_starts_again_where_a_sync_left_the_list() {
+    let server = crate::testkit::FakeElectrum::start().await;
+    let paid = paid_in_blocks(&server, 4);
+    lists(&server, &paid, 4);
+    let dir = tempfile::tempdir().unwrap();
+    let manager = std::sync::Arc::new(manager(dir.path()).await);
+    manager
+        .set_backend(Network::Signet, server.backend())
+        .await
+        .unwrap();
+    let parsed = parse_input(crate::testkit::ADDRESS).unwrap();
+    let wallet = manager
+        .add_wallet("Watch", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    manager.sync_wallet(&wallet.id).await.unwrap();
+    // The list down to `paid[at]`, as a round that stopped there left it.
+    let stop_at = async |at: usize| {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &wallet.id).unwrap();
+        let watch = record.address_state.as_mut().unwrap();
+        let cursor = paid[at].to_string();
+        let end = watch.txs.iter().position(|tx| tx.txid == cursor).unwrap();
+        watch.txs.truncate(end + 1);
+        watch.history_cursor = Some(cursor);
+        watch.truncated = true;
+    };
+    stop_at(1).await;
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let asked = server.histories_of(crate::testkit::ADDRESS_SCRIPT);
+    server.state.lock().unwrap().gate = Some(("blockchain.scripthash.get_history", gate.clone()));
+    let loading = tokio::spawn({
+        let (manager, id) = (manager.clone(), wallet.id.clone());
+        async move { manager.load_more_history(&id).await }
+    });
+    while server.histories_of(crate::testkit::ADDRESS_SCRIPT) == asked {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop_at(3).await;
+    gate.add_permits(100);
+
+    assert_eq!(loading.await.unwrap().unwrap(), 3);
+    let snapshot = manager.wallet_snapshot(&wallet.id).await.unwrap();
+    let listed: Vec<String> = snapshot.txs.into_iter().map(|tx| tx.txid).collect();
+    let newest_first: Vec<String> = paid.iter().rev().map(Txid::to_string).collect();
+    assert_eq!(listed, newest_first);
 }
 
 #[tokio::test]
