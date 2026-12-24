@@ -886,8 +886,10 @@ async fn prove_below_the_tip(
 /// is read down from its mark, as many requests as
 /// [`CHAIN_REQUESTS_MAX`] leaves, the runs that do not fit left out:
 /// their confirmations are unsure, as are those of a chain a request
-/// failed in. A run that does not end at its mark refuses the
-/// server ([`crate::chain::proof::FALSE_PROOF`]).
+/// failed in. The newest come first: a watched address keeps its older
+/// history down to the first one unsure, and goes on from there. A run
+/// that does not end at its mark refuses the server
+/// ([`crate::chain::proof::FALSE_PROOF`]).
 async fn read_chains(
     client: &Client,
     network: Network,
@@ -896,7 +898,7 @@ async fn read_chains(
     let mut budget = CHAIN_REQUESTS_MAX;
     let mut read = HashMap::new();
     let heights = blocks.iter().map(|(height, _)| *height);
-    for (from, count) in HeaderReads::of(network, heights).runs {
+    for (from, count) in HeaderReads::of(network, heights).runs.into_iter().rev() {
         let cost = count.div_ceil(BLOCKS_PER_REQUEST);
         if cost > budget {
             continue;

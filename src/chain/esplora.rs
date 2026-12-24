@@ -1019,7 +1019,7 @@ pub(crate) fn parse_address(address: &str, network: Network) -> Result<Address, 
 /// it is what the wallet holds, and the round is filled from there. An
 /// address paid a thousand times reads one page a sync, not forty. When
 /// what the wallet holds below would come to more than the server counts,
-/// the pages are read on.
+/// or holds one the wallet could not prove, the pages are read on.
 #[allow(
     clippy::too_many_arguments,
     reason = "two callers in this file, each with its own paging state; a struct would only rename them"
@@ -1268,10 +1268,14 @@ struct SaidCoin {
 }
 
 /// Fills a round read down to a page the wallet holds whole from the
-/// confirmed transactions it holds below that page, as many as a round
-/// takes. `None`, and nothing filled, when those and what was read
-/// would come to more than the server counts: what the wallet holds
-/// below is then not the server's history, and the pages are read on.
+/// transactions it holds below that page, as many as a round takes.
+/// `None`, and nothing filled, when those and what was read would come to
+/// more than the server counts: what the wallet holds below is then not
+/// the server's history, and the pages are read on. So are they when one
+/// the round takes is held without its height, its proof having been
+/// unsure, to prove it again, and when those held do not fill the round
+/// though the server counts more: one is missing, as an earlier version
+/// dropped those it could not prove.
 fn fill_from_held(
     client: &Client,
     txs: &mut Vec<AddressTx>,
@@ -1279,20 +1283,26 @@ fn fill_from_held(
     confirmed_so_far: usize,
     total: usize,
 ) -> Result<Option<usize>, Fault> {
-    let Some(below) = txs.iter().rev().find_map(|tx| tx.height) else {
+    let Some(last) = txs.iter().rev().find(|tx| tx.height.is_some()) else {
         return Ok(None);
     };
     let taken: std::collections::HashSet<&str> = txs.iter().map(|tx| tx.txid.as_str()).collect();
+    // By their place, newest first as the server lists them: one held
+    // without its height has nothing else to tell where it stands.
     let older: Vec<&AddressTx> = held
         .iter()
-        .filter(|tx| tx.height.is_some_and(|height| height <= below))
+        .skip_while(|tx| tx.txid != last.txid)
         .filter(|tx| !taken.contains(tx.txid.as_str()))
         .collect();
     if confirmed_so_far + older.len() > total {
         return Ok(None);
     }
     let room = (HISTORY_PAGES_PER_ROUND * PAGE).saturating_sub(confirmed_so_far);
+    let wanted = room.min(total - confirmed_so_far);
     let older: Vec<AddressTx> = older.into_iter().take(room).cloned().collect();
+    if older.len() < wanted || older.iter().any(|tx| tx.height.is_none()) {
+        return Ok(None);
+    }
     for tx in &older {
         client.keep(crate::chain::held_by(tx))?;
     }
@@ -2091,6 +2101,36 @@ mod error_tests {
         assert_eq!(arrived, fetch(Vec::new()).await);
         assert_eq!(arrived.txs.len(), 61);
         assert_eq!(arrived.txs[0].height, None);
+    }
+
+    /// A transaction the wallet holds without its height, its proof having
+    /// been unsure, is not skipped for what it holds around it: the pages
+    /// are read down to it, and it is proven again. The page after it ends
+    /// the reading. So does one missing from what it holds, as an earlier
+    /// version left it, come back.
+    #[tokio::test]
+    async fn an_address_reads_down_to_one_it_holds_unproven() {
+        use crate::testkit::{ADDRESS, FakeMempool, esplora_payment};
+        let server = FakeMempool::start(false, 0).await;
+        server.state.lock().unwrap().address_txs = (1..=100u8)
+            .map(|n| esplora_payment(n, n + 100, 1_000, true))
+            .collect();
+        let client = client_for_run(&format!("http://{}/api", server.address), None).unwrap();
+        let fetch = async |held: &[AddressTx]| {
+            let before = server.state.lock().unwrap().history_pages;
+            let state = fetch_address_state(&client, ADDRESS, Network::Signet, held)
+                .await
+                .unwrap();
+            (state, server.state.lock().unwrap().history_pages - before)
+        };
+        let (whole, _) = fetch(&[]).await;
+        let mut held = whole.txs.clone();
+        held[30].height = None;
+        held[30].timestamp = None;
+        assert_eq!(fetch(&held).await, (whole.clone(), 3));
+        held.remove(30);
+        assert_eq!(fetch(&held).await, (whole.clone(), 3));
+        assert_eq!(fetch(&whole.txs).await, (whole.clone(), 1));
     }
 
     /// A server that redirects is not followed: an Esplora instance

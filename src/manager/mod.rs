@@ -59,6 +59,10 @@ mod timelocks;
 mod updates;
 mod wallets;
 
+/// For the tests of the proofs, which plant what one left unsure in the
+/// history a sync carries over.
+#[cfg(test)]
+pub(crate) use sync::keep_older_history;
 /// For the tests of the live watch, which plant a failure as a sync
 /// would have kept it.
 #[cfg(test)]
