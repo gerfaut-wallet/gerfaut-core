@@ -64,9 +64,7 @@ pub(crate) async fn run(
     };
     let version = match connection.version().await {
         Ok(version) => version,
-        Err(CallError::Refused { words, .. } | CallError::Busy(words)) => {
-            return Err(Trouble::new(BackendProblem::ServerRefused, words));
-        }
+        Err(refused @ CallError::Refused { .. }) => return Err(asked(refused)),
         // Connected, and no Electrum answer: a TLS server hangs up on
         // a plain line, anything else is not Electrum.
         Err(error) => {
@@ -112,7 +110,8 @@ fn deserialize_header(hex: &str) -> Result<bdk_wallet::bitcoin::block::Header, T
 /// A call after the protocol was agreed on, failed.
 fn asked(error: CallError) -> Trouble {
     match error {
-        CallError::Refused { words, .. } | CallError::Busy(words) => {
+        CallError::Refused { words, .. } => {
+            let words = crate::chain::server_words(&words);
             Trouble::new(BackendProblem::ServerRefused, words)
         }
         CallError::TooLong => Trouble::new(BackendProblem::Failed, error.to_string()),
@@ -234,7 +233,7 @@ impl Way<'_> {
         let mut connection = Connection::over(Box::new(socket), budget);
         matches!(
             tokio::time::timeout(budget, connection.version()).await,
-            Ok(Ok(_) | Err(CallError::Refused { .. } | CallError::Busy(_)))
+            Ok(Ok(_) | Err(CallError::Refused { .. }))
         )
     }
 

@@ -1,5 +1,5 @@
 //! The smallest SOCKS5 server that satisfies `reqwest` (`socks5h://`)
-//! and `electrum-client`: username/password authentication (RFC 1929),
+//! and [`crate::chain::net`]: username/password authentication (RFC 1929),
 //! `CONNECT` only, the target given as a domain name, an IPv4 or an
 //! IPv6 address. It listens on loopback only and hands every stream to
 //! the connect function it is given, which is where Tor comes in. Names

@@ -58,7 +58,6 @@ use std::time::Duration;
 use bdk_wallet::bitcoin::block::Header;
 use bdk_wallet::bitcoin::consensus::encode::deserialize_hex;
 use bdk_wallet::bitcoin::{BlockHash, Txid};
-use electrum_client::GetMerkleRes;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::Instant;
@@ -70,7 +69,7 @@ use super::{
 use crate::chain::electrum::status::history_status;
 use crate::chain::electrum::{CLIENT_NAME, Target, parse, words};
 use crate::chain::net::{self, BoxStream, LineReader};
-use crate::chain::proof::{FALSE_PROOF, Proof, check_confirmation, mark_for};
+use crate::chain::proof::{Branch, FALSE_PROOF, Proof, check_confirmation, mark_for};
 use crate::chain::{ANOTHER_NETWORK, Endpoint, has_proof_of_work, is_genesis_of};
 use crate::network::Network;
 
@@ -946,7 +945,7 @@ impl Session {
             self.proofs.clear();
         }
         let branch =
-            branch.and_then(|branch| serde_json::from_value::<GetMerkleRes>(branch.clone()).ok());
+            branch.and_then(|branch| serde_json::from_value::<Branch>(branch.clone()).ok());
         let network = hub.config.network;
         let waiting: Vec<String> = self
             .provings

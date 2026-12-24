@@ -1356,21 +1356,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "electrum-client"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "436db7172bcd34f958265b9d545d247fb28c0d1be73de3042169baabd86d6f64"
-dependencies = [
- "bitcoin",
- "byteorder",
- "libc",
- "log",
- "serde",
- "serde_json",
- "winapi",
-]
-
-[[package]]
 name = "elliptic-curve"
 version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1743,7 +1728,6 @@ dependencies = [
  "chacha20poly1305",
  "ciborium",
  "data-encoding",
- "electrum-client",
  "flate2",
  "fs4",
  "futures-util",
@@ -1752,6 +1736,7 @@ dependencies = [
  "minicbor",
  "rand 0.10.3",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

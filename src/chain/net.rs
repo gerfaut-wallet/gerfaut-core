@@ -1,11 +1,10 @@
-//! The sockets of the live watcher, and of the Electrum client that
-//! reads a single address ([`crate::chain::electrum::rpc`]): TCP, the
-//! Tor proxy in front of it when the host is a hidden service, and TLS
-//! on top when the address asks for it.
+//! The sockets of the live watcher and of the Electrum client
+//! ([`crate::chain::electrum::rpc`]): TCP, the Tor proxy in front of it
+//! when the host is a hidden service, and TLS on top when the address
+//! asks for it.
 //!
-//! A sync opens its connections through `reqwest` and `electrum-client`.
-//! Neither can hold a socket open and wait on it, so the watcher opens
-//! its own, under the same three rules. An onion host is reached
+//! Everything else goes through `reqwest`, which cannot hold a socket
+//! open and wait on it, under the same three rules. An onion host is reached
 //! through the SOCKS proxy the caller resolved, by name, and refused
 //! when there is none: nothing here ever resolves one. An Electrum
 //! server presents its certificate to the verifier of
@@ -94,10 +93,13 @@ pub(crate) async fn open(
     };
     match tokio::time::timeout(budget, opening).await {
         Ok(result) => result,
-        Err(_) => Err(Fault::outage(format!(
-            "could not connect within {} s",
-            budget.as_secs()
-        ))),
+        Err(_) => {
+            let late = format!("could not connect within {} s", budget.as_secs());
+            Err(match proxy {
+                Some(_) => Fault::other(late),
+                None => Fault::outage(late),
+            })
+        }
     }
 }
 
@@ -124,8 +126,7 @@ pub(crate) async fn through_socks(
     let io = |_| fail("the proxy closed the connection");
 
     // One method, the one meant: offered both, a proxy may choose to hear
-    // no credentials, and then nothing tells this use from the others. The
-    // client of the syncs always offers both, and Tor takes the credentials.
+    // no credentials, and then nothing tells this use from the others.
     let method = match credentials {
         Some(_) => USER_PASS,
         None => NO_AUTH,
@@ -266,34 +267,49 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     /// The next line without its end, `None` once the stream is closed.
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         loop {
-            if let Some(offset) = self.buffer[self.scanned..].iter().position(|b| *b == b'\n') {
-                let end = self.scanned + offset;
-                let mut line = self.buffer[self.start..end].to_vec();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                self.start = end + 1;
-                self.scanned = self.start;
+            if let Some(line) = self.held_line() {
                 return Ok(Some(line));
             }
-            // No line end in what is held: the lines already handed out
-            // go, once, before more is read.
-            self.buffer.drain(..self.start);
-            self.start = 0;
-            self.scanned = self.buffer.len();
-            if self.buffer.len() > self.limit {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    LineTooLong,
-                ));
-            }
-            let mut chunk = [0u8; 4096];
-            let read = self.inner.read(&mut chunk).await?;
-            if read == 0 {
+            if !self.read_more().await? {
                 return Ok(None);
             }
-            self.buffer.extend_from_slice(&chunk[..read]);
         }
+    }
+
+    /// The next line without its end, when it was read whole already.
+    pub(crate) fn held_line(&mut self) -> Option<Vec<u8>> {
+        let Some(offset) = self.buffer[self.scanned..].iter().position(|b| *b == b'\n') else {
+            self.scanned = self.buffer.len();
+            return None;
+        };
+        let end = self.scanned + offset;
+        let mut line = self.buffer[self.start..end].to_vec();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        self.start = end + 1;
+        self.scanned = self.start;
+        Some(line)
+    }
+
+    /// Waits for more of the line to come, once: `false` when the stream
+    /// is closed. For a caller that times the bytes of a line, not the
+    /// line.
+    pub(crate) async fn read_more(&mut self) -> std::io::Result<bool> {
+        // The lines already handed out go, once, before more is read.
+        self.buffer.drain(..self.start);
+        self.scanned -= self.start;
+        self.start = 0;
+        if self.buffer.len() > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                LineTooLong,
+            ));
+        }
+        let mut chunk = [0u8; 4096];
+        let read = self.inner.read(&mut chunk).await?;
+        self.buffer.extend_from_slice(&chunk[..read]);
+        Ok(read > 0)
     }
 }
 
@@ -388,6 +404,21 @@ mod tests {
                 .is_err()
         );
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// A way through Tor that takes too long is this device's: the server
+    /// may be well.
+    #[tokio::test]
+    async fn a_proxy_that_never_answers_is_no_outage_of_the_server() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy = listener.local_addr().unwrap().to_string();
+        let budget = Duration::from_secs(1);
+        let late = open(ONION, 50001, Security::Plain, Some(&proxy), budget)
+            .await
+            .err()
+            .expect("nobody answers");
+        assert_eq!(late, "could not connect within 1 s");
+        assert!(!late.is_outage());
     }
 
     /// With credentials to present, no other way in is offered: a proxy

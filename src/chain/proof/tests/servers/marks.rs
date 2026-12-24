@@ -348,3 +348,43 @@ async fn the_standing_of_a_transaction_takes_its_run() {
     assert_eq!(standing(&server).await.unwrap(), (true, Some(1), 963_647));
     assert_eq!(runs(&server), [(1, 62)]);
 }
+
+/// The latest blocks a server gave are the ones its run to a mark holds,
+/// or it lies about one of the two.
+#[tokio::test]
+async fn a_run_and_the_latest_blocks_must_agree() {
+    use crate::chain::electrum::{reads, rpc::Connection};
+    let _first = first_blocks().await;
+    let server = early(&[]).await;
+    let target = Target::new(format!("tcp://{}", server.address), None);
+    let mut connection = Connection::open(&target, None).await.unwrap();
+    for (latest, agree) in [(first(5), true), (first(6), false)] {
+        forget_runs_below(FIRST_COUNT);
+        let read = HashMap::from([(5, latest)]);
+        let found = reads::headers_at(&mut connection, Network::Mainnet, vec![5], &read).await;
+        match found {
+            Ok(found) => assert!(agree && found[&5] == first(5)),
+            Err(refused) => assert!(!agree && refused.is_false_proof(), "{refused}"),
+        }
+    }
+}
+
+/// A server still catching up has no header past its tip, short of the
+/// mark or of the whole run: it is late, not a liar, and the payment
+/// stays unconfirmed.
+#[tokio::test]
+async fn a_server_short_of_the_mark_is_late_and_no_liar() {
+    let _first = first_blocks().await;
+    for kind in KINDS {
+        for missing in [31..63, 1..63] {
+            forget_runs_below(FIRST_COUNT);
+            let server = early(&[1, 63]).await;
+            server.state.lock().unwrap().headers_missing = missing.clone();
+            assert_eq!(
+                confirmed(&server, kind).await.unwrap(),
+                [63],
+                "{kind:?}, {missing:?}"
+            );
+        }
+    }
+}

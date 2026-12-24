@@ -5,7 +5,7 @@
 //! they were, and those of a server, quoted after "refused the request",
 //! choose nothing.
 //!
-//! Where a failure comes from `electrum_client` or `reqwest`, its kind is
+//! Where a failure comes from a socket or from `reqwest`, its kind is
 //! read from the error's variant and what it wraps (an I/O error's kind,
 //! a timeout, a connection that failed), not from its text. A failure the
 //! core writes as words of its own, or that reaches it as a plain string,

@@ -13,7 +13,6 @@
 //! verification off would leave a window for a man in the middle to let
 //! the probe through and answer the real connection itself.
 
-use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -169,10 +168,8 @@ pub fn is_fingerprint(value: &str) -> bool {
 /// It is ring, and it is installed rather than inferred: `rustls` can
 /// carry two backends at once, and with both compiled in the first
 /// caller to install one decides for the whole process — which is this
-/// function. Only ring is in the tree today (`electrum-client` brought
-/// `aws-lc-rs` with its TLS feature, which the core no longer turns
-/// on), but a dependency that adds the other one must not change which
-/// serves.
+/// function. Only ring is in the tree today, but a dependency that adds
+/// the other one must not change which serves.
 pub(crate) fn provider() -> Arc<CryptoProvider> {
     if CryptoProvider::get_default().is_none() {
         let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
@@ -390,17 +387,7 @@ pub(crate) fn connect(
     pin: Option<&str>,
     timeout: Duration,
 ) -> Result<rustls::StreamOwned<ClientConnection, TcpStream>, ConnectError> {
-    let socket = tcp_connect(host, port, timeout)?;
-    handshake(host, pin, socket)
-}
-
-/// The same handshake over a socket the caller opened, so it can keep a
-/// handle on the socket and shut it down from another thread.
-pub(crate) fn handshake<S: Read + Write>(
-    host: &str,
-    pin: Option<&str>,
-    mut socket: S,
-) -> Result<rustls::StreamOwned<ClientConnection, S>, ConnectError> {
+    let mut socket = tcp_connect(host, port, timeout)?;
     let handshake = Handshake::new(pin)?;
     let mut session = ClientConnection::new(handshake.config.clone(), server_name(host)?)
         .map_err(|e| ConnectError::Io(e.to_string()))?;
@@ -409,20 +396,6 @@ pub(crate) fn handshake<S: Read + Write>(
     if let Err(error) = session.complete_io(&mut socket) {
         return Err(handshake.refusal(&error));
     }
-    Ok(rustls::StreamOwned::new(session, socket))
-}
-
-/// The handshake of an `ssl://` hidden service, over the circuit the
-/// caller opened: see [`onion_config`].
-pub(crate) fn onion_handshake<S: Read + Write>(
-    host: &str,
-    mut socket: S,
-) -> Result<rustls::StreamOwned<ClientConnection, S>, ConnectError> {
-    let mut session = ClientConnection::new(onion_config()?, server_name(host)?)
-        .map_err(|e| ConnectError::Io(e.to_string()))?;
-    session
-        .complete_io(&mut socket)
-        .map_err(|e| ConnectError::Unreachable(handshake_failed(&e)))?;
     Ok(rustls::StreamOwned::new(session, socket))
 }
 
@@ -463,9 +436,9 @@ pub(crate) fn handshake_words(cause: &dyn std::fmt::Display) -> String {
 
 /// What one TLS connection to an Electrum server is opened with: the
 /// configuration carrying the trust-on-first-use verifier, and that
-/// verifier, to ask afterwards what it saw. The blocking client above
-/// and the asynchronous one of the live watcher both go through here,
-/// so a server is held to the same check whichever of the two connects.
+/// verifier, to ask afterwards what it saw. The settings' check of a
+/// certificate above and every connection that carries data both go
+/// through here, so a server is held to the same check by the two.
 pub(crate) struct Handshake {
     pub(crate) config: Arc<ClientConfig>,
     verifier: Arc<Tofu>,
@@ -537,9 +510,8 @@ pub(crate) fn public_config() -> Result<Arc<ClientConfig>, ConnectError> {
 
 /// The configuration an `ssl://` hidden service is reached with. The
 /// onion address is the key of the server and the circuit proves the
-/// endpoint holds it; a certificate on top authenticates nothing, and
-/// the blocking client does not check one there either. Never used for
-/// a host that is not an onion.
+/// endpoint holds it; a certificate on top authenticates nothing. Never
+/// used for a host that is not an onion.
 pub(crate) fn onion_config() -> Result<Arc<ClientConfig>, ConnectError> {
     let provider = provider();
     let config = ClientConfig::builder_with_provider(provider.clone())
@@ -622,17 +594,6 @@ pub(crate) fn tcp_connect(
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, ConnectError> {
-    tcp_connect_unless(host, port, timeout, || false)
-}
-
-/// [`tcp_connect`], unless its caller gave up while the name resolved,
-/// which can take seconds: nothing is then sent to the server.
-pub(crate) fn tcp_connect_unless(
-    host: &str,
-    port: u16,
-    timeout: Duration,
-    given_up: impl FnOnce() -> bool,
-) -> Result<TcpStream, ConnectError> {
     // An onion only ever goes through Tor. Whatever let one get this
     // far, the system resolver never hears its name.
     if crate::chain::is_onion_host(host) {
@@ -643,9 +604,6 @@ pub(crate) fn tcp_connect_unless(
         .map_err(|e| ConnectError::Unreachable(format!("{host} does not resolve: {e}")))?;
     let mut last = None;
     let addresses: Vec<_> = addresses.collect();
-    if given_up() {
-        return Err(ConnectError::Io("the call was abandoned".to_owned()));
-    }
     if !addresses.is_empty() {
         match super::dial::connect(addresses, timeout) {
             Ok(socket) => {
@@ -672,6 +630,8 @@ pub(crate) fn tcp_connect_unless(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use super::*;
 
     /// What a failed handshake reports of the server, the names its
@@ -839,16 +799,74 @@ mod tests {
         assert!(Fault::from(error).is_outage());
     }
 
-    /// A caller that gave up while the name resolved opens nothing.
-    #[test]
-    fn a_connection_given_up_on_is_never_opened() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tcp_connect_unless("127.0.0.1", port, Duration::from_secs(2), || true).unwrap_err();
-        std::thread::sleep(Duration::from_millis(100));
-        let error = listener.accept().unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    /// A server that signs its own certificate, for one test: the
+    /// certificate above around a key made here, whatever its signature,
+    /// which nobody reads of a certificate accepted by its fingerprint.
+    /// Its address, that fingerprint, and the lines it read.
+    async fn self_signed_server() -> (String, String, Arc<Mutex<Vec<String>>>) {
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let random = ring::rand::SystemRandom::new();
+        let algorithm = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let secret = EcdsaKeyPair::generate_pkcs8(algorithm, &random).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(algorithm, secret.as_ref(), &random).unwrap();
+        let mut der = data_encoding::HEXLOWER
+            .decode(SPOOFED_NAME_CERT.concat().as_bytes())
+            .unwrap();
+        // The bit string that holds the key, then its uncompressed point.
+        let at = der.windows(4).position(|w| w == [3, 0x42, 0, 4]).unwrap() + 3;
+        der[at..at + 65].copy_from_slice(pair.public_key().as_ref());
+        let fingerprint = fingerprint_of(&der);
+        let key = PrivatePkcs8KeyDer::from(secret.as_ref().to_vec());
+        let config = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(der)], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ssl://{}", listener.local_addr().unwrap());
+        let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+        let lines = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let mut line = String::new();
+                let _ = BufReader::new(&mut stream).read_line(&mut line).await;
+                lines.lock().unwrap().push(line);
+                let answer = b"{\"id\":0,\"result\":[\"fake\",\"1.4\"]}\n";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        (url, fingerprint, heard)
+    }
+
+    /// The certificate accepted for a server is the one that opens a
+    /// connection to it: another one there, or any before one is accepted,
+    /// is refused, named, and nothing is asked of that server.
+    #[tokio::test]
+    async fn no_certificate_but_the_accepted_one_opens_a_connection() {
+        use crate::chain::electrum::{Target, rpc::Connection};
+        let (url, fingerprint, heard) = self_signed_server().await;
+        let open = |pin: Option<String>| {
+            let target = Target::new(url.clone(), pin);
+            async move { Connection::open(&target, None).await.err() }
+        };
+        assert_eq!(open(Some(fingerprint.clone())).await, None);
+        assert_eq!(heard.lock().unwrap().len(), 1);
+
+        let other = ["AA"; 32].join(":");
+        let changed = open(Some(other.clone())).await.unwrap();
+        assert!(changed.contains(&fingerprint), "{changed}");
+        assert!(changed.contains(&other), "{changed}");
+        let unknown = open(None).await.unwrap();
+        assert!(unknown.contains(&fingerprint), "{unknown}");
+        assert_eq!(heard.lock().unwrap().len(), 1);
     }
 
     /// An Electrum server in the clear behind a TLS address answers the
