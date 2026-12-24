@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `TotalBalance` carries `pending`, what the transactions not yet in a block change in `total_sats`, which already counts them: `incoming_sats` for those that bring coins in, `outgoing_sats` for those that take coins out. A transaction counts once across the wallets, so a payment from one wallet to another only shows its fee. The field is empty once everything is settled.
 - `TxWarning` carries `masked_message`, the same caution written without its amounts, for an application that hides them. It is empty when `message` tells none.
 
+- `ErrorCode` has two more codes for a broadcast that failed. `broadcast_unanswered` is a transaction handed to a server that gave no verdict on it: it may be on the network, and sending the same one again does no harm. `broadcast_unsent` is one that no server has. Both used to come under `broadcast`, which now only means that a node refused the transaction.
 
 ### Changed
 

@@ -65,8 +65,17 @@ pub enum ErrorCode {
     /// is broken: another
     /// server, or one's own node, is the way out.
     FalseProof,
-    /// The network refused a transaction, or no backend took it.
+    /// A node refused a transaction handed to it.
     Broadcast,
+    /// A transaction was handed to a server, or may have been, and no
+    /// verdict came back: it may be on its way to the network. A screen
+    /// never calls this a refusal. Another payment signed on the belief
+    /// that this one failed would pay twice; sending this same one again
+    /// does no harm.
+    BroadcastUnanswered,
+    /// No server took a transaction, and none may have it: they could not
+    /// be reached, or turned the request away unread.
+    BroadcastUnsent,
     /// The configured backend cannot serve this request.
     BackendUnavailable,
     /// Tor is required, and no way through it could be found.
@@ -95,6 +104,8 @@ impl ErrorCode {
         ErrorCode::Sync,
         ErrorCode::FalseProof,
         ErrorCode::Broadcast,
+        ErrorCode::BroadcastUnanswered,
+        ErrorCode::BroadcastUnsent,
         ErrorCode::BackendUnavailable,
         ErrorCode::Tor,
         ErrorCode::Descriptor,
@@ -119,6 +130,8 @@ impl ErrorCode {
             ErrorCode::Sync => "sync",
             ErrorCode::FalseProof => "false_proof",
             ErrorCode::Broadcast => "broadcast",
+            ErrorCode::BroadcastUnanswered => "broadcast_unanswered",
+            ErrorCode::BroadcastUnsent => "broadcast_unsent",
             ErrorCode::BackendUnavailable => "backend_unavailable",
             ErrorCode::Tor => "tor",
             ErrorCode::Descriptor => "descriptor",
@@ -208,10 +221,21 @@ pub enum CoreError {
     #[error("sync failed via {backend}: {detail}")]
     FalseProof { backend: String, detail: String },
 
-    /// The network refused a transaction handed to it, or no backend
-    /// could be reached to try. `detail` is the node's own words.
+    /// A node refused a transaction handed to it. `detail` is the
+    /// node's own words.
     #[error("{backend} refused the transaction: {detail}")]
     Broadcast { backend: String, detail: String },
+
+    /// A transaction handed over with no verdict in return: see
+    /// [`ErrorCode::BroadcastUnanswered`]. `backend` names who has it, or
+    /// may; `detail` is what each server tried came to.
+    #[error("{backend} gave no verdict on the transaction: {detail}")]
+    BroadcastUnanswered { backend: String, detail: String },
+
+    /// A transaction no server took: see
+    /// [`ErrorCode::BroadcastUnsent`].
+    #[error("{backend} did not take the transaction: {detail}")]
+    BroadcastUnsent { backend: String, detail: String },
 
     /// The configured backend cannot serve this request
     /// (e.g. no public backend exists for regtest).
@@ -261,6 +285,8 @@ impl CoreError {
             CoreError::Sync { .. } => ErrorCode::Sync,
             CoreError::FalseProof { .. } => ErrorCode::FalseProof,
             CoreError::Broadcast { .. } => ErrorCode::Broadcast,
+            CoreError::BroadcastUnanswered { .. } => ErrorCode::BroadcastUnanswered,
+            CoreError::BroadcastUnsent { .. } => ErrorCode::BroadcastUnsent,
             CoreError::BackendUnavailable(_) => ErrorCode::BackendUnavailable,
             CoreError::Tor(_) => ErrorCode::Tor,
             CoreError::Descriptor(_) => ErrorCode::Descriptor,
@@ -355,6 +381,8 @@ mod tests {
                 "sync",
                 "false_proof",
                 "broadcast",
+                "broadcast_unanswered",
+                "broadcast_unsent",
                 "backend_unavailable",
                 "tor",
                 "descriptor",
@@ -459,6 +487,20 @@ mod tests {
                     detail: text(),
                 },
                 ErrorCode::Broadcast,
+            ),
+            (
+                CoreError::BroadcastUnanswered {
+                    backend: text(),
+                    detail: text(),
+                },
+                ErrorCode::BroadcastUnanswered,
+            ),
+            (
+                CoreError::BroadcastUnsent {
+                    backend: text(),
+                    detail: text(),
+                },
+                ErrorCode::BroadcastUnsent,
             ),
             (
                 CoreError::BackendUnavailable(text()),

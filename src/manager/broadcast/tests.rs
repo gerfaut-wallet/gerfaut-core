@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::chain::BackendConfig;
+use crate::error::ErrorCode;
 use crate::manager::tests::support::manager;
 
 /// What the loopback Esplora below does with a question it has no
@@ -1346,6 +1347,8 @@ async fn a_refusal_ends_the_broadcast_and_only_a_dead_server_passes_it_on() {
         error.to_string().contains("min relay fee not met"),
         "{error}"
     );
+    // The one that failed with the transaction in hand may have it.
+    assert_eq!(error.code(), ErrorCode::BroadcastUnanswered);
     assert!(!failing_log.lock().unwrap().is_empty());
     // A proxy's page is no refusal of the node's: the next one is asked.
     assert_eq!(walled_log.lock().unwrap().len(), 1);
@@ -1761,5 +1764,75 @@ async fn a_server_down_for_a_send_is_relegated_and_a_wall_is_not() {
             .unwrap();
         let first = crate::chain::Endpoint::Esplora(first);
         assert_eq!(order.last() == Some(&first), relegated, "{order:?}");
+    }
+}
+
+// --- how far a transaction went --------------------------------------------
+
+/// A server that hangs up with the transaction in hand gave no verdict:
+/// the failure says so under a code of its own, never as a refusal, and
+/// the same transaction sent again goes through.
+#[tokio::test]
+async fn an_answer_that_never_came_is_no_refusal() {
+    use crate::testkit::FakeElectrum;
+
+    let server = FakeElectrum::start().await;
+    server.state.lock().unwrap().cut = Some("blockchain.transaction.broadcast");
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    manager
+        .set_backend(Network::Regtest, server.backend())
+        .await
+        .unwrap();
+    let lost = manager
+        .broadcast_transaction(Network::Regtest, &signed(1))
+        .await
+        .unwrap_err();
+    let received = server
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(method, hex)| method == "blockchain.transaction.broadcast" && *hex == signed(1));
+    assert!(received, "the server read the transaction");
+    assert_eq!(lost.code(), ErrorCode::BroadcastUnanswered, "{lost}");
+    assert!(!lost.to_string().contains("refused"), "{lost}");
+
+    {
+        let mut state = server.state.lock().unwrap();
+        state.cut = None;
+        state.refuse.insert(
+            "blockchain.transaction.broadcast",
+            "sendrawtransaction RPC error -26: txn-already-in-mempool".to_owned(),
+        );
+    }
+    manager
+        .broadcast_transaction(Network::Regtest, &signed(1))
+        .await
+        .unwrap();
+    assert_eq!(manager.recent_broadcasts(Network::Regtest).await.len(), 1);
+}
+
+/// Servers that could not be reached, or turned the request away before
+/// reading it, do not have the transaction: that is neither a refusal nor
+/// a doubt. A node's refusal after them is one.
+#[tokio::test]
+async fn a_transaction_no_server_got_is_said_not_sent() {
+    let refusal = "sendrawtransaction RPC error -26: min relay fee not met";
+    for (last, code) in [
+        (Takes::Walled, ErrorCode::BroadcastUnsent),
+        (Takes::No(refusal), ErrorCode::Broadcast),
+    ] {
+        let (walled, _) = esplora_taking(Takes::Walled).await;
+        let (last, _) = esplora_taking(last).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_stand_in, manager) =
+            rotating(dir.path(), &[nobody_there().await, walled, last]).await;
+        let error = manager
+            .broadcast_transaction(Network::Regtest, &signed(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
     }
 }

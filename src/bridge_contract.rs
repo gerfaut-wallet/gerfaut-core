@@ -3483,6 +3483,14 @@ fn errors() -> Vec<Fixture> {
             backend: text("electrum.example.org"),
             detail: text("bad-txns-inputs-missingorspent"),
         },
+        CoreError::BroadcastUnanswered {
+            backend: text("electrum.example.org"),
+            detail: text("the server closed the connection"),
+        },
+        CoreError::BroadcastUnsent {
+            backend: text("electrum.example.org"),
+            detail: text("host not found"),
+        },
         CoreError::BackendUnavailable(text("no public backend for regtest")),
         CoreError::Tor(text("no Tor answers on 127.0.0.1:9050")),
         CoreError::Descriptor(text("the policy lets anyone spend")),

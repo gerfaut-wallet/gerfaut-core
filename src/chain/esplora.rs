@@ -375,8 +375,10 @@ impl Client {
     /// answers with. Only the node's verdict comes back as a refusal: a
     /// 400 whose body, held to a few kilobytes, is bitcoind's refusal in
     /// the words of electrs ([`crate::chain::node_verdict`]). Any other
-    /// status, a proxy's page, a 2xx that is no txid, is the way there
-    /// failing.
+    /// status, a proxy's page, a 2xx that is no txid, is no verdict. The
+    /// transaction may have left all the same ([`Failure::Unanswered`]),
+    /// unless no connection was made or the status says the request was
+    /// turned away, as a rate limit or a wall in front of the server does.
     async fn post_tx(&self, tx: &Transaction) -> Result<Txid, Failure> {
         let response = self
             .http
@@ -384,17 +386,31 @@ impl Client {
             .body(bdk_wallet::bitcoin::consensus::encode::serialize_hex(tx))
             .send()
             .await
-            .map_err(|e| Failure::Transport(describe_request(&e, self.budget)))?;
+            .map_err(|e| {
+                let fault = describe_request(&e, self.budget);
+                if e.is_connect() || e.is_builder() {
+                    Failure::Transport(fault)
+                } else {
+                    Failure::Unanswered(fault)
+                }
+            })?;
         let status = response.status().as_u16();
+        let without_verdict = |fault| {
+            if (300..500).contains(&status) {
+                Failure::Transport(fault)
+            } else {
+                Failure::Unanswered(fault)
+            }
+        };
         let body = self
             .body(response, REFUSAL_MAX)
             .await
-            .map_err(Failure::Transport)?;
+            .map_err(without_verdict)?;
         let text = String::from_utf8_lossy(&body);
         if (200..300).contains(&status) {
             // Esplora answers with the txid, and nothing else.
             return text.trim().parse().map_err(|_| {
-                Failure::Transport(Fault::other(format!(
+                without_verdict(Fault::other(format!(
                     "the server answered {} instead of a txid",
                     crate::chain::server_words(text.trim())
                 )))
@@ -405,7 +421,7 @@ impl Client {
         {
             return Err(Failure::Refused(words));
         }
-        Err(Failure::Transport(describe_status(status)))
+        Err(without_verdict(describe_status(status)))
     }
 }
 
@@ -1568,7 +1584,8 @@ mod error_tests {
     /// refusal only when a 400 carries the node's verdict in the words of
     /// electrs, Blockstream's or mempool.space's; anything else, another
     /// status, a proxy's page, a node warming up, a body that is no txid,
-    /// is the way there failing, and the next endpoint may be asked.
+    /// is the way there failing, and the next endpoint may be asked. One
+    /// that failed once it had the transaction may have passed it on.
     #[tokio::test]
     async fn only_the_nodes_verdict_refuses_a_posted_transaction() {
         let tx = Transaction {
@@ -1586,6 +1603,7 @@ mod error_tests {
         let refused = |words: &str| Err(Failure::Refused(words.to_owned()));
         let transport = |text: &str| Err::<Txid, _>(Failure::Transport(Fault::other(text)));
         let down = |text: &str| Err::<Txid, _>(Failure::Transport(Fault::outage(text)));
+        let unanswered = |fault: Fault| Err::<Txid, _>(Failure::Unanswered(fault));
         let txid = tx.compute_txid().to_string();
         for (status, body, expected) in [
             ("200 OK", txid.as_str(), Ok(tx.compute_txid())),
@@ -1642,13 +1660,15 @@ mod error_tests {
             (
                 "503 Service Unavailable",
                 "busy",
-                down("HTTP 503: server error"),
+                unanswered(Fault::outage("HTTP 503: server error")),
             ),
             ("429 Too Many Requests", "", down("HTTP 429: rate limited")),
             (
                 "200 OK",
                 "<html>maintenance</html>",
-                transport("the server answered <html>maintenance</html> instead of a txid"),
+                unanswered(Fault::other(
+                    "the server answered <html>maintenance</html> instead of a txid",
+                )),
             ),
         ] {
             let (address, _) = answering(vec![answer(status, body)]).await;

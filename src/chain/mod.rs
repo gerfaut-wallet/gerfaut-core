@@ -1162,13 +1162,38 @@ pub(crate) enum Failure {
     /// proxy's page, an answer that is not the protocol, a request the
     /// server turned away. Nothing was said about the transaction, and
     /// the next endpoint may be asked. Its kind says whether the server
-    /// itself is down ([`FaultKind::Outage`]).
+    /// itself is down ([`FaultKind::Outage`]). Of a transaction being
+    /// sent, it says one thing more: the server does not have it.
     Transport(Fault),
+    /// Only of a transaction being sent: it was handed over, or may have
+    /// been, and what came back is no verdict of the node's. The server
+    /// may have passed it on before it failed. The next endpoint may be
+    /// asked as well: the same transaction sent twice is one transaction.
+    Unanswered(Fault),
     /// The node itself turned the transaction down, in these words: a
     /// verdict recognised as bitcoind's ([`node_verdict`]). That is the
     /// answer: another operator's node would say the same, and seeing
     /// the transaction would cost it its privacy for nothing.
     Refused(String),
+}
+
+impl Failure {
+    /// What went wrong on the way, `None` for a node's verdict.
+    pub(crate) fn fault(&self) -> Option<&Fault> {
+        match self {
+            Failure::Transport(fault) | Failure::Unanswered(fault) => Some(fault),
+            Failure::Refused(_) => None,
+        }
+    }
+
+    /// The same failure once the transaction is known to have been handed
+    /// over: whatever failed then failed after it left.
+    fn once_handed(self) -> Failure {
+        match self {
+            Failure::Transport(fault) => Failure::Unanswered(fault),
+            other => other,
+        }
+    }
 }
 
 /// The node's own words when `message` is bitcoind's verdict on a
@@ -1362,7 +1387,7 @@ pub(crate) async fn broadcast(
         Ok(answered) if answered == txid => Ok(()),
         // No verdict of the node's: a server that says it took another
         // transaction has not said it took this one.
-        Ok(answered) => Err(Failure::Transport(Fault::other(format!(
+        Ok(answered) => Err(Failure::Unanswered(Fault::other(format!(
             "the server answered with the txid {answered}, not {txid}"
         )))),
         // The node says it holds it already. The same server is asked for
@@ -1373,11 +1398,11 @@ pub(crate) async fn broadcast(
         Err(Failure::Refused(words)) if already_known(&words) => {
             match fetch_tx(endpoint, txid, proxy).await {
                 Ok(Some(held)) if held.compute_txid() == txid => Ok(()),
-                Ok(Some(_)) => Err(Failure::Transport(Fault::other(format!(
+                Ok(Some(_)) => Err(Failure::Unanswered(Fault::other(format!(
                     "the server handed over another transaction as {txid}"
                 )))),
                 Ok(None) => Ok(()),
-                Err(failure) => Err(failure),
+                Err(failure) => Err(failure.once_handed()),
             }
         }
         Err(failure) => Err(failure),
