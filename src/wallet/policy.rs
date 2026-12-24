@@ -1035,10 +1035,12 @@ impl Remaining {
     }
 
     /// Known figures rank by their seconds, an unknown one after them.
-    fn rank(&self) -> (u8, u64) {
+    /// Long after the last sync, several locks can be down to the one
+    /// block that is always left: the blocks past the tip tell them apart.
+    fn rank(&self) -> (u8, u64, u32) {
         match self.remaining_seconds {
-            Some(seconds) => (0, seconds),
-            None => (1, 0),
+            Some(seconds) => (0, seconds, self.remaining_blocks.unwrap_or(0)),
+            None => (1, 0, 0),
         }
     }
 
@@ -1218,16 +1220,16 @@ enum Estimate {
 }
 
 impl Estimate {
-    fn rank(self) -> (u8, u64) {
+    fn rank(self) -> (u8, u64, u32) {
         match self {
-            Estimate::Open => (0, 0),
+            Estimate::Open => (0, 0, 0),
             Estimate::Later(remaining) => {
-                let (unknown, seconds) = remaining.rank();
-                (1 + unknown, seconds)
+                let (unknown, seconds, blocks) = remaining.rank();
+                (1 + unknown, seconds, blocks)
             }
-            Estimate::Waiting => (3, 0),
-            Estimate::NoCoins => (4, 0),
-            Estimate::Never => (5, 0),
+            Estimate::Waiting => (3, 0, 0),
+            Estimate::NoCoins => (4, 0, 0),
+            Estimate::Never => (5, 0, 0),
         }
     }
 }

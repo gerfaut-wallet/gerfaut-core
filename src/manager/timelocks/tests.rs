@@ -18,7 +18,7 @@ use crate::prefs::{PreferencesChange, Unit};
 use crate::testkit::{nowhere, transaction};
 use crate::timelock::{AlertPaths, MutedUntil, Threshold, TimelockStanding};
 use crate::wallet::meta::SyncStamp;
-use crate::wallet::policy::{BranchTone, CoinState};
+use crate::wallet::policy::{BranchTone, CoinState, LockState};
 
 // Public signet keys the other tests use.
 const K1: &str = "tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M";
@@ -366,6 +366,26 @@ async fn what_the_budget_holds_back_is_said_later() {
     assert_eq!(unsaid, 3);
 }
 
+/// An opening the budget held back was not handed over: it is, at the
+/// next chance, and those already posted are not.
+#[tokio::test]
+async fn an_opening_the_budget_holds_back_is_said_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = manager(dir.path()).await;
+    let now = now_secs();
+    let budget = crate::live::notice::BUDGET;
+    for n in 0..budget + 2 {
+        holding(&opened, &format!("W{n}"), RECOVERY + n, &[0], now).await;
+    }
+    notify(&opened, true).await;
+    assert_eq!(posted(&opened, true, now).await.len() as u32, budget);
+    drop(opened);
+    // A new run, for the budget to be whole again.
+    let reopened = WalletManager::open(dir.path(), key()).unwrap();
+    assert_eq!(posted(&reopened, true, now + 60).await.len(), 3);
+    assert!(posted(&reopened, true, now + 120).await.is_empty());
+}
+
 /// Where a transaction would name neither wallet nor amount, a timelock
 /// names neither wallet nor path.
 #[tokio::test]
@@ -508,6 +528,46 @@ async fn a_path_that_opens_under_a_pending_spend_is_said() {
     );
 }
 
+/// The path that was coming near when the renewal was sent opens at the
+/// next block, before the renewal is in one: it is said open.
+#[tokio::test]
+async fn a_path_near_when_its_coin_was_spent_is_said_once_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let id = holding(&manager, "Close", RECOVERY, &[1], now).await;
+    notify(&manager, true).await;
+    assert_eq!(
+        posted(&manager, true, now).await,
+        words(&[("Close", "Recovery opens in about 10 minutes")])
+    );
+    {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &id).unwrap();
+        let coin = engine.list_unspent().next().unwrap().outpoint;
+        let tx = transaction(&[coin], &[("51", 49_000)]);
+        engine.apply_unconfirmed_txs([(tx, now)]);
+    }
+    assert!(posted(&manager, true, now + 60).await.is_empty());
+    {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &id).unwrap();
+        let block = BlockId {
+            height: TIP + 1,
+            hash: BlockHash::hash(&(TIP + 1).to_be_bytes()),
+        };
+        let update = bdk_wallet::Update {
+            chain: Some(engine.latest_checkpoint().push(block).unwrap()),
+            ..bdk_wallet::Update::default()
+        };
+        engine.apply_update(update).unwrap();
+    }
+    assert_eq!(
+        posted(&manager, true, now + 600).await,
+        words(&[("Close", "Recovery is open")])
+    );
+}
+
 /// Thirty hours after the last sync, the policy page and the alert give
 /// the same days, in the tone of a lock that is near, and the date the
 /// last sync gave. The blocks stay those of the tip the page names.
@@ -536,6 +596,37 @@ async fn the_policy_page_counts_as_the_alert_does() {
     assert_eq!(shown, said);
     assert_eq!(shown.remaining_blocks, Some(left));
     assert_eq!(shown.unlocks_at_unix, Some(synced + u64::from(left) * 600));
+
+    // Not opened for weeks, the alert has stopped at two days, and the
+    // page still gives the days that are left.
+    let page = manager.policy_at(&id, synced + 20 * DAY).await.unwrap();
+    let CoinState::Locked { until: shown } = page.branches[1].coins[0].state else {
+        panic!("not locked");
+    };
+    assert_eq!(
+        shown.remaining_seconds,
+        Some(u64::from(left) * 600 - 20 * DAY)
+    );
+    assert_eq!(shown.unlocks_at_unix, Some(synced + u64::from(left) * 600));
+}
+
+/// Days after the last sync, two coins are both down to the block that is
+/// always left. The one that needed fewer is still the next to open,
+/// whichever is listed first.
+#[tokio::test]
+async fn the_next_coin_is_the_one_with_fewer_blocks_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    for (n, left) in [[1, 3], [3, 1]].iter().enumerate() {
+        let recovery = RECOVERY + n as u32;
+        let id = holding(&manager, "Two", recovery, left, now - DAY).await;
+        let page = manager.policy_at(&id, now).await.unwrap();
+        let LockState::PerCoin { next, .. } = page.branches[1].timelocks[0].state else {
+            panic!("not counted by coin");
+        };
+        assert_eq!(next.unwrap().remaining_blocks, Some(1), "{left:?}");
+    }
 }
 
 /// The policy page tones a path by the same threshold as the alerts, the

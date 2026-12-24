@@ -197,6 +197,7 @@ impl WalletManager {
                 Ok(())
             })?;
             state.engines.remove(id);
+            state.openings.remove(id);
             state
                 .orders
                 .retain(|script, _| !traces.scripts.contains(script));
@@ -329,8 +330,9 @@ impl WalletManager {
     /// The wallet's spending policy: its keys, its branches, and where
     /// every timelock stands against the tip and the coins, near under
     /// the threshold of the timelock alerts and counted from the same
-    /// moment ([`crate::timelock`]). A watched address has no descriptor
-    /// to read.
+    /// block ([`crate::timelock`]). The alerts stop counting two days
+    /// after the last sync; the page, which says when that was, goes on
+    /// with the clock. A watched address has no descriptor to read.
     pub async fn policy(&self, id: &str) -> CoreResult<PolicySnapshot> {
         self.policy_at(id, now_secs()).await
     }
@@ -346,8 +348,9 @@ impl WalletManager {
             .meta
             .last_sync
             .as_ref()
-            .map_or(Moment::at(now), |stamp| {
-                record.timelocks.moment(stamp.at, now)
+            .map_or(Moment::at(now), |stamp| Moment {
+                now,
+                ..record.timelocks.moment(stamp.at, now)
             });
         let close_seconds = record
             .meta

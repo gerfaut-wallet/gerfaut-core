@@ -671,17 +671,21 @@ impl TimelockMarks {
     /// Takes note of the tip a sync found, a block of `time`. One no
     /// higher than the last changes nothing: the chain did not move. One
     /// far lower is another chain, the last was a server's mistake or a
-    /// lie.
+    /// lie. A block may carry an earlier time than the one before it: the
+    /// time reached stays, or a date just passed would be ahead again, and
+    /// its path said open twice. A time still to come when it was read is
+    /// only held to that reading.
     pub(crate) fn saw_tip(&mut self, height: u32, time: u64, now: u64) {
-        if self.tip.is_none_or(|tip| {
-            height > tip.height || height.saturating_add(TIP_LAG_MAX) < tip.height
-        }) {
-            self.tip = Some(Tip {
-                height,
-                time,
-                since: now,
-            });
-        }
+        let reached = match self.tip {
+            Some(tip) if height > tip.height => tip.time.min(tip.since),
+            Some(tip) if height.saturating_add(TIP_LAG_MAX) >= tip.height => return,
+            _ => 0,
+        };
+        self.tip = Some(Tip {
+            height,
+            time: time.max(reached),
+            since: now,
+        });
     }
 
     /// The time the policy of a wallet synced then is read at, for its
@@ -709,7 +713,9 @@ impl TimelockMarks {
     /// not when a sync first found it: a server that hands out old
     /// blocks one by one, or that stopped before it was first asked,
     /// would hide how far behind it is. A block that claims a time to
-    /// come is counted from when it was found.
+    /// come is counted from when it was found. A device whose clock runs
+    /// hours ahead counts as many hours too few on its locks in blocks:
+    /// the alert comes that much sooner, and never says a path open.
     fn tip_read_at(&self, last_sync: u64) -> u64 {
         self.tip
             .map(|tip| tip.time.min(tip.since))

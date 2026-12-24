@@ -679,6 +679,25 @@ fn a_server_that_trails_the_chain_holds_no_alert_back() {
     );
 }
 
+/// A block may carry an earlier time than the one before it. A date the
+/// chain passed stays passed, and its opening is said once.
+#[test]
+fn an_earlier_block_time_closes_nothing() {
+    let settings = settings();
+    let date = NOW - DAY;
+    let descriptor = format!("wsh(or_d(pk({A}/0/*),and_v(v:pkh({B}/0/*),after({date}))))");
+    let mut marks = TimelockMarks::default();
+    let mut said = Vec::new();
+    for (n, block_time) in [(0, date + 60), (1, date - 600), (2, date + 1_200)] {
+        marks.saw_tip(TIP + n, block_time, NOW);
+        let coins = vec![mined("aa", TIP)];
+        let reading = read_marked(&descriptor, coins, &rules(&settings), 0, &marks);
+        said.extend(say(&mut marks, &reading, NOW + u64::from(n) * 2 * DAY));
+    }
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].standing, TimelockStanding::Open);
+}
+
 /// A server stopped ten days before it was first read is ten days behind
 /// all the same, the day the wallet first sees its last block.
 #[test]
