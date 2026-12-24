@@ -22,7 +22,7 @@ use super::{
     Reach, Scanned, SyncSlot, WalletManager, apply_address_state, apply_synced, nothing_new,
 };
 use crate::chain::electrum::status::history_status;
-use crate::chain::proof::{Proof, checkpoint_for, height};
+use crate::chain::proof::{Proof, height, mark_for};
 use crate::chain::{self, Endpoint, has_proof_of_work};
 use crate::error::{CoreError, CoreResult};
 use crate::manager::{ManagerState, ensure_engine, find_record};
@@ -93,10 +93,10 @@ fn take(
     let Some(top) = top_chain(meta.network, proven) else {
         return Ok(None);
     };
-    // A block a header alone does not prove, early in the chain: the
-    // sync of its scripts chains it to its checkpoint.
+    // A block under a mark, which a header alone does not prove: the
+    // sync of its scripts chains it to that mark.
     let early = proven.iter().any(|proven| {
-        block_of(proven).is_some_and(|(height, _)| checkpoint_for(meta.network, height).is_some())
+        block_of(proven).is_some_and(|(height, _)| mark_for(meta.network, height).is_some())
     });
     if early {
         return Ok(None);

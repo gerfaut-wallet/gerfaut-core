@@ -1026,10 +1026,7 @@ fn proven_on(
     tip: u32,
     fail: &impl Fn(electrum_client::Error) -> Fault,
 ) -> Result<bool, Fault> {
-    use crate::chain::proof::{
-        Proof, above_the_tip, chain_to_checkpoint, chained, chains_to_read, check_confirmation,
-        checkpoint_for, recheck,
-    };
+    use crate::chain::proof::{Proof, above_the_tip, check_confirmation, mark_for, recheck};
     match above_the_tip(height, tip) {
         Some(Proof::False) => return Err(Fault::false_proof()),
         Some(_) => return Ok(false),
@@ -1038,34 +1035,24 @@ fn proven_on(
     let Ok(branch) = patiently(|| client.transaction_get_merkle(&txid, height as usize)) else {
         return Ok(false);
     };
-    let header = patiently(|| client.block_header(height as usize)).map_err(fail)?;
+    let mut headers =
+        sync::headers_at(client, network, [height], &Default::default()).map_err(fail)?;
+    let Some(header) = headers.remove(&height) else {
+        return Ok(false);
+    };
+    let marked = mark_for(network, height).is_some();
     let proof = match check_confirmation(network, height, &header, txid, &branch) {
+        // No block under a mark is ever replaced.
+        Proof::Elsewhere if marked => Proof::False,
         Proof::Elsewhere => {
             let again = patiently(|| client.block_header(height as usize)).map_err(fail)?;
             recheck(network, height, &header, &again, txid, &branch)
         }
         verdict => verdict,
     };
-    match proof {
-        Proof::Holds => {}
-        Proof::Unsure => return Ok(false),
-        Proof::False | Proof::Elsewhere => return Err(Fault::false_proof()),
-    }
-    // A block of an early period of the chain, whose header costs little
-    // to forge, holds only once chained to the checkpoint that ends its
-    // period, as a sync's ([`crate::chain::proof::chained`]).
-    let hash = header.block_hash();
-    let mut read = std::collections::HashMap::new();
-    for (from, count) in chains_to_read(network, &[(height, hash)]) {
-        let Some(headers) = sync::headers_from(client, from, count).map_err(fail)? else {
-            continue;
-        };
-        let hashes = chain_to_checkpoint(network, from, &headers).ok_or_else(Fault::false_proof)?;
-        read.insert(from, hashes);
-    }
-    let proof = match chained(network, height, hash, &read) {
-        // Past the checkpoints, the block's height is its coinbase's.
-        Proof::Holds if checkpoint_for(network, height).is_none() => {
+    let proof = match proof {
+        // Past the marks, the block's height is its coinbase's.
+        Proof::Holds if !marked => {
             sync::prove_height(client, network, height, &header).map_err(fail)?
         }
         verdict => verdict,

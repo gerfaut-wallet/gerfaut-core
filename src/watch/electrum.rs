@@ -46,8 +46,8 @@
 //! with the proofs once they all hold ([`super::Proven`]); as any change,
 //! for a sync, when one is unsure, leads to another block, or does not
 //! come within the time a ping may take; and a false one refuses the
-//! server. A block early in the chain, which a header alone does not
-//! prove, is never foretold: the sync chains it to its checkpoint.
+//! server. A block under a mark, which a header alone does not prove, is
+//! never foretold: the sync chains it to that mark.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -70,7 +70,7 @@ use super::{
 use crate::chain::electrum::status::history_status;
 use crate::chain::electrum::{CLIENT_NAME, Target, parse, words};
 use crate::chain::net::{self, BoxStream, LineReader};
-use crate::chain::proof::{FALSE_PROOF, Proof, check_confirmation, checkpoint_for};
+use crate::chain::proof::{FALSE_PROOF, Proof, check_confirmation, mark_for};
 use crate::chain::{ANOTHER_NETWORK, Endpoint, has_proof_of_work, is_genesis_of};
 use crate::network::Network;
 
@@ -884,10 +884,10 @@ impl Session {
         let Some(block) = headers.at(height).map(Header::block_hash) else {
             return false;
         };
-        // A block in a period whose forged header costs little proves
-        // nothing alone: its chain to the checkpoint is read by the sync
-        // of the script, not foretold here.
-        if checkpoint_for(hub.config.network, height).is_some() {
+        // A block under a mark is not proven by its header alone: its
+        // run to that mark is read by the sync of the script, not
+        // foretold here.
+        if mark_for(hub.config.network, height).is_some() {
             return false;
         }
         let mut txids = BTreeSet::new();

@@ -34,8 +34,8 @@ use electrum_client::{self, Batch, ElectrumApi, GetHistoryRes, Param, TxidFromPo
 
 use super::status::{Check, Entry, Told, Verdict};
 use crate::chain::proof::{
-    Proof, above_the_tip, chain_to_checkpoint, chained, chains_to_read, chains_up_to,
-    check_confirmation, checkpoint_for, height, recheck,
+    HeaderReads, Proof, above_the_tip, chain_to_mark, chains_up_to, check_confirmation, height,
+    mark_for, recheck,
 };
 use crate::chain::{
     ANOTHER_NETWORK, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Scan, Synced, TIP_LAG_MAX,
@@ -678,11 +678,10 @@ impl Pass<'_> {
     /// transaction unconfirmed, as seen in the mempool now: among them, a
     /// branch or a header the server refused, one into a block that
     /// replaced the one read ([`recheck`]), one in a block that came in
-    /// since the tip was read ([`above_the_tip`]), and an early one whose
-    /// chain to its checkpoint the server would not send. That chain is
-    /// read last, a period at a time ([`chains_to_read`]): one that does
-    /// not end at the checkpoint, or holds another block, refuses the
-    /// server. Past the checkpoints, the block's height is proven by its
+    /// since the tip was read ([`above_the_tip`]), and one whose run to
+    /// its mark the server would not send. Under the marks, no block is
+    /// ever replaced: a branch that leads elsewhere is false, with no
+    /// second reading. Past them, the block's height is proven by its
     /// coinbase ([`prove_height`]), unless the latest blocks bind it.
     fn prove(
         &mut self,
@@ -715,42 +714,12 @@ impl Pass<'_> {
             }
         }
         to_prove.retain(|(_, height)| *height <= chain.server_tip);
-        let mut missing: Vec<u32> = to_prove
-            .iter()
-            .map(|(_, height)| *height)
-            .filter(|height| !chain.headers.contains_key(height))
-            .collect();
-        missing.sort_unstable();
-        missing.dedup();
-        for heights in missing.chunks(LIST_BATCH) {
-            match batch_headers(client, heights) {
-                Ok(headers) if headers.len() == heights.len() => {
-                    for (height, header) in heights.iter().zip(headers) {
-                        chain.headers.insert(*height, header);
-                    }
-                }
-                Ok(_) => return Err(false_proof()),
-                // Refused, as for a block a reorganisation took: each is
-                // asked alone, and one still refused leaves what it would
-                // prove unsure.
-                Err(error) if refused(&error) => {
-                    for height in heights {
-                        match client.block_header(*height as usize) {
-                            Ok(header) => {
-                                chain.headers.insert(*height, header);
-                            }
-                            Err(error) if refused(&error) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let heights = to_prove.iter().map(|(_, height)| *height);
+        let headers = headers_at(client, network, heights, &chain.headers)?;
         let mut proven: Vec<(Txid, u32, Header)> = Vec::new();
         for batch in to_prove.chunks(LIST_BATCH) {
             for ((txid, height), proof) in batch.iter().zip(branches(client, batch)?) {
-                let Some(header) = chain.headers.get(height).copied() else {
+                let Some(header) = headers.get(height).copied() else {
                     self.update.seen_ats.insert((*txid, self.start_time));
                     continue;
                 };
@@ -758,6 +727,9 @@ impl Pass<'_> {
                     None => Proof::Unsure,
                     Some(proof) => {
                         match check_confirmation(network, *height, &header, *txid, proof) {
+                            Proof::Elsewhere if mark_for(network, *height).is_some() => {
+                                Proof::False
+                            }
                             Proof::Elsewhere => match client.block_header(*height as usize) {
                                 Ok(again) => {
                                     recheck(network, *height, &header, &again, *txid, proof)
@@ -779,40 +751,19 @@ impl Pass<'_> {
             }
         }
 
-        // Then the chains to the checkpoints the early ones need.
-        let blocks: Vec<(u32, BlockHash)> = proven
+        // Then the heights of the blocks past the marks, which nothing
+        // above binds, by their coinbase: once a block, the blocks of a
+        // batch asked together.
+        let to_bind: Vec<(u32, Header)> = proven
             .iter()
-            .map(|(_, height, header)| (*height, header.block_hash()))
-            .collect();
-        let mut read = HashMap::new();
-        for (from, headers) in chains_from(client, &chains_to_read(network, &blocks))? {
-            let hashes = chain_to_checkpoint(network, from, &headers).ok_or_else(false_proof)?;
-            read.insert(from, hashes);
-        }
-        // And the heights of the blocks past the checkpoints, which
-        // nothing above binds, by their coinbase: once a block, the
-        // blocks of a batch asked together.
-        let chained: Vec<(Txid, u32, Header, Proof)> = proven
-            .into_iter()
-            .map(|(txid, height, header)| {
-                let verdict = chained(network, height, header.block_hash(), &read);
-                (txid, height, header, verdict)
-            })
-            .collect();
-        let unbound = |height: u32, verdict: Proof| {
-            verdict == Proof::Holds && checkpoint_for(network, height).is_none()
-        };
-        let to_bind: Vec<(u32, Header)> = chained
-            .iter()
-            .filter(|(_, height, _, verdict)| unbound(*height, *verdict))
-            .map(|(_, height, header, _)| (*height, *header))
+            .filter(|(_, height, _)| mark_for(network, *height).is_none())
+            .map(|(_, height, header)| (*height, *header))
             .collect();
         let heights = prove_heights(client, network, &to_bind)?;
-        for (txid, height, header, verdict) in chained {
-            let verdict = if unbound(height, verdict) {
-                heights.get(&height).copied().unwrap_or(Proof::Unsure)
-            } else {
-                verdict
+        for (txid, height, header) in proven {
+            let verdict = match mark_for(network, height) {
+                Some(_) => Proof::Holds,
+                None => heights.get(&height).copied().unwrap_or(Proof::Unsure),
             };
             match verdict {
                 Proof::Holds => {}
@@ -870,6 +821,73 @@ impl Pass<'_> {
         }
         Ok(())
     }
+}
+
+/// The headers of the blocks at `heights`, by height: those a mark covers
+/// from the run that binds them to it ([`HeaderReads`]), the others from
+/// `read`, what this sync read already, or asked for a batch at a time.
+/// One the server refuses is left out. A run that does not end at its
+/// mark, or a header that is not the one its run holds, refuses the
+/// server ([`Fault::false_proof`]).
+pub(crate) fn headers_at(
+    client: &impl ElectrumApi,
+    network: Network,
+    heights: impl IntoIterator<Item = u32>,
+    read: &HashMap<u32, Header>,
+) -> Result<HashMap<u32, Header>, Error> {
+    let false_proof = || super::raised(Fault::false_proof());
+    let reads = HeaderReads::of(network, heights);
+    let mut found: HashMap<u32, Header> = HashMap::new();
+    for (from, headers) in chains_from(client, &reads.runs)? {
+        chain_to_mark(network, from, &headers).ok_or_else(false_proof)?;
+        for (height, header) in (from..).zip(headers) {
+            if read.get(&height).is_some_and(|before| *before != header) {
+                return Err(false_proof());
+            }
+            found.insert(height, header);
+        }
+    }
+    let mut missing = Vec::new();
+    for height in &reads.alone {
+        match read.get(height) {
+            Some(header) => {
+                found.insert(*height, *header);
+            }
+            None => missing.push(*height),
+        }
+    }
+    for heights in missing.chunks(LIST_BATCH) {
+        match super::patiently(|| batch_headers(client, heights)) {
+            Ok(headers) if headers.len() == heights.len() => {
+                found.extend(heights.iter().copied().zip(headers));
+            }
+            Ok(_) => return Err(false_proof()),
+            // Refused, as for a block a reorganisation took: each is asked
+            // alone, and one still refused leaves what it would prove
+            // unsure.
+            Err(error) if refused(&error) => {
+                for height in heights {
+                    match super::patiently(|| client.block_header(*height as usize)) {
+                        Ok(header) => {
+                            found.insert(*height, header);
+                        }
+                        Err(error) if refused(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let contradicted = reads.alone.iter().any(|height| {
+        found
+            .get(height)
+            .is_some_and(|header| reads.contradicts(*height, header))
+    });
+    if contradicted {
+        return Err(false_proof());
+    }
+    Ok(found)
 }
 
 /// The merkle branches of a batch of confirmations, in its order: `None`
@@ -1050,18 +1068,17 @@ fn coinbase_positions(
         .collect()
 }
 
-/// Chains to the checkpoints read at once, at most this many: each is
-/// up to 2,016 headers, some 320 kB as the server writes them, so eight
-/// stay well under what Fulcrum lets a client fall behind on (8 MB)
-/// and what a line may hold here.
-const CHAINS_AT_ONCE: usize = 8;
+/// Runs to the marks read at once, at most this many: each is up to 63
+/// headers, some 10 kB as the server writes them, so fifty stay well
+/// under what Fulcrum lets a client fall behind on (8 MB).
+const CHAINS_AT_ONCE: usize = LIST_BATCH;
 
 /// The headers of each of `reads`, a start and a count, a few reads at
 /// a time ([`CHAINS_AT_ONCE`]), each the way [`headers_from`] reads one:
 /// what a server sends short of the count is asked for again, and a read
 /// it refuses is left out. A batch the server refuses part of is read a
 /// chain at a time.
-pub(crate) fn chains_from(
+fn chains_from(
     client: &impl ElectrumApi,
     reads: &[(u32, u32)],
 ) -> Result<Vec<(u32, Vec<Header>)>, Error> {
@@ -1123,7 +1140,7 @@ fn headers_of(answer: &serde_json::Value) -> Result<Vec<Header>, Error> {
 
 /// The `count` headers from `from`, asked as many times as the server's
 /// own limit takes; `None` when it refuses them.
-pub(crate) fn headers_from(
+fn headers_from(
     client: &impl ElectrumApi,
     from: u32,
     count: u32,

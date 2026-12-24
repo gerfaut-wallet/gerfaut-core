@@ -316,8 +316,18 @@ pub(crate) struct ElectrumState {
     /// asked for there, and the chain's after it: the block a
     /// reorganisation replaced while a client was reading.
     pub stale_once: HashMap<u32, bdk_wallet::bitcoin::block::Header>,
-    /// Heights whose header is refused.
+    /// Heights whose header is refused, and the runs of headers that
+    /// start there.
     pub refused_headers: std::collections::HashSet<u32>,
+    /// Every run of headers asked for: the height it starts at, and how
+    /// many.
+    pub ranges: Vec<(u32, u32)>,
+    /// The most headers sent for one run, the protocol's own limit when
+    /// `None`.
+    pub headers_max: Option<u32>,
+    /// Whether a second parameter to `blockchain.block.header` is
+    /// refused, as the electrs of romanz refuses one.
+    pub one_param_header: bool,
     /// Transactions whose merkle branch is refused.
     pub refused_branches: std::collections::HashSet<Txid>,
     /// A method answered out of order: an answer to it waits for the
@@ -722,6 +732,11 @@ impl FakeElectrum {
             "blockchain.block.headers" => {
                 let start = param.as_u64().unwrap_or(0) as u32;
                 let count = request["params"][1].as_u64().unwrap_or(0) as u32;
+                state.ranges.push((start, count));
+                if state.refused_headers.contains(&start) {
+                    return refusal("headers not available");
+                }
+                let count = count.min(state.headers_max.unwrap_or(2016));
                 let end = start.saturating_add(count).min(state.height + 1);
                 let hex: String = state
                     .headers_between(start, end)
@@ -839,6 +854,9 @@ impl FakeElectrum {
             }
             "blockchain.block.header" => {
                 let height = param.as_u64().unwrap_or(0) as u32;
+                if state.one_param_header && !request["params"][1].is_null() {
+                    return refusal("invalid params");
+                }
                 if let Some(stale) = state.stale_once.remove(&height) {
                     json!(serialize_hex(&stale))
                 } else if state.refused_headers.contains(&height) {
