@@ -154,8 +154,9 @@ impl WalletManager {
     ///   [`WalletManager::timelock_posted`]. Unanswered, it is returned
     ///   again half an hour later, and at the next run.
     /// - A notice has no payment: file it by its kind, its wallet and
-    ///   `beside`, so that the next one filed the same takes its place,
-    ///   and one that can wait never hides one that presses more.
+    ///   `behind`, so that the next one filed the same takes its place,
+    ///   and one that can wait goes beside those that press more. All of
+    ///   them go with their wallet.
     /// - Empty while [`crate::prefs::Preferences::notify_timelocks`] is
     ///   off, and nothing is recorded then.
     pub async fn timelock_notices(&self, context: &Context) -> CoreResult<Vec<Notice>> {
@@ -195,7 +196,7 @@ impl WalletManager {
             due.iter()
                 .map(|due| Notice {
                     opened: due.opened(),
-                    beside: due.beside,
+                    behind: due.behind,
                     ..notice::compose_timelock(&due.alert, context)
                 })
                 .collect(),

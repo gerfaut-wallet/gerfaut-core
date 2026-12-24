@@ -299,8 +299,8 @@ async fn an_opening_waits_for_the_host_to_have_posted_it() {
     assert!(titles(&again, now + 2 * 3_600).await.is_empty());
 }
 
-/// A coin that can wait is said beside the one that presses more, and
-/// does not take its place; the pressing one keeps its own to its opening.
+/// A coin that can wait is said beside those that press more, however
+/// many, and takes the place of none.
 #[tokio::test]
 async fn a_notice_that_can_wait_hides_none_that_presses() {
     let dir = tempfile::tempdir().unwrap();
@@ -323,20 +323,20 @@ async fn a_notice_that_can_wait_hides_none_that_presses() {
                 .timelock_posted_at(&id, &notice.opened, later)
                 .await
                 .unwrap();
-            said.push((notice.body, notice.beside));
+            said.push((notice.body, notice.behind));
         }
     }
     assert_eq!(
         said,
         [
-            ("Recovery is open for 1 of 3 coins".to_owned(), false),
+            ("Recovery is open for 1 of 3 coins".to_owned(), 0),
             (
                 "Recovery opens in about 3 days for 1 of 3 coins".to_owned(),
-                true
+                1
             ),
             (
                 "Recovery opens in about 20 days for 1 of 3 coins".to_owned(),
-                true
+                2
             ),
         ]
     );

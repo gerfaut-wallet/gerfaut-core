@@ -3429,9 +3429,9 @@ fn live() -> Vec<Fixture> {
                     notice::compose_timelock(&closing_alert(), &told),
                 ),
                 (
-                    "timelock_beside",
+                    "timelock_behind",
                     Notice {
-                        beside: true,
+                        behind: 2,
                         ..notice::compose_timelock(&closing_alert(), &told)
                     },
                 ),

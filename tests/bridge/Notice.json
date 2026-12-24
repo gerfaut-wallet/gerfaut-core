@@ -53,13 +53,13 @@
     "id": null,
     "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13"
   },
-  "timelock_beside": {
+  "timelock_behind": {
     "title": "Savings",
     "body": "Recovery opens in about 12 days for 1 of 2 coins",
     "kind": "timelock",
     "id": null,
     "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13",
-    "beside": true
+    "behind": 2
   },
   "timelock_discreet": {
     "title": "Gerfaut",

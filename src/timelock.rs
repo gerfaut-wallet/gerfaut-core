@@ -21,8 +21,8 @@
 //!   ten minutes a block or by the clock, but is never said open before
 //!   a sync after its deadline. Past [`FRESH_SECONDS`] the count stops,
 //!   and nothing is announced: the coins may have moved since. The
-//!   policy page counts from the same moment
-//!   ([`TimelockMarks::moment`]).
+//!   policy page counts from the same block ([`TimelockMarks::moment`]),
+//!   and alone goes on past that time.
 //! - A server whose tip stopped moving, or trails the chain, still
 //!   answers every sync. The count then runs from that tip's own time,
 //!   so a server behind never holds an alert back.
@@ -398,6 +398,11 @@ impl Rules {
 
 /// The limit of a path that opened.
 const OPEN: u64 = 0;
+
+/// The notices of one wallet that may stand side by side: a wallet paid
+/// every day must not fill the screen with one for each coin. Past them,
+/// the last place is shared.
+pub(crate) const PLACES: usize = 4;
 
 /// One coin near its deadline on one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -786,17 +791,30 @@ impl TimelockMarks {
         Some(Due {
             alert: reading.about(wallet_id, lead),
             limit: lead.limit,
-            beside: reading.near.iter().any(|near| {
-                near.left < lead.left
-                    && !near.said_with(lead)
-                    && (self.told.contains_key(&near.key) || openings.posted(&near.key))
-            }),
+            behind: self.said_before(reading, openings, lead),
             coins: news
                 .into_iter()
                 .filter(|near| near.said_with(lead))
                 .map(|near| (near.key.clone(), near.left))
                 .collect(),
         })
+    }
+
+    /// How many notices about other coins were said that press as much as
+    /// `lead` or more, those said in the same words counted once.
+    fn said_before(&self, reading: &Reading, openings: &Openings, lead: &Near) -> u8 {
+        let mut said: Vec<&Near> = Vec::new();
+        for near in &reading.near {
+            let told = self.told.contains_key(&near.key) || openings.posted(&near.key);
+            if told
+                && near.left <= lead.left
+                && !near.said_with(lead)
+                && !said.iter().any(|other| near.said_with(other))
+            {
+                said.push(near);
+            }
+        }
+        said.len().min(PLACES - 1) as u8
     }
 
     /// Takes a notice as said at `now`: the coins it is about, and no
@@ -831,9 +849,9 @@ pub(crate) struct Due {
     limit: u64,
     /// Each by its mark, with what it has left.
     coins: Vec<(String, u64)>,
-    /// Whether another coin was said that presses more: this notice must
-    /// not take the place of that one.
-    pub(crate) beside: bool,
+    /// How many others said before press as much or more: this notice must
+    /// not take their place.
+    pub(crate) behind: u8,
 }
 
 impl Due {

@@ -562,6 +562,35 @@ fn a_path_the_notice_left_out_is_said_the_next_day() {
     );
 }
 
+/// Two paths open at the same block: neither is said over the other.
+/// And a wallet paid every day keeps a few notices, not one for each coin.
+#[test]
+fn a_wallet_holds_a_few_notices_side_by_side() {
+    let settings = settings();
+    let behind = |marks: &mut TimelockMarks, coins: Vec<Coin>, now: u64| {
+        let reading = read_now(&two_paths(), coins, &settings);
+        let due = marks.due("w", &reading, &Openings::default(), now).unwrap();
+        say(marks, &reading, now).unwrap();
+        due.behind
+    };
+    let both = || vec![mined("aa", TIP + 1 - 60_000)];
+    let marks = &mut TimelockMarks::default();
+    assert_eq!(behind(marks, both(), NOW), 0);
+    assert_eq!(behind(marks, both(), NOW + DAY), 1);
+
+    // One coin a day, each 29 days from opening when it is said.
+    let marks = &mut TimelockMarks::default();
+    let places: Vec<u8> = (0..6u32)
+        .map(|day| {
+            let coins = (0..=day)
+                .map(|n| coin(&format!("a{n}"), (29 - (day - n)) * BLOCKS_A_DAY))
+                .collect();
+            behind(marks, coins, NOW + u64::from(day) * DAY)
+        })
+        .collect();
+    assert_eq!(places, [0, 1, 2, 3, 3, 3]);
+}
+
 /// That a path opened is said until the host answers: again half an hour
 /// later, and by the next run at once. Answered, never again, even if the
 /// vault could not record it.

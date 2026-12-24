@@ -1160,9 +1160,10 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// a reorg must not be resurrected).
 ///
 /// The round ends at its cursor, which may leave the rest of that block
-/// unread. Both servers list a block's transactions in one order, so
-/// those held past the cursor in the same block were not reached and are
-/// kept; one held before it was, and is gone.
+/// unread. A server lists a block's transactions in one order, so those
+/// held past the cursor in the same block were not reached and are kept;
+/// one held before it was, and is gone. Two servers may not agree on that
+/// order.
 ///
 /// A round that stops at its cursor without reaching a transaction held
 /// confirmed says nothing of what lies between the two: more may have
