@@ -148,6 +148,11 @@ pub struct Notice {
     /// it is said again otherwise. Empty on every other notice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<String>,
+    /// On a timelock notice, whether another coin of the wallet was said
+    /// that opens sooner, or is open: this one goes beside that notice and
+    /// takes the place of the last one posted beside it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beside: bool,
 }
 
 /// What one sync of one wallet has to announce: the first few
@@ -341,6 +346,7 @@ pub fn compose(wallet_id: &str, held: &Held, context: &Context) -> Vec<Notice> {
         id,
         wallet_id: Some(wallet_id.to_owned()),
         opened: Vec::new(),
+        beside: false,
     };
     let mut notices: Vec<Notice> = held
         .first
@@ -421,6 +427,7 @@ pub(crate) fn compose_timelock(alert: &TimelockAlert, context: &Context) -> Noti
         id: None,
         wallet_id: Some(alert.wallet_id.clone()),
         opened: Vec::new(),
+        beside: false,
     }
 }
 
@@ -433,6 +440,7 @@ pub(crate) fn test_notice() -> Notice {
         id: None,
         wallet_id: None,
         opened: Vec::new(),
+        beside: false,
     }
 }
 
@@ -522,6 +530,7 @@ pub(crate) fn within_budget(
                 id: None,
                 wallet_id: None,
                 opened: Vec::new(),
+                beside: false,
             }),
             Allowance::Silent => {}
         }
@@ -643,6 +652,7 @@ mod tests {
             id,
             wallet_id: w1(),
             opened: Vec::new(),
+            beside: false,
         };
         assert_eq!(
             notices,
@@ -676,6 +686,7 @@ mod tests {
                 id: id("a"),
                 wallet_id: w1(),
                 opened: Vec::new(),
+                beside: false,
             }]
         );
 
@@ -986,6 +997,7 @@ mod tests {
                 }),
                 wallet_id: Some("w".to_owned()),
                 opened: Vec::new(),
+                beside: false,
             })
             .collect()
     }
@@ -1041,6 +1053,7 @@ mod tests {
             id: None,
             wallet_id: w1(),
             opened: Vec::new(),
+            beside: false,
         });
         let posted = within_budget(&mut budgets, all, start);
         assert_eq!(posted.len(), BUDGET as usize + 1);

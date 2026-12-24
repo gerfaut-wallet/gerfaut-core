@@ -299,6 +299,49 @@ async fn an_opening_waits_for_the_host_to_have_posted_it() {
     assert!(titles(&again, now + 2 * 3_600).await.is_empty());
 }
 
+/// A coin that can wait is said beside the one that presses more, and
+/// does not take its place; the pressing one keeps its own to its opening.
+#[tokio::test]
+async fn a_notice_that_can_wait_hides_none_that_presses() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let id = holding(&manager, "Two", RECOVERY, &[0, 432, 2_880], now).await;
+    notify(&manager, true).await;
+    let mut said = Vec::new();
+    for day in 0..3 {
+        let later = now + day * (DAY + 3_600);
+        find_record_mut(&mut manager.state.lock().await.payload, &id)
+            .unwrap()
+            .meta
+            .last_sync
+            .as_mut()
+            .unwrap()
+            .at = later;
+        for notice in handed(&manager, true, later).await {
+            manager
+                .timelock_posted_at(&id, &notice.opened, later)
+                .await
+                .unwrap();
+            said.push((notice.body, notice.beside));
+        }
+    }
+    assert_eq!(
+        said,
+        [
+            ("Recovery is open for 1 of 3 coins".to_owned(), false),
+            (
+                "Recovery opens in about 3 days for 1 of 3 coins".to_owned(),
+                true
+            ),
+            (
+                "Recovery opens in about 20 days for 1 of 3 coins".to_owned(),
+                true
+            ),
+        ]
+    );
+}
+
 /// Past the notices a minute lets through, the wallets left unsaid are
 /// said at the next call.
 #[tokio::test]

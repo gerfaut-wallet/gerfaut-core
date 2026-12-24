@@ -3429,6 +3429,13 @@ fn live() -> Vec<Fixture> {
                     notice::compose_timelock(&closing_alert(), &told),
                 ),
                 (
+                    "timelock_beside",
+                    Notice {
+                        beside: true,
+                        ..notice::compose_timelock(&closing_alert(), &told)
+                    },
+                ),
+                (
                     "timelock_discreet",
                     notice::compose_timelock(&open_alert(), &discreet),
                 ),

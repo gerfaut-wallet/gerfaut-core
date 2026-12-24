@@ -780,6 +780,11 @@ impl TimelockMarks {
         Some(Due {
             alert: reading.about(wallet_id, lead),
             limit: lead.limit,
+            beside: reading.near.iter().any(|near| {
+                near.left < lead.left
+                    && !near.said_with(lead)
+                    && (self.told.contains_key(&near.key) || openings.posted(&near.key))
+            }),
             coins: news
                 .into_iter()
                 .filter(|near| near.said_with(lead))
@@ -820,6 +825,9 @@ pub(crate) struct Due {
     limit: u64,
     /// Each by its mark, with what it has left.
     coins: Vec<(String, u64)>,
+    /// Whether another coin was said that presses more: this notice must
+    /// not take the place of that one.
+    pub(crate) beside: bool,
 }
 
 impl Due {
