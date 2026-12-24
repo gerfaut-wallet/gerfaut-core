@@ -143,6 +143,11 @@ pub struct Notice {
     /// The wallet it is about, a line that counts the rest of a sync
     /// included; `None` for the line that says more is waiting.
     pub wallet_id: Option<String>,
+    /// On a notice that a path opened, what the host hands back to
+    /// [`crate::WalletManager::timelock_posted`] once it has posted it;
+    /// it is said again otherwise. Empty on every other notice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened: Vec<String>,
 }
 
 /// What one sync of one wallet has to announce: the first few
@@ -335,6 +340,7 @@ pub fn compose(wallet_id: &str, held: &Held, context: &Context) -> Vec<Notice> {
         kind,
         id,
         wallet_id: Some(wallet_id.to_owned()),
+        opened: Vec::new(),
     };
     let mut notices: Vec<Notice> = held
         .first
@@ -414,6 +420,7 @@ pub(crate) fn compose_timelock(alert: &TimelockAlert, context: &Context) -> Noti
         kind: NoticeKind::Timelock,
         id: None,
         wallet_id: Some(alert.wallet_id.clone()),
+        opened: Vec::new(),
     }
 }
 
@@ -425,6 +432,7 @@ pub(crate) fn test_notice() -> Notice {
         kind: NoticeKind::Transaction,
         id: None,
         wallet_id: None,
+        opened: Vec::new(),
     }
 }
 
@@ -513,6 +521,7 @@ pub(crate) fn within_budget(
                 kind: notice.kind,
                 id: None,
                 wallet_id: None,
+                opened: Vec::new(),
             }),
             Allowance::Silent => {}
         }
@@ -633,6 +642,7 @@ mod tests {
             kind: NoticeKind::Transaction,
             id,
             wallet_id: w1(),
+            opened: Vec::new(),
         };
         assert_eq!(
             notices,
@@ -665,6 +675,7 @@ mod tests {
                 kind: NoticeKind::Dropped,
                 id: id("a"),
                 wallet_id: w1(),
+                opened: Vec::new(),
             }]
         );
 
@@ -974,6 +985,7 @@ mod tests {
                     txid: format!("t{i}"),
                 }),
                 wallet_id: Some("w".to_owned()),
+                opened: Vec::new(),
             })
             .collect()
     }
@@ -1028,6 +1040,7 @@ mod tests {
             kind: NoticeKind::Dropped,
             id: None,
             wallet_id: w1(),
+            opened: Vec::new(),
         });
         let posted = within_budget(&mut budgets, all, start);
         assert_eq!(posted.len(), BUDGET as usize + 1);

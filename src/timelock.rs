@@ -13,14 +13,24 @@
 //!
 //! - A path counts when a timelock holds it back, and only for the
 //!   coins in a block: a coin still pending may never come.
-//! - A path that opened stays an alert, said open, until its coins move.
+//! - A path that opened stays an alert, said open, until its coins move
+//!   in a block. A spend that still waits silences what comes near, as
+//!   it is what an alert asks for; whoever holds the keys of an open
+//!   path can replace it, so an open one is still said.
 //! - The chain is read as of the last sync. A lock then runs down, at
 //!   ten minutes a block or by the clock, but is never said open before
 //!   a sync after its deadline. Past [`FRESH_SECONDS`] the count stops,
-//!   and nothing is announced: the coins may have moved since.
-//! - A server whose tip stopped moving still answers every sync. The
-//!   count then runs from when that tip was first seen, so a stalled
-//!   server never holds an alert back.
+//!   and nothing is announced: the coins may have moved since. The
+//!   policy page counts from the same moment
+//!   ([`TimelockMarks::moment`]).
+//! - A server whose tip stopped moving, or trails the chain, still
+//!   answers every sync. The count then runs from that tip's own time,
+//!   so a server behind never holds an alert back.
+//! - A notice is about one path and the coins that open together on it.
+//!   The rest is still to be said, a day later.
+//! - That a path opened is said until the host answers that it is on
+//!   screen ([`Openings`]). Any other notice is taken as said when it is
+//!   handed over: one lost is better than one said at every sync.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -29,7 +39,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::TIP_LAG_MAX;
 use crate::live::notice::in_words;
-use crate::wallet::policy::{BLOCK_SECONDS, BranchRole, CoinState, PolicySnapshot, Remaining};
+use crate::wallet::policy::{
+    BLOCK_SECONDS, BranchRole, CoinState, Moment, PolicySnapshot, Remaining, TimelockRef,
+};
 
 const DAY: u64 = 86_400;
 
@@ -48,15 +60,20 @@ pub const MAX_REMINDER_DAYS: u32 = 365;
 /// would leave out a wallet whose turn is just due.
 pub(crate) const FRESH_SECONDS: u64 = 2 * DAY;
 
-/// How long the tip may stay where it is before the count runs from when
-/// it was first seen rather than from the last sync: six hours, as
-/// between two blocks on the slowest day of a chain that is alive.
+/// How old the tip may be before the count runs from it rather than from
+/// the last sync: six hours, as between two blocks on the slowest day of
+/// a chain that is alive.
 const STALLED_SECONDS: u64 = 6 * 3_600;
 
 /// How long a wallet stays quiet after a notice, for news no more
 /// pressing than what that notice said. A wallet paid every day has a
 /// coin nearing its deadline every day, and one notice covers them.
 const QUIET_SECONDS: u64 = DAY;
+
+/// How long the host has to post that a path opened before it is handed
+/// over again. Longer than any system takes to show a notification, so
+/// that one on its way is never doubled.
+const POSTING_SECONDS: u64 = 1_800;
 
 // --- what the person chooses -------------------------------------------
 
@@ -129,7 +146,11 @@ impl Threshold {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertPaths {
-    /// The recovery path alone, the one the policy page names so.
+    /// The recovery path alone, the one the policy page names so. Every
+    /// path when the policy has both locks counted from each coin and
+    /// locks at a fixed height or date: the second kind comes nearer as
+    /// the chain moves and the first does not, so the name goes from one
+    /// path to another, and a path about to open would lose it.
     Recovery,
     /// Every path a timelock holds back. A choice of a later build
     /// reads as this one: more is said rather than less.
@@ -304,7 +325,8 @@ pub struct TimelockAlert {
     /// The coins of the wallet the standing is true of, out of `of`
     /// coins in a block: open, or opening in as long, in the words a
     /// notice says it. One that is near too but opens weeks later is
-    /// not among them.
+    /// not among them. A coin whose spend is not in a block yet counts
+    /// in both while its path is open, and in neither before.
     pub coins: u32,
     pub of: u32,
     /// Whether the list marks the wallet, and whether it shows it
@@ -391,6 +413,16 @@ struct Near {
     standing: TimelockStanding,
 }
 
+impl Near {
+    /// Whether what is said of `lead` is true of this coin too: the same
+    /// path, opening in the same words.
+    fn said_with(&self, lead: &Near) -> bool {
+        self.branch == lead.branch
+            && (self.limit == OPEN) == (lead.limit == OPEN)
+            && in_words(self.left) == in_words(lead.left)
+    }
+}
+
 /// What a wallet's policy says of its near timelocks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Reading {
@@ -423,45 +455,51 @@ fn key(path: &str, outpoint: &str) -> String {
     digest.to_string()[..16].to_owned()
 }
 
-/// Reads the near timelocks at `now` off a policy computed as of the
-/// last sync ([`TimelockMarks::policy_time`]). `confirmed` are the outpoints in a
-/// block, and `marks` say since when the tip has not moved.
+/// The coins of a wallet that an alert can be about, by their outpoints.
+pub(crate) struct Held {
+    /// Unspent, in a block.
+    pub(crate) unspent: HashSet<String>,
+    /// In a block, spent by a transaction that is not.
+    pub(crate) leaving: HashSet<String>,
+}
+
+/// Reads the near timelocks off a policy computed at the moment the
+/// marks give for that last sync ([`TimelockMarks::moment`]).
 pub(crate) fn read(
     snapshot: &PolicySnapshot,
-    confirmed: &HashSet<String>,
+    held: &Held,
     rules: &Rules,
     last_sync: u64,
-    now: u64,
-    marks: &TimelockMarks,
 ) -> Reading {
-    let now = reading_time(last_sync, now);
-    let elapsed = Elapsed {
-        since_tip: now.saturating_sub(marks.tip_read_at(last_sync)),
-        since_policy: now.saturating_sub(marks.policy_time(last_sync, now)),
-        now,
-    };
     let mut reading = Reading {
-        coins: confirmed.len() as u32,
         as_of: last_sync,
         ..Reading::default()
     };
+    let every_path = rules.paths == AlertPaths::All || names_move(snapshot);
+    let mut still_open: HashSet<&str> = HashSet::new();
     for (index, branch) in snapshot.branches.iter().enumerate() {
         reading.paths.push((branch.label.clone(), branch.role));
-        let followed = match rules.paths {
-            AlertPaths::All => true,
-            AlertPaths::Recovery => branch.role == BranchRole::Recovery,
-        } && branch.timelocks.iter().any(|lock| lock.required);
+        let followed = (every_path || branch.role == BranchRole::Recovery)
+            && branch.timelocks.iter().any(|lock| lock.required);
         for coin in &branch.coins {
+            let leaving = held.leaving.contains(&coin.outpoint);
+            // Its marks go too: a spend that falls through leaves the
+            // coin to be said again.
+            if leaving && coin.state != CoinState::Unlocked {
+                continue;
+            }
             let key = key(&branch.id, &coin.outpoint);
             reading.keys.insert(key.clone());
-            if !followed || !confirmed.contains(&coin.outpoint) {
+            if !followed || !(leaving || held.unspent.contains(&coin.outpoint)) {
                 continue;
+            }
+            if leaving {
+                still_open.insert(&coin.outpoint);
             }
             let (standing, left, limit) = match coin.state {
                 CoinState::Waiting => continue,
                 CoinState::Unlocked => (TimelockStanding::Open, 0, OPEN),
                 CoinState::Locked { until } => {
-                    let until = run_down(until, &elapsed);
                     let Some((left, limit)) = until
                         .remaining_seconds
                         .and_then(|left| Some((left, rules.crossed(left)?)))
@@ -480,40 +518,24 @@ pub(crate) fn read(
             });
         }
     }
+    reading.coins = (held.unspent.len() + still_open.len()) as u32;
     reading
 }
 
-/// How long ago the chain was read, in seconds.
-struct Elapsed {
-    /// Since its tip was found: what a block lock counts from.
-    since_tip: u64,
-    /// Since the moment the policy was computed as of: what a time lock
-    /// counts from.
-    since_policy: u64,
-    now: u64,
-}
-
-/// What is left of a lock that the last sync found closed. No sync saw
-/// it open since: a block, or a second, is always left.
-fn run_down(until: Remaining, elapsed: &Elapsed) -> Remaining {
-    let Some(blocks) = until.remaining_blocks else {
-        return Remaining {
-            remaining_seconds: until
-                .remaining_seconds
-                .map(|left| left.saturating_sub(elapsed.since_policy).max(1)),
-            ..until
-        };
+/// Whether the names of the paths can go from one to another as the
+/// chain moves: the policy ranks a lock counted from each coin by its
+/// whole wait, and one at a height or a date by what is left of it.
+fn names_move(snapshot: &PolicySnapshot) -> bool {
+    let has = |relative: bool| {
+        snapshot
+            .branches
+            .iter()
+            .flat_map(|branch| &branch.timelocks)
+            .any(|lock| {
+                lock.required && matches!(lock.lock, TimelockRef::Relative { .. }) == relative
+            })
     };
-    let mined = u32::try_from(elapsed.since_tip / BLOCK_SECONDS).unwrap_or(u32::MAX);
-    let blocks = blocks.saturating_sub(mined).max(1);
-    let seconds = u64::from(blocks) * BLOCK_SECONDS;
-    Remaining {
-        remaining_blocks: Some(blocks),
-        remaining_seconds: Some(seconds),
-        unlocks_at_unix: until
-            .unlocks_at_unix
-            .map(|_| elapsed.now.saturating_add(seconds)),
-    }
+    has(true) && has(false)
 }
 
 impl Reading {
@@ -539,18 +561,13 @@ impl Reading {
     /// What is said of one coin: its path, and how many coins it is
     /// true of.
     fn about(&self, wallet_id: &str, lead: &Near) -> TimelockAlert {
-        let same = |near: &&Near| {
-            near.branch == lead.branch
-                && (near.limit == OPEN) == (lead.limit == OPEN)
-                && in_words(near.left) == in_words(lead.left)
-        };
         let (path, role) = self.paths[lead.branch].clone();
         TimelockAlert {
             wallet_id: wallet_id.to_owned(),
             path,
             role,
             standing: lead.standing,
-            coins: self.near.iter().filter(same).count() as u32,
+            coins: self.near.iter().filter(|near| near.said_with(lead)).count() as u32,
             of: self.coins,
             badge: false,
             on_top: false,
@@ -667,23 +684,37 @@ impl TimelockMarks {
         }
     }
 
-    /// The moment a policy is computed as of: the last sync, whose tip it
-    /// is read against, or that tip's own time when it is earlier. A
-    /// date is then only passed once a block has reached it, whatever
-    /// the device's clock said. A clock set back since leaves both in
-    /// the future, and now is as far as it goes.
-    pub(crate) fn policy_time(&self, last_sync: u64, now: u64) -> u64 {
+    /// The time the policy of a wallet synced then is read at, for its
+    /// page and its alerts alike.
+    pub(crate) fn moment(&self, last_sync: u64, now: u64) -> Moment {
+        Moment {
+            now: reading_time(last_sync, now),
+            reached: self.time_reached(last_sync, now),
+            tip_at: self.tip_read_at(last_sync),
+        }
+    }
+
+    /// The time the chain is known to have reached: the last sync, whose
+    /// tip a policy is read against, or that tip's own time when it is
+    /// earlier. A date is then only passed once a block has reached it,
+    /// whatever the device's clock said. A clock set back since leaves
+    /// both in the future, and now is as far as it goes.
+    fn time_reached(&self, last_sync: u64, now: u64) -> u64 {
         let synced = now.min(last_sync);
         self.tip.map_or(synced, |tip| synced.min(tip.time))
     }
 
-    /// The moment the tip is counted from: the last sync, or the one
-    /// that first found this tip once it has stalled.
+    /// The moment the tip is counted from: the last sync, or the tip's
+    /// own time once that is hours before. The time is the block's, and
+    /// not when a sync first found it: a server that hands out old
+    /// blocks one by one, or that stopped before it was first asked,
+    /// would hide how far behind it is. A block that claims a time to
+    /// come is counted from when it was found.
     fn tip_read_at(&self, last_sync: u64) -> u64 {
-        match self.tip {
-            Some(tip) if last_sync.saturating_sub(tip.since) > STALLED_SECONDS => tip.since,
-            _ => last_sync,
-        }
+        self.tip
+            .map(|tip| tip.time.min(tip.since))
+            .filter(|read| last_sync.saturating_sub(*read) > STALLED_SECONDS)
+            .unwrap_or(last_sync)
     }
 
     /// Mutes every coin near now, until its next limit.
@@ -699,21 +730,11 @@ impl TimelockMarks {
         self.muted.clear();
     }
 
-    /// What to say now of a wallet, recorded as said: `None` when every
-    /// limit crossed was said or muted, or when it can wait for the end
-    /// of the quiet that follows a notice. The marks of coins the wallet
-    /// no longer holds go.
-    pub(crate) fn say(
-        &mut self,
-        wallet_id: &str,
-        reading: &Reading,
-        now: u64,
-    ) -> Option<TimelockAlert> {
-        let gone = |key: &String, _: &mut u64| reading.keys.contains(key);
-        self.told.retain(gone);
-        self.muted.retain(gone);
-        // A path said open that is not was read off a clock or a server
-        // that was wrong: its opening is still to be said.
+    /// Drops the marks a reading proves wrong or useless, those of this
+    /// run's `openings` with them: of a coin the wallet no longer holds,
+    /// and of a path said open that is not. That one was read off a clock
+    /// or a server that was wrong, and its opening is still to be said.
+    pub(crate) fn settle(&mut self, reading: &Reading, openings: &mut Openings) {
         let open: HashSet<&String> = reading
             .near
             .iter()
@@ -721,14 +742,33 @@ impl TimelockMarks {
             .map(|near| &near.key)
             .collect();
         for marks in [&mut self.told, &mut self.muted] {
-            marks.retain(|key, left| *left != OPEN || open.contains(key));
+            marks.retain(|key, left| {
+                reading.keys.contains(key) && (*left != OPEN || open.contains(key))
+            });
         }
-        let due: Vec<&Near> = reading
+        openings.0.retain(|key, _| open.contains(key));
+    }
+
+    /// What to say now of a wallet: `None` when every limit crossed was
+    /// said or muted, or when it can wait for the end of the quiet that
+    /// follows a notice, or for the host to post the last one.
+    pub(crate) fn due(
+        &self,
+        wallet_id: &str,
+        reading: &Reading,
+        openings: &Openings,
+        now: u64,
+    ) -> Option<Due> {
+        if openings.on_their_way(now) {
+            return None;
+        }
+        let news: Vec<&Near> = reading
             .near
             .iter()
             .filter(|near| is_news(&self.told, near) && is_news(&self.muted, near))
+            .filter(|near| !openings.posted(&near.key))
             .collect();
-        let lead = *due.iter().min_by_key(|near| near.left)?;
+        let lead = *news.iter().min_by_key(|near| near.left)?;
         let quiet = self.said.is_some_and(|said| {
             now.checked_sub(said.at)
                 .is_some_and(|since| since < QUIET_SECONDS)
@@ -737,14 +777,108 @@ impl TimelockMarks {
         if quiet {
             return None;
         }
-        for near in &due {
-            self.told.insert(near.key.clone(), near.left);
-        }
+        Some(Due {
+            alert: reading.about(wallet_id, lead),
+            limit: lead.limit,
+            coins: news
+                .into_iter()
+                .filter(|near| near.said_with(lead))
+                .map(|near| (near.key.clone(), near.left))
+                .collect(),
+        })
+    }
+
+    /// Takes a notice as said at `now`: the coins it is about, and no
+    /// other.
+    pub(crate) fn say(&mut self, due: &Due, now: u64) {
+        self.told.extend(due.coins.iter().cloned());
         self.said = Some(Said {
             at: now,
-            limit: lead.limit,
+            limit: due.limit,
         });
-        Some(reading.about(wallet_id, lead))
+    }
+
+    /// Takes these openings as said at `now`, the host having posted
+    /// them.
+    pub(crate) fn say_open(&mut self, keys: Vec<String>, now: u64) {
+        if keys.is_empty() {
+            return;
+        }
+        self.told.extend(keys.into_iter().map(|key| (key, OPEN)));
+        self.said = Some(Said {
+            at: now,
+            limit: OPEN,
+        });
+    }
+}
+
+/// What there is to say of a wallet: one path, and the coins of which it
+/// is news.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Due {
+    pub(crate) alert: TimelockAlert,
+    limit: u64,
+    /// Each by its mark, with what it has left.
+    coins: Vec<(String, u64)>,
+}
+
+impl Due {
+    /// The marks of the coins whose path opened: what the host hands back
+    /// once the notice is posted. Empty for a path that only comes near.
+    pub(crate) fn opened(&self) -> Vec<String> {
+        if self.limit != OPEN {
+            return Vec::new();
+        }
+        self.coins.iter().map(|(key, _)| key.clone()).collect()
+    }
+}
+
+/// The openings of one wallet handed to the host in this run, by the
+/// marks of their coins. In memory alone: a run that ends before the host
+/// answered leaves nothing, and the next one says them again.
+#[derive(Debug, Default)]
+pub(crate) struct Openings(BTreeMap<String, Handed>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handed {
+    /// At this time, unix seconds, and no answer yet.
+    At(u64),
+    /// On screen. Kept so that a vault that cannot record it does not
+    /// make it ring again.
+    Posted,
+}
+
+impl Openings {
+    pub(crate) fn hand(&mut self, keys: Vec<String>, now: u64) {
+        self.0
+            .extend(keys.into_iter().map(|key| (key, Handed::At(now))));
+    }
+
+    /// Marks as posted those of `keys` that were handed over, and answers
+    /// them.
+    pub(crate) fn post(&mut self, keys: &[String]) -> Vec<String> {
+        let mut posted = Vec::new();
+        for key in keys {
+            if let Some(handed) = self.0.get_mut(key) {
+                *handed = Handed::Posted;
+                posted.push(key.clone());
+            }
+        }
+        posted
+    }
+
+    fn posted(&self, key: &str) -> bool {
+        self.0.get(key) == Some(&Handed::Posted)
+    }
+
+    /// Whether the host may still be posting some of them. Nothing else
+    /// is said meanwhile: a notice of the wallet takes the place of the
+    /// one before.
+    fn on_their_way(&self, now: u64) -> bool {
+        self.0.values().any(|handed| match handed {
+            Handed::At(at) => now.abs_diff(*at) < POSTING_SECONDS,
+            Handed::Posted => false,
+        })
     }
 }
 

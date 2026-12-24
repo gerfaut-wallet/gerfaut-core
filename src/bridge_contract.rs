@@ -88,8 +88,8 @@ use crate::wallet::meta::{
 };
 use crate::wallet::policy::{
     AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, CoinStanding, CoinState, Condition,
-    LockState, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot, RelativeLock, Remaining,
-    TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
+    LockState, Moment, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot, RelativeLock,
+    Remaining, TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
 };
 use crate::wallet::snapshot::{
     AddressEntry, AddressList, AddressReuse, AddressRow, BalanceSnapshot, Keychain, NewTx,
@@ -1684,7 +1684,7 @@ fn read_policy(descriptor: &str, script: ScriptKind, coins: Vec<Coin>) -> Policy
         script,
         coins,
         tip_height: Some(TIP),
-        now_unix: NOW,
+        moment: Moment::at(NOW),
         close_seconds: 86_400 * 30,
     })
     .expect("a test policy")
@@ -1700,7 +1700,7 @@ fn policies() -> Vec<(&'static str, PolicySnapshot)> {
         script,
         coins: vec![],
         tip_height: None,
-        now_unix: NOW,
+        moment: Moment::at(NOW),
         close_seconds: 86_400 * 30,
     })
     .expect("a test policy");
@@ -3424,6 +3424,13 @@ fn live() -> Vec<Fixture> {
                 (
                     "timelock_discreet",
                     notice::compose_timelock(&open_alert(), &discreet),
+                ),
+                (
+                    "timelock_open",
+                    Notice {
+                        opened: vec!["5d41402abc4b2a76".to_owned()],
+                        ..notice::compose_timelock(&open_alert(), &told)
+                    },
                 ),
                 ("test", notice::test_notice()),
             ],

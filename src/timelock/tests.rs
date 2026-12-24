@@ -57,21 +57,29 @@ fn read_marked(
     age: u64,
     marks: &TimelockMarks,
 ) -> Reading {
-    let confirmed = coins
-        .iter()
-        .filter(|coin| coin.height.is_some())
-        .map(|coin| coin.outpoint.clone())
-        .collect();
+    let held = held(&coins);
     let snapshot = analyze(PolicyInput {
         external_descriptor: descriptor,
         script: ScriptKind::WitnessScript,
         coins,
         tip_height: Some(TIP),
-        now_unix: marks.policy_time(NOW, NOW + age),
+        moment: marks.moment(NOW, NOW + age),
         close_seconds: rules.threshold(),
     })
     .unwrap();
-    read(&snapshot, &confirmed, rules, NOW, NOW + age, marks)
+    read(&snapshot, &held, rules, NOW)
+}
+
+/// Every coin of a wallet, none of them spent.
+fn held(coins: &[Coin]) -> Held {
+    Held {
+        unspent: coins
+            .iter()
+            .filter(|coin| coin.height.is_some())
+            .map(|coin| coin.outpoint.clone())
+            .collect(),
+        leaving: HashSet::new(),
+    }
 }
 
 fn read_now(descriptor: &str, coins: Vec<Coin>, settings: &TimelockAlerts) -> Reading {
@@ -276,6 +284,40 @@ fn a_path_no_timelock_holds_back_raises_nothing() {
     }
 }
 
+/// A relative path ranks by its whole wait and an absolute one by what
+/// is left of it, so "Recovery" goes from the first to the second as the
+/// chain moves. A policy with both kinds is followed on every path, and
+/// the one about to open is not lost with its name.
+#[test]
+fn the_recovery_alone_is_every_path_when_its_name_can_move() {
+    let recovery = TimelockAlerts {
+        paths: AlertPaths::Recovery,
+        ..settings()
+    };
+    let descriptor = format!(
+        "wsh(or_d(pk({A}/0/*),or_i(and_v(v:pkh({B}/0/*),older(52560)),and_v(v:pkh({C}/0/*),after({})))))",
+        TIP + 52_600
+    );
+    let at = |tip: u32| {
+        let rules = rules(&recovery);
+        // Ten days left on the relative path when the tip is TIP.
+        let coins = vec![coin("aa", 10 * BLOCKS_A_DAY)];
+        let held = held(&coins);
+        let snapshot = analyze(PolicyInput {
+            external_descriptor: &descriptor,
+            script: ScriptKind::WitnessScript,
+            coins,
+            tip_height: Some(tip),
+            moment: Moment::at(NOW),
+            close_seconds: rules.threshold(),
+        })
+        .unwrap();
+        summed(alert(&read(&snapshot, &held, &rules, NOW), &recovery))
+    };
+    assert_eq!(at(TIP), Some(("Recovery".into(), Some(10), 1, 1)));
+    assert_eq!(at(TIP + 100), Some(("Emergency".into(), Some(9), 1, 1)));
+}
+
 /// Of several paths, all are followed or the recovery alone.
 #[test]
 fn the_paths_followed_are_a_choice() {
@@ -407,11 +449,24 @@ fn a_clock_running_ahead_does_not_open_a_path() {
 
 // --- what is said, and when --------------------------------------------
 
+/// What is said of a reading, by a host that posts it at once.
+fn say(marks: &mut TimelockMarks, reading: &Reading, now: u64) -> Option<TimelockAlert> {
+    let mut openings = Openings::default();
+    marks.settle(reading, &mut openings);
+    let due = marks.due("w", reading, &openings, now)?;
+    openings.hand(due.opened(), now);
+    match openings.post(&due.opened()) {
+        opened if opened.is_empty() => marks.say(&due, now),
+        opened => marks.say_open(opened, now),
+    }
+    Some(due.alert)
+}
+
 /// The limits said of a wallet at each step, in days.
 fn said(marks: &mut TimelockMarks, coins: Vec<Coin>, now: u64) -> Option<(Option<u64>, u32)> {
     let settings = settings();
     let reading = read_now(&two_paths(), coins, &settings);
-    summed(marks.say("w", &reading, now)).map(|(_, days, coins, _)| (days, coins))
+    summed(say(marks, &reading, now)).map(|(_, days, coins, _)| (days, coins))
 }
 
 /// One coin's way to open: said under the threshold, at each reminder,
@@ -453,6 +508,96 @@ fn limits_crossed_together_are_said_once() {
     let marks = &mut TimelockMarks::default();
     assert_eq!(said(marks, vec![coin("aa", 100)], NOW), Some((Some(0), 1)));
     assert_eq!(said(marks, vec![coin("aa", 90)], NOW + 5 * DAY), None);
+}
+
+/// Two coins near at the first notice, 5 and 25 days left. It is about
+/// the first alone; the second is said a day later, before its path is
+/// open, whether or not the first moved.
+#[test]
+fn a_coin_the_notice_left_out_is_said_the_next_day() {
+    let settings = TimelockAlerts {
+        reminders: Vec::new(),
+        ..settings()
+    };
+    let marks = &mut TimelockMarks::default();
+    let mut said = |coins: Vec<Coin>, now: u64| {
+        summed(say(marks, &read_now(&two_paths(), coins, &settings), now))
+    };
+    let second = |days: u32| coin("bb", days * BLOCKS_A_DAY);
+    let both = || vec![coin("aa", 5 * BLOCKS_A_DAY), second(25)];
+    assert_eq!(said(both(), NOW), Some(("Recovery".into(), Some(5), 1, 2)));
+    assert_eq!(said(both(), NOW + DAY - 1), None, "one notice a day");
+    let renewed = |days: u32| vec![mined("cc", TIP), second(days)];
+    assert_eq!(
+        said(renewed(24), NOW + DAY),
+        Some(("Recovery".into(), Some(24), 1, 2))
+    );
+    for days in 1..24 {
+        let now = NOW + u64::from(days) * DAY;
+        assert_eq!(said(renewed(24 - days), now + DAY), None, "said once");
+    }
+    let open = vec![mined("cc", TIP), mined("bb", TIP - 52_560)];
+    assert_eq!(
+        said(open, NOW + 25 * DAY),
+        Some(("Recovery".into(), None, 1, 2))
+    );
+}
+
+/// The same between two paths of one coin: "Recovery is open" says
+/// nothing of the emergency path, 20 days away.
+#[test]
+fn a_path_the_notice_left_out_is_said_the_next_day() {
+    let settings = settings();
+    let marks = &mut TimelockMarks::default();
+    // The emergency path of 60,000 blocks opens in `days`.
+    let mut said = |days: u32, now: u64| {
+        let coins = vec![mined("aa", TIP + 1 + days * BLOCKS_A_DAY - 60_000)];
+        summed(say(marks, &read_now(&two_paths(), coins, &settings), now))
+    };
+    assert_eq!(said(20, NOW), Some(("Recovery".into(), None, 1, 1)));
+    assert_eq!(said(20, NOW + 60), None);
+    assert_eq!(
+        said(19, NOW + DAY),
+        Some(("Emergency".into(), Some(19), 1, 1))
+    );
+}
+
+/// That a path opened is said until the host answers: again half an hour
+/// later, and by the next run at once. Answered, never again, even if the
+/// vault could not record it.
+#[test]
+fn an_opening_is_said_until_the_host_has_posted_it() {
+    let settings = settings();
+    let reading = read_now(&two_paths(), vec![mined("aa", TIP - 52_560)], &settings);
+    let marks = &mut TimelockMarks::default();
+    let run = &mut Openings::default();
+    let handed = marks.due("w", &reading, run, NOW).unwrap();
+    let opened = handed.opened();
+    assert_eq!(opened.len(), 1);
+    run.hand(opened.clone(), NOW);
+    let soon = NOW + POSTING_SECONDS;
+    assert_eq!(marks.due("w", &reading, run, soon - 1), None);
+    assert_eq!(marks.due("w", &reading, run, soon), Some(handed.clone()));
+    assert_eq!(
+        marks.due("w", &reading, &Openings::default(), NOW + 1),
+        Some(handed)
+    );
+
+    let posted = run.post(&["not one of them".to_owned(), opened[0].clone()]);
+    assert_eq!(posted, opened);
+    assert_eq!(marks.due("w", &reading, run, soon), None, "not recorded");
+    marks.say_open(posted, NOW);
+    let later = NOW + 40 * DAY;
+    assert_eq!(
+        marks.due("w", &reading, &Openings::default(), later),
+        None,
+        "recorded"
+    );
+
+    // Not open after all: said again the day it is.
+    let closed = read_now(&two_paths(), vec![coin("aa", 100)], &settings);
+    marks.settle(&closed, run);
+    assert!(marks.due("w", &reading, run, later).is_some());
 }
 
 /// An ignored coin, open for good, does not hide the next one.
@@ -513,6 +658,46 @@ fn a_stalled_server_holds_no_alert_back() {
     assert_eq!(marks.tip_read_at(NOW), NOW, "it moves again");
 }
 
+/// A server that hands out real blocks weeks old, one more twice a day,
+/// moves its tip and stays far behind. The count runs from the time its
+/// last block carries.
+#[test]
+fn a_server_that_trails_the_chain_holds_no_alert_back() {
+    let settings = settings();
+    let start = NOW - 39 * DAY;
+    let shown = 78u32;
+    let mut marks = TimelockMarks::default();
+    for n in 0..=shown {
+        let after = |step: u64| start + u64::from(n) * step;
+        marks.saw_tip(TIP - shown + n, after(600), after(DAY / 2));
+    }
+    let coins = vec![coin("aa", 40 * BLOCKS_A_DAY - shown)];
+    let reading = read_marked(&two_paths(), coins, &rules(&settings), 0, &marks);
+    assert_eq!(
+        summed(alert(&reading, &settings)),
+        Some(("Recovery".into(), Some(1), 1, 1))
+    );
+}
+
+/// A server stopped ten days before it was first read is ten days behind
+/// all the same, the day the wallet first sees its last block.
+#[test]
+fn a_server_stopped_before_it_was_first_read_is_as_late() {
+    let settings = settings();
+    let days_left = |mined: u64, found: u64| {
+        let mut marks = TimelockMarks::default();
+        marks.saw_tip(TIP, mined, found);
+        let coins = vec![coin("aa", 35 * BLOCKS_A_DAY)];
+        let reading = read_marked(&two_paths(), coins, &rules(&settings), 0, &marks);
+        summed(alert(&reading, &settings)).map(|(_, days, ..)| days.unwrap())
+    };
+    assert_eq!(days_left(NOW - 10 * DAY, NOW - 10 * DAY), Some(25));
+    assert_eq!(days_left(NOW - 10 * DAY, NOW), Some(25));
+    // A slow block, and one that claims a time to come.
+    assert_eq!(days_left(NOW - 5 * 3_600, NOW), None);
+    assert_eq!(days_left(NOW + 7_200, NOW - 10 * DAY), Some(25));
+}
+
 /// Said open off a server or a clock that was wrong, a path is said open
 /// again the day it is.
 #[test]
@@ -544,9 +729,9 @@ fn new_limits_a_coin_already_stood_under_are_not_news() {
         )
     };
     let mut told = TimelockMarks::default();
-    assert!(told.say("w", &at(5, &thirty), NOW).is_some());
-    assert_eq!(told.say("w", &at(5, &twenty), NOW + 60), None);
-    assert!(told.say("w", &at(2, &twenty), NOW + 3 * DAY).is_some());
+    assert!(say(&mut told, &at(5, &thirty), NOW).is_some());
+    assert_eq!(say(&mut told, &at(5, &twenty), NOW + 60), None);
+    assert!(say(&mut told, &at(2, &twenty), NOW + 3 * DAY).is_some());
 
     let mut muted = TimelockMarks::default();
     muted.mute(&at(5, &thirty));
@@ -554,8 +739,8 @@ fn new_limits_a_coin_already_stood_under_are_not_news() {
         at(5, &twenty).muted_until(&rules(&twenty), &muted),
         Some(MutedUntil::Reminder { days: 3 })
     );
-    assert_eq!(muted.say("w", &at(5, &twenty), NOW), None);
-    assert!(muted.say("w", &at(2, &twenty), NOW + 3 * DAY).is_some());
+    assert_eq!(say(&mut muted, &at(5, &twenty), NOW), None);
+    assert!(say(&mut muted, &at(2, &twenty), NOW + 3 * DAY).is_some());
 }
 
 /// A coin counted off a clock or a tip that was wrong starts over: what

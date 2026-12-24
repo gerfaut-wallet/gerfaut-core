@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bdk_wallet::KeychainKind;
-use bdk_wallet::bitcoin::{Script, Txid};
+use bdk_wallet::bitcoin::{OutPoint, Script, Txid};
 use bdk_wallet::chain::ChainPosition;
 
 use crate::error::{CoreError, CoreResult};
@@ -932,23 +932,46 @@ pub(crate) fn utxos(wallet: &bdk_wallet::Wallet, network: Network) -> Vec<UtxoIn
 /// The unspent outputs reduced to what the policy analysis counts
 /// relative locks from: where and when each one confirmed.
 pub(crate) fn coins(wallet: &bdk_wallet::Wallet) -> Vec<Coin> {
-    wallet
-        .list_unspent()
-        .map(|output| {
-            let (height, timestamp) = match &output.chain_position {
-                ChainPosition::Confirmed { anchor, .. } => {
-                    (Some(anchor.block_id.height), Some(anchor.confirmation_time))
-                }
-                ChainPosition::Unconfirmed { .. } => (None, None),
-            };
-            Coin {
-                outpoint: output.outpoint.to_string(),
-                value_sats: output.txout.value.to_sat(),
-                height,
-                timestamp,
-            }
+    wallet.list_unspent().map(coin).collect()
+}
+
+/// The coins in a block that a transaction still out of one spends. The
+/// wallet counts them as gone; until that transaction is in a block,
+/// whoever can spend them can still replace it.
+pub(crate) fn coins_leaving(wallet: &bdk_wallet::Wallet) -> Vec<Coin> {
+    let leaving: HashSet<OutPoint> = wallet
+        .transactions()
+        .filter(|wtx| matches!(wtx.chain_position, ChainPosition::Unconfirmed { .. }))
+        .flat_map(|wtx| {
+            let tx = wtx.tx_node.tx;
+            let spent: Vec<OutPoint> = tx.input.iter().map(|input| input.previous_output).collect();
+            spent
         })
+        .collect();
+    if leaving.is_empty() {
+        return Vec::new();
+    }
+    wallet
+        .list_output()
+        .filter(|output| leaving.contains(&output.outpoint))
+        .map(coin)
+        .filter(|coin| coin.height.is_some())
         .collect()
+}
+
+fn coin(output: bdk_wallet::LocalOutput) -> Coin {
+    let (height, timestamp) = match &output.chain_position {
+        ChainPosition::Confirmed { anchor, .. } => {
+            (Some(anchor.block_id.height), Some(anchor.confirmation_time))
+        }
+        ChainPosition::Unconfirmed { .. } => (None, None),
+    };
+    Coin {
+        outpoint: output.outpoint.to_string(),
+        value_sats: output.txout.value.to_sat(),
+        height,
+        timestamp,
+    }
 }
 
 /// Rows shown per keychain on the address page before truncation: an

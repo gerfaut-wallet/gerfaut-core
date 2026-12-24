@@ -916,7 +916,10 @@ async fn a_sync_keeps_the_time_of_the_tip() {
         manager.sync_wallet(&id).await.unwrap();
         let mut state = manager.state.lock().await;
         let record = find_record_mut(&mut state.payload, &id).unwrap();
-        assert_eq!(record.timelocks.policy_time(u64::MAX, u64::MAX), block_time);
+        assert_eq!(
+            record.timelocks.moment(u64::MAX, u64::MAX).reached,
+            block_time
+        );
     }
 }
 

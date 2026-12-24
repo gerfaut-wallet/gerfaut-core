@@ -14,7 +14,7 @@ use crate::network::Network;
 use crate::now_secs;
 use crate::store::WalletRecord;
 use crate::wallet::meta::{WalletIcon, WalletKind, WalletMeta};
-use crate::wallet::policy::{self, PolicySnapshot};
+use crate::wallet::policy::{self, Moment, PolicySnapshot};
 use crate::wallet::snapshot::{
     AddressEntry, AddressList, TotalBalance, TxDetail, UtxoInfo, WalletSnapshot,
 };
@@ -328,15 +328,27 @@ impl WalletManager {
 
     /// The wallet's spending policy: its keys, its branches, and where
     /// every timelock stands against the tip and the coins, near under
-    /// the threshold of the timelock alerts ([`crate::timelock`]). A watched
-    /// address has no descriptor to read.
+    /// the threshold of the timelock alerts and counted from the same
+    /// moment ([`crate::timelock`]). A watched address has no descriptor
+    /// to read.
     pub async fn policy(&self, id: &str) -> CoreResult<PolicySnapshot> {
+        self.policy_at(id, now_secs()).await
+    }
+
+    pub(crate) async fn policy_at(&self, id: &str, now: u64) -> CoreResult<PolicySnapshot> {
         let mut state = self.state.lock().await;
         let record = find_record(&state.payload, id)?.clone();
         // Before the first sync the engine's tip is zero, which would
         // put every height lock the whole chain away: no tip is given
         // until one has been seen.
         let synced = record.meta.last_sync.is_some();
+        let moment = record
+            .meta
+            .last_sync
+            .as_ref()
+            .map_or(Moment::at(now), |stamp| {
+                record.timelocks.moment(stamp.at, now)
+            });
         let close_seconds = record
             .meta
             .timelock_alerts
@@ -351,7 +363,7 @@ impl WalletManager {
                     script: *script,
                     coins: views::coins(engine),
                     tip_height: synced.then(|| views::tip_height(engine)),
-                    now_unix: now_secs(),
+                    moment,
                     close_seconds,
                 })
             }
@@ -361,7 +373,7 @@ impl WalletManager {
                     address,
                     synced.then_some(watch.tip_height),
                     watch.utxos.len() as u32,
-                    now_secs(),
+                    now,
                 ))
             }
         }

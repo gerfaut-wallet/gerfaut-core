@@ -60,6 +60,14 @@
     "id": null,
     "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13"
   },
+  "timelock_open": {
+    "title": "Savings",
+    "body": "Recovery is open",
+    "kind": "timelock",
+    "id": null,
+    "wallet_id": "3f1c2a64-8b7e-4d21-9c5a-6e0f7b2d9a13",
+    "opened": ["5d41402abc4b2a76"]
+  },
   "test": {
     "title": "Gerfaut",
     "body": "This is a test. Alerts about your wallets appear like this one.",
