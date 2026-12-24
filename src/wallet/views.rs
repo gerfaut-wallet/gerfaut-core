@@ -721,10 +721,19 @@ fn address_seen(tx: &AddressTx) -> Seen {
     }
 }
 
+/// How far under the last tip a transaction the wallet held unconfirmed
+/// can turn out to be and still have just confirmed, in blocks: a day.
+const JUST_CONFIRMED: u32 = 144;
+
 /// The same for a watched address, whose state is replaced whole by
 /// each sync: what `watch` holds that `previous` did not, what
 /// `previous` held unconfirmed that `watch` has in a block, and what
 /// `previous` held unconfirmed that `watch` does not hold at all.
+///
+/// One held unconfirmed whose block is far under the last tip was there
+/// all along, its proof having been unsure ([`JUST_CONFIRMED`]): it does
+/// not confirm now. One the wallet did not hold is told however old it
+/// is: a server may have kept it from the wallet.
 pub(crate) fn address_moves(
     previous: Option<&AddressWatchState>,
     watch: &AddressWatchState,
@@ -746,6 +755,7 @@ pub(crate) fn address_moves(
     // off the page, by anyone who sends the address enough dust: that
     // is no sign it left the mempool, and nothing is said gone.
     let page_full = mempool_page_full(watch);
+    let last_tip = previous.map_or(0, |state| state.tip_height);
     Moves {
         new: watch
             .txs
@@ -756,7 +766,11 @@ pub(crate) fn address_moves(
         confirmed: watch
             .txs
             .iter()
-            .filter(|tx| tx.height.is_some() && before.get(tx.txid.as_str()) == Some(&false))
+            .filter(|tx| {
+                tx.height
+                    .is_some_and(|height| height.saturating_add(JUST_CONFIRMED) > last_tip)
+                    && before.get(tx.txid.as_str()) == Some(&false)
+            })
             .map(address_seen)
             .collect(),
         gone: pending_before
@@ -2017,6 +2031,23 @@ mod tests {
         let moves = address_moves(Some(&first), &third);
         assert_eq!(moves.gone.len(), 1);
         assert_eq!(moves.gone[0].txid, "pending");
+
+        // Proven at last, one a year deep did not confirm just now; one
+        // in the block before the last tip did.
+        let held = AddressWatchState {
+            txs: vec![tx("late", None), tx("unproven", None)],
+            tip_height: 60_000,
+            ..Default::default()
+        };
+        let proven = AddressWatchState {
+            txs: vec![tx("late", Some(59_999)), tx("unproven", Some(100))],
+            tip_height: 60_001,
+            ..Default::default()
+        };
+        assert_eq!(
+            address_moves(Some(&held), &proven).lines(),
+            (vec![], vec![line("late", true)])
+        );
     }
 
     fn summary(txid: &str, status: TxStatus) -> TxSummary {

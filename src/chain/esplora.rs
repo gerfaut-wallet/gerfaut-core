@@ -1037,7 +1037,9 @@ pub(crate) fn parse_address(address: &str, network: Network) -> Result<Address, 
 /// it is what the wallet holds, and the round is filled from there. An
 /// address paid a thousand times reads one page a sync, not forty. When
 /// what the wallet holds below would come to more than the server counts,
-/// or holds one the wallet could not prove, the pages are read on.
+/// or holds one the wallet could not prove, the pages are read on. As
+/// long as no server proves that one, each sync reads down to it again,
+/// a round at most: the price of not leaving it out.
 #[allow(
     clippy::too_many_arguments,
     reason = "two callers in this file, each with its own paging state; a struct would only rename them"
@@ -1301,15 +1303,17 @@ fn fill_from_held(
     confirmed_so_far: usize,
     total: usize,
 ) -> Result<Option<usize>, Fault> {
-    let Some(last) = txs.iter().rev().find(|tx| tx.height.is_some()) else {
+    let Some(below) = txs.iter().rev().find_map(|tx| tx.height) else {
         return Ok(None);
     };
     let taken: std::collections::HashSet<&str> = txs.iter().map(|tx| tx.txid.as_str()).collect();
     // By their place, newest first as the server lists them: one held
-    // without its height has nothing else to tell where it stands.
+    // without its height has nothing else to tell where it stands. From
+    // the block the pages stopped in, and not from their last transaction:
+    // two servers may list a block in two orders.
     let older: Vec<&AddressTx> = held
         .iter()
-        .skip_while(|tx| tx.txid != last.txid)
+        .skip_while(|tx| tx.height.is_none_or(|height| height > below))
         .filter(|tx| !taken.contains(tx.txid.as_str()))
         .collect();
     if confirmed_so_far + older.len() > total {
@@ -1639,6 +1643,7 @@ mod error_tests {
                 "sendrawtransaction RPC error -28: Loading block index...",
                 unanswered(Fault::other("HTTP 400: bad request")),
             ),
+            // The node took longer than mempool.space waits for it.
             (
                 "400 Bad Request",
                 "Failed to send raw transaction",
@@ -2158,6 +2163,13 @@ mod error_tests {
         held.remove(30);
         assert_eq!(fetch(&held).await, (whole.clone(), 3));
         assert_eq!(fetch(&whole.txs).await, (whole.clone(), 1));
+
+        // Another server listed the block the first page stops in the other
+        // way round: the wallet holds it whole all the same.
+        assert_eq!(whole.txs[24].height, whole.txs[25].height);
+        let mut held = whole.txs.clone();
+        held.swap(24, 25);
+        assert_eq!(fetch(&held).await, (whole, 1));
     }
 
     /// A server that redirects is not followed: an Esplora instance
