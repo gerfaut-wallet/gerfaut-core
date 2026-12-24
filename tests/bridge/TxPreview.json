@@ -54,6 +54,7 @@
       {
         "kind": "spends_watched",
         "message": "Spends coins of Savings.",
+        "masked_message": null,
         "severity": "info",
         "blocking": false
       }
@@ -112,6 +113,7 @@
       {
         "kind": "unsigned",
         "message": "The input carries no signature: the network will refuse this transaction. It has to go back to the signer.",
+        "masked_message": null,
         "severity": "alert",
         "blocking": true
       }
@@ -173,12 +175,14 @@
       {
         "kind": "input_spent",
         "message": "Input 0 is already spent by another transaction, which is in a block. The network will refuse this one.",
+        "masked_message": null,
         "severity": "alert",
         "blocking": true
       },
       {
         "kind": "spends_watched",
         "message": "Spends coins of Savings.",
+        "masked_message": null,
         "severity": "info",
         "blocking": false
       }
@@ -240,12 +244,14 @@
       {
         "kind": "in_mempool",
         "message": "This transaction is already waiting in the mempool: it was broadcast before. Broadcasting it again does no harm.",
+        "masked_message": null,
         "severity": "info",
         "blocking": false
       },
       {
         "kind": "spends_watched",
         "message": "Spends coins of Savings.",
+        "masked_message": null,
         "severity": "info",
         "blocking": false
       }

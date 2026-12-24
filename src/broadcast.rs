@@ -205,6 +205,10 @@ impl TxWarningKind {
 pub struct TxWarning {
     pub kind: TxWarningKind,
     pub message: String,
+    /// The same caution with its amounts hidden, for a screen that hides
+    /// them. `None` when `message` tells none.
+    #[serde(default)]
+    pub masked_message: Option<String>,
     /// The tone to read it in. Derived from `kind`; carried on the wire
     /// so a screen never has to decide, and a kind added later cannot
     /// fall through a hand-written table into an untoned panel.
@@ -225,13 +229,33 @@ pub struct TxWarning {
     pub blocking: bool,
 }
 
+/// How both applications write an amount they hide.
+const HIDDEN_AMOUNT: &str = "•••••";
+
 impl TxWarning {
     fn new(kind: TxWarningKind, message: impl Into<String>) -> Self {
         TxWarning {
             severity: kind.severity(),
             kind,
             message: message.into(),
+            masked_message: None,
             blocking: false,
+        }
+    }
+
+    /// Two sources that disagree on a coin, one after the other. `say`
+    /// writes the sentence around what each of them says it is worth:
+    /// hidden, it still tells whether the amounts are what differs.
+    fn mismatch(one: &TxOut, other: &TxOut, say: impl Fn(&str, &str) -> String) -> Self {
+        let sats = |coin: &TxOut| format!("{} sats", coin.value.to_sat());
+        let second = if one.value == other.value {
+            "the same amount"
+        } else {
+            "another amount"
+        };
+        TxWarning {
+            masked_message: Some(say(HIDDEN_AMOUNT, second)),
+            ..TxWarning::new(TxWarningKind::InputMismatch, say(&sats(one), &sats(other)))
         }
     }
 
@@ -1062,19 +1086,16 @@ pub fn build_preview(
         // thing, and its witness entry declares another. The amount
         // and the fee already go by the transaction; this says why.
         if let (Some(known), Some(declared)) = (&input.prevout, &input.disputed_witness_utxo) {
-            warnings.push(TxWarning::new(
-                TxWarningKind::InputMismatch,
+            warnings.push(TxWarning::mismatch(declared, known, |one, other| {
                 format!(
-                    "Input {i} is not what the PSBT says: its witness entry declares {} sats \
-                     on {}, but the previous transaction it carries, the one this input \
-                     spends, pays {} sats to {}. The value shown and the fee go by that \
-                     transaction; whoever built this PSBT declared a different coin.",
-                    declared.value.to_sat(),
+                    "Input {i} is not what the PSBT says: its witness entry declares {one} on {}, \
+                     but the previous transaction it carries, the one this input spends, pays \
+                     {other} to {}. The value shown and the fee go by that transaction; whoever \
+                     built this PSBT declared a different coin.",
                     place(declared),
-                    known.value.to_sat(),
                     place(known)
-                ),
-            ));
+                )
+            }));
         }
     }
     for (i, facts) in input_facts.iter().enumerate() {
@@ -1089,31 +1110,30 @@ pub fn build_preview(
                 .wallet
                 .as_ref()
                 .map_or("the backend", |wallet| wallet.name.as_str());
-            let message = if decoded.inputs[i].prevout_proven {
+            warnings.push(if decoded.inputs[i].prevout_proven {
                 // The previous transaction proves the coin; the other
                 // word is what was listed, and it is the one in doubt.
-                format!(
-                    "Input {i} is not what {source} says: {source} knows this coin as {} sats \
-                     on {}, but the previous transaction the PSBT carries, the one this \
-                     input spends, pays {} sats to {}. The value shown and the fee go by \
-                     that transaction.",
-                    known.value.to_sat(),
-                    place(known),
-                    claimed.value.to_sat(),
-                    place(claimed)
-                )
+                TxWarning::mismatch(known, claimed, |one, other| {
+                    format!(
+                        "Input {i} is not what {source} says: {source} knows this coin as {one} on \
+                         {}, but the previous transaction the PSBT carries, the one this input \
+                         spends, pays {other} to {}. The value shown and the fee go by that \
+                         transaction.",
+                        place(known),
+                        place(claimed)
+                    )
+                })
             } else {
-                format!(
-                    "Input {i} is not what the PSBT says: it declares {} sats on {}, but \
-                     {source} knows this coin as {} sats on {}. The fee shown goes by \
-                     {source}; whoever built this PSBT was handed a different coin.",
-                    claimed.value.to_sat(),
-                    place(claimed),
-                    known.value.to_sat(),
-                    place(known)
-                )
-            };
-            warnings.push(TxWarning::new(TxWarningKind::InputMismatch, message));
+                TxWarning::mismatch(claimed, known, |one, other| {
+                    format!(
+                        "Input {i} is not what the PSBT says: it declares {one} on {}, but \
+                         {source} knows this coin as {other} on {}. The fee shown goes by \
+                         {source}; whoever built this PSBT was handed a different coin.",
+                        place(claimed),
+                        place(known)
+                    )
+                })
+            });
         }
         // A listing a transaction contradicts: the previous one the PSBT
         // carries, set aside before the backend was asked, or the one the
@@ -1127,19 +1147,16 @@ pub fn build_preview(
             } else {
                 "the transaction the backend holds"
             };
-            warnings.push(TxWarning::new(
-                TxWarningKind::InputMismatch,
+            warnings.push(TxWarning::mismatch(listed, proof, |one, other| {
                 format!(
-                    "Input {i} is not what {} lists: its server lists this coin as {} sats on \
-                     {}, but {source}, the one this input spends, pays {} sats to {}. The value \
-                     shown and the fee go by that transaction.",
+                    "Input {i} is not what {} lists: its server lists this coin as {one} on {}, \
+                     but {source}, the one this input spends, pays {other} to {}. The value shown \
+                     and the fee go by that transaction.",
                     wallet.name,
-                    listed.value.to_sat(),
                     place(listed),
-                    proof.value.to_sat(),
                     place(proof)
-                ),
-            ));
+                )
+            }));
         }
         if facts.unknown {
             warnings.push(TxWarning::new(
@@ -1281,13 +1298,18 @@ pub fn build_preview(
                 ));
             }
             if total > 0 && fee as f64 / total as f64 > HIGH_FEE_SHARE {
-                warnings.push(TxWarning::new(
-                    TxWarningKind::HighFeeShare,
-                    format!(
-                        "The fee takes {:.0}% of what the inputs bring.",
-                        100.0 * fee as f64 / total as f64
+                warnings.push(TxWarning {
+                    masked_message: Some(
+                        "The fee takes a large share of what the inputs bring.".to_owned(),
                     ),
-                ));
+                    ..TxWarning::new(
+                        TxWarningKind::HighFeeShare,
+                        format!(
+                            "The fee takes {:.0}% of what the inputs bring.",
+                            100.0 * fee as f64 / total as f64
+                        ),
+                    )
+                });
             }
         }
         _ => {}
@@ -1319,13 +1341,16 @@ pub fn build_preview(
         .filter(|o| o.op_return.is_none() && o.value_sats < 546)
         .count();
     if dust > 0 {
-        warnings.push(TxWarning::new(
-            TxWarningKind::DustOutput,
+        let below = |limit: &str| {
             format!(
-                "{dust} output{} below 546 sats: most nodes refuse dust.",
+                "{dust} output{} below {limit}: most nodes refuse dust.",
                 if dust == 1 { "" } else { "s" }
-            ),
-        ));
+            )
+        };
+        warnings.push(TxWarning {
+            masked_message: Some(below("the dust limit")),
+            ..TxWarning::new(TxWarningKind::DustOutput, below("546 sats"))
+        });
     }
     let watched: Vec<&str> = inputs
         .iter()
@@ -2715,6 +2740,12 @@ mod tests {
         ] {
             assert!(kinds.contains(&kind), "{kind:?} in {kinds:?}");
         }
+        // Hidden, none tells an amount, a share of one, nor the dust
+        // limit, which caps what an output holds.
+        for caution in &preview.warnings {
+            let said = caution.masked_message.as_ref().unwrap_or(&caution.message);
+            assert!(!said.contains(" sats") && !said.contains('%'), "{said}");
+        }
         assert!(preview.warnings.iter().all(|w| !w.blocking), "{kinds:?}");
         assert!(preview.ready());
         assert!(preview.hex.is_some());
@@ -2907,6 +2938,22 @@ mod tests {
         }]
     }
 
+    /// The cautions that still tell an amount of the transaction, or a
+    /// share of one, once amounts are hidden.
+    fn told_while_masked(preview: &TxPreview) -> Vec<String> {
+        let amounts: Vec<String> = [REAL, CLAIMED, PAID, REAL - PAID]
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        preview
+            .warnings
+            .iter()
+            .map(|w| w.masked_message.as_ref().unwrap_or(&w.message))
+            .filter(|said| said.contains('%') || amounts.iter().any(|sats| said.contains(sats)))
+            .cloned()
+            .collect()
+    }
+
     fn kinds(preview: &TxPreview) -> Vec<TxWarningKind> {
         preview.warnings.iter().map(|w| w.kind).collect()
     }
@@ -2989,6 +3036,15 @@ mod tests {
             "{}",
             mismatch.message
         );
+        assert!(
+            mismatch
+                .masked_message
+                .as_ref()
+                .is_some_and(|m| m.contains("Cold storage")),
+            "{:?}",
+            mismatch.masked_message
+        );
+        assert_eq!(told_while_masked(&preview), Vec::<String>::new());
         assert!(
             mismatch.message.contains("Cold storage"),
             "{}",
@@ -3390,6 +3446,7 @@ mod tests {
             panic!("one mismatch expected, got {:?}", alone.warnings);
         };
         assert_eq!(caution.severity, TxSeverity::Alert);
+        assert_eq!(told_while_masked(&alone), Vec::<String>::new());
         assert!(
             caution.message.starts_with("Input 0 "),
             "{}",

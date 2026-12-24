@@ -2407,6 +2407,20 @@ fn previews() -> Vec<(&'static str, TxPreview)> {
                         confirmed: false,
                         verified: true,
                     }),
+                    ..mine.clone()
+                },
+            ),
+        ),
+        // A caution that tells amounts, and what it reads like without.
+        (
+            "disputed_coin",
+            preview(
+                spend(false),
+                InputFacts {
+                    prevout: prevout.map(|coin| TxOut {
+                        value: Amount::from_sat(1_200_000),
+                        ..coin
+                    }),
                     ..mine
                 },
             ),
@@ -2438,6 +2452,13 @@ fn broadcasts() -> Vec<Fixture> {
         warnings.iter().any(|(_, w)| w.blocking) && warnings.iter().any(|(_, w)| !w.blocking),
         "the warnings show both a blocking caution and one that is not"
     );
+    for (case, caution) in &warnings {
+        let said = caution.masked_message.as_ref().unwrap_or(&caution.message);
+        assert!(
+            !said.contains(" sats") && !said.contains('%'),
+            "{case} tells an amount while they are hidden: {said}"
+        );
+    }
     let status = |found: bool, block_height: Option<u32>| {
         BroadcastStatus::new(
             ready.txid.clone(),
