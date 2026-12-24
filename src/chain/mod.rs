@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use url::{Host, ParseError, Url};
 
 pub use check::{BackendCheck, BackendProblem};
+pub(crate) use electrum::spare::Spare;
 pub(crate) use fault::{Fault, FaultKind, IoOutage};
 
 use crate::error::{CoreError, CoreResult};
@@ -1099,6 +1100,7 @@ pub(crate) async fn sync_engine(
     endpoint: &Endpoint,
     plan: Plan,
     proxy: Option<&str>,
+    spare: &Spare,
 ) -> Result<Synced, Fault> {
     let deadline = scan_deadline(endpoint);
     let held_sats = plan.held.sats;
@@ -1107,7 +1109,7 @@ pub(crate) async fn sync_engine(
             let client = esplora::client_for_run(url, proxy)?;
             within(deadline, esplora::sync::run(&client, plan)).await
         }
-        Endpoint::Electrum(target) => electrum::sync(target, plan, proxy, deadline).await,
+        Endpoint::Electrum(target) => electrum::sync(target, plan, proxy, deadline, spare).await,
     }?;
     check_amounts(&synced.update, held_sats)?;
     Ok(synced)
@@ -1127,6 +1129,7 @@ pub(crate) async fn fetch_address_state(
     proxy: Option<&str>,
     held: &[crate::wallet::AddressTx],
     told: Option<&electrum::status::Told>,
+    spare: &Spare,
 ) -> Result<Option<AddressWatchState>, Fault> {
     match endpoint {
         Endpoint::Esplora(url) => {
@@ -1141,7 +1144,7 @@ pub(crate) async fn fetch_address_state(
         Endpoint::Electrum(target) => {
             within(
                 scan_deadline(endpoint),
-                electrum::address::fetch_state(target, address, network, proxy, held, told),
+                electrum::address::fetch_state(target, address, network, proxy, held, told, spare),
             )
             .await
         }

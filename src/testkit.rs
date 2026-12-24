@@ -271,6 +271,8 @@ pub(crate) struct ElectrumState {
     /// Methods answered this many times more, each, and then left
     /// unanswered while every other request still is.
     pub answered_only: HashMap<&'static str, usize>,
+    /// A method the server hangs up on instead of answering.
+    pub cut: Option<&'static str>,
     /// A method answered with this many bytes and no line end.
     pub flood: Option<(&'static str, usize)>,
     /// A method never answered: the request is read and dropped, and
@@ -576,6 +578,9 @@ impl FakeElectrum {
                         state.calls.push((method.clone(), about));
                         if state.silent || stalled {
                             continue;
+                        }
+                        if state.cut == Some(method.as_str()) {
+                            return;
                         }
                         if let Some(left) = state.answered_only.get_mut(method.as_str()) {
                             if *left == 0 {

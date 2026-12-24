@@ -78,8 +78,8 @@ use tokio::task::JoinSet;
 
 use bdk_wallet::bitcoin::{Address, ScriptBuf};
 
-use crate::chain::Endpoint;
 use crate::chain::electrum::status::Told;
+use crate::chain::{Endpoint, Spare};
 use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::manager::{ManagerState, Reach, WalletManager, ensure_engine, find_record};
 use crate::network::Network;
@@ -1367,7 +1367,7 @@ impl WalletManager {
             let _permit = permits.acquire().await;
             let serving = self.watch_serving();
             let outcome = self
-                .sync_wallet_read(wallet_id, reach.clone(), serving.clone())
+                .sync_wallet_read(wallet_id, reach.clone(), serving.clone(), &Spare::default())
                 .await;
             (outcome, serving)
         };

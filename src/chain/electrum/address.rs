@@ -33,9 +33,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::reads::{
-    Entry, check_network, fetch_txs, headers_at, proven_tip, stood_by, tip_above, transaction,
+    Entry, announced_tip, check_network, fetch_txs, headers_at, proven_tip, stood_by, tip_above,
+    transaction,
 };
 use super::rpc::{CallError, Connection, unless_refused};
+use super::spare::Spare;
 use super::status::{Told, scripthash};
 use super::{MAX_LINE, Target};
 use crate::chain::esplora::{HISTORY_PAGES_PER_ROUND, HistoryRound, parse_address};
@@ -86,6 +88,7 @@ pub(crate) async fn fetch_state(
     proxy: Option<&str>,
     held: &[AddressTx],
     told: Option<&Told>,
+    spare: &Spare,
 ) -> Result<Option<AddressWatchState>, Fault> {
     state_in_rounds_of(
         target,
@@ -95,6 +98,7 @@ pub(crate) async fn fetch_state(
         CONFIRMED_PER_ROUND,
         held,
         told,
+        spare,
     )
     .await
 }
@@ -111,6 +115,10 @@ pub(crate) async fn fetch_history(
 }
 
 /// [`fetch_state`], with rounds of `per_round` confirmed transactions.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what one sync hands down; a struct would only rename them"
+)]
 pub(crate) async fn state_in_rounds_of(
     target: &Target,
     address: &str,
@@ -119,15 +127,17 @@ pub(crate) async fn state_in_rounds_of(
     per_round: usize,
     held: &[AddressTx],
     told: Option<&Told>,
+    spare: &Spare,
 ) -> Result<Option<AddressWatchState>, Fault> {
     let ours = parse_address(address, network)?.script_pubkey();
     let hash = scripthash(&ours);
-    let mut connection = Connection::open(target, proxy).await?;
-    check_network(&mut connection, network).await?;
-    let tip = proven_tip(&mut connection, network).await?;
-    let history = history(&mut connection, &hash).await?;
+    let mut loan = spare.borrow(network, target, proxy).await?;
+    let connection = &mut loan.connection;
+    check_network(connection, network).await?;
+    let tip = proven_tip(connection, network, loan.announced).await?;
+    let history = history(connection, &hash).await?;
     let expected: HashSet<Txid> = held.iter().filter_map(|tx| tx.txid.parse().ok()).collect();
-    let Some(history) = stood_by(&mut connection, told, &expected, &ours, history)
+    let Some(history) = stood_by(connection, told, &expected, &ours, history)
         .await
         .map_err(unlisted)?
     else {
@@ -145,7 +155,7 @@ pub(crate) async fn state_in_rounds_of(
     picked.extend(misread_past(&round, held, &listed, &listed_ids, per_round));
     let kept = Kept::up_to(KEEP_MAX);
     let mut txs = read(
-        &mut connection,
+        connection,
         &picked,
         &ours,
         network,
@@ -164,7 +174,7 @@ pub(crate) async fn state_in_rounds_of(
     let (mut past, unread) =
         past_the_round(network, &target.url, &ours, &unspent, &listed, &round, held);
     let claimed = [unproven.as_slice(), &unread].concat();
-    tip_above(&mut connection, network, tip, &claimed).await?;
+    tip_above(connection, network, tip, &claimed).await?;
     // The blocks to prove in first, those of the coins past the round
     // among them, then those whose time is still to read.
     let heights: Vec<u32> = claimed
@@ -176,8 +186,8 @@ pub(crate) async fn state_in_rounds_of(
                 .filter(|height| !times.contains_key(height)),
         )
         .collect();
-    let headers = block_headers(&mut connection, network, tip, heights).await?;
-    let unsure = unsure(&mut connection, network, &unproven, &headers).await?;
+    let headers = block_headers(connection, network, tip, heights).await?;
+    let unsure = unsure(connection, network, &unproven, &headers).await?;
     let read_again = ReadAgain {
         server: &target.url,
         network,
@@ -185,7 +195,7 @@ pub(crate) async fn state_in_rounds_of(
         unspent: &unspent,
         kept: &kept,
     };
-    past.extend(read_again.prove(&mut connection, &unread, &headers).await?);
+    past.extend(read_again.prove(connection, &unread, &headers).await?);
     times.extend(
         headers
             .iter()
@@ -198,6 +208,7 @@ pub(crate) async fn state_in_rounds_of(
         tx.timestamp = tx.height.and_then(|height| times.get(&height).copied());
     }
     let utxos = coins(unspent, &listed, &txs, &past, &times)?;
+    spare.give_back(loan);
     Ok(Some(AddressWatchState {
         txs,
         utxos,
@@ -221,7 +232,8 @@ async fn history_in_rounds_of(
         .map_err(|_| format!("invalid history cursor: {from}"))?;
     let mut connection = Connection::open(target, proxy).await?;
     check_network(&mut connection, network).await?;
-    let tip = proven_tip(&mut connection, network).await?;
+    let announced = announced_tip(&mut connection).await?;
+    let tip = proven_tip(&mut connection, network, announced).await?;
     let history = history(&mut connection, &scripthash(&ours)).await?;
     let (round, cursor) = round_of(&history, Some(from), per_round)?;
     let kept = Kept::up_to(KEEP_MAX);
@@ -965,9 +977,17 @@ mod tests {
         proxy: Option<&str>,
         held: &[AddressTx],
     ) -> Result<AddressWatchState, Fault> {
-        super::fetch_state(target, address, network, proxy, held, None)
-            .await
-            .map(|state| state.expect("nothing is set aside with no status heard"))
+        super::fetch_state(
+            target,
+            address,
+            network,
+            proxy,
+            held,
+            None,
+            &Spare::default(),
+        )
+        .await
+        .map(|state| state.expect("nothing is set aside with no status heard"))
     }
 
     /// The BIP-173 test vector address, and its script.
@@ -1172,10 +1192,19 @@ mod tests {
         let txid = |n: usize| payments[n].compute_txid().to_string();
         let target = target(&server);
 
-        let first = state_in_rounds_of(&target, ADDRESS, Network::Signet, None, 2, &[], None)
-            .await
-            .unwrap()
-            .unwrap();
+        let first = state_in_rounds_of(
+            &target,
+            ADDRESS,
+            Network::Signet,
+            None,
+            2,
+            &[],
+            None,
+            &Spare::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let listed: Vec<String> = first.txs.iter().map(|tx| tx.txid.clone()).collect();
         assert_eq!(listed, [txid(4), txid(3)]);
         assert!(first.truncated);
@@ -1248,11 +1277,20 @@ mod tests {
         let sync = |held: Vec<AddressTx>| {
             let target = target(&server);
             async move {
-                state_in_rounds_of(&target, ADDRESS, Network::Signet, None, 1, &held, None)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .txs
+                state_in_rounds_of(
+                    &target,
+                    ADDRESS,
+                    Network::Signet,
+                    None,
+                    1,
+                    &held,
+                    None,
+                    &Spare::default(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .txs
             }
         };
         let prevouts = HashMap::from([(
@@ -1300,6 +1338,7 @@ mod tests {
                     per_round,
                     &held,
                     None,
+                    &Spare::default(),
                 )
                 .await
                 .unwrap()
@@ -1363,6 +1402,7 @@ mod tests {
                 1,
                 &[],
                 None,
+                &Spare::default(),
             )
             .await;
             if serves_payment {
@@ -1392,6 +1432,7 @@ mod tests {
             1,
             &[],
             None,
+            &Spare::default(),
         )
         .await
         .unwrap()
@@ -1413,6 +1454,7 @@ mod tests {
             1,
             &held,
             None,
+            &Spare::default(),
         )
         .await
         .unwrap()
@@ -1515,9 +1557,18 @@ mod tests {
             let target = target(server);
             let address = address.clone();
             async move {
-                state_in_rounds_of(&target, &address, Network::Signet, None, 1, &held, None)
-                    .await
-                    .map(|state| state.expect("nothing is set aside with no status heard"))
+                state_in_rounds_of(
+                    &target,
+                    &address,
+                    Network::Signet,
+                    None,
+                    1,
+                    &held,
+                    None,
+                    &Spare::default(),
+                )
+                .await
+                .map(|state| state.expect("nothing is set aside with no status heard"))
             }
         };
         let asked = |server: &FakeElectrum, method: &str| {
@@ -1553,6 +1604,7 @@ mod tests {
             10,
             &[],
             None,
+            &Spare::default(),
         )
         .await
         .unwrap()
