@@ -685,7 +685,7 @@ impl Turn {
 
 /// Why no server took a transaction. One that may have it outweighs one
 /// that refused it: what a node turns down, another may have passed on.
-/// Every server said the same thing: say it once, with the first host.
+/// Every server said the same thing: say it once, with one host.
 /// Different answers are listed, each with its host; without a verdict,
 /// the servers named are those that may have the transaction.
 fn broadcast_failure(turns: &[Turn]) -> CoreError {
@@ -694,7 +694,11 @@ fn broadcast_failure(turns: &[Turn]) -> CoreError {
     let (backend, detail) = match turns {
         [] => ("backend".to_owned(), "no backend available".to_owned()),
         [first, others @ ..] if others.iter().all(|turn| turn.detail == first.detail) => {
-            (first.host.clone(), first.detail.clone())
+            let named = turns
+                .iter()
+                .find(|turn| !unanswered || turn.end == TurnEnd::NoVerdict)
+                .unwrap_or(first);
+            (named.host.clone(), first.detail.clone())
         }
         _ => {
             let mut hosts: Vec<&str> = Vec::new();

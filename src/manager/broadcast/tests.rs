@@ -1769,6 +1769,25 @@ async fn a_server_down_for_a_send_is_relegated_and_a_wall_is_not() {
 
 // --- how far a transaction went --------------------------------------------
 
+/// Two servers failed in the same words, and only the second may have the
+/// transaction: it is the one named.
+#[test]
+fn the_server_named_is_the_one_that_may_have_it() {
+    let turn = |host: &str, end: TurnEnd| Turn {
+        host: host.to_owned(),
+        detail: "the server did not answer in time".to_owned(),
+        end,
+    };
+    let failure = broadcast_failure(&[
+        turn("one.example", TurnEnd::NotHanded),
+        turn("two.example", TurnEnd::NoVerdict),
+    ]);
+    assert!(
+        matches!(&failure, CoreError::BroadcastUnanswered { backend, .. } if backend == "two.example"),
+        "{failure}"
+    );
+}
+
 /// A server that hangs up with the transaction in hand gave no verdict:
 /// the failure says so under a code of its own, never as a refusal, and
 /// the same transaction sent again goes through.

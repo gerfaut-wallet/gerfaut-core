@@ -1205,7 +1205,8 @@ impl Failure {
 /// - the electrs of Blockstream, over Electrum and its web API:
 ///   "sendrawtransaction RPC error -26: …", the code before the words;
 /// - the electrs of mempool.space: "sendrawtransaction RPC error:
-///   {"code":-26,"message":"…"}";
+///   {"code":-26,"message":"…"}", and its own server the same without the
+///   message;
 /// - electrs (romanz): the node's words alone, under code 2, told by the
 ///   reasons bitcoind gives ([`REJECT_REASONS`]).
 ///
@@ -1237,18 +1238,24 @@ pub(crate) fn node_verdict(message: &str) -> Option<String> {
             && let Ok(error) = serde_json::from_str::<serde_json::Value>(object)
         {
             let code = error.get("code").and_then(serde_json::Value::as_i64)?;
-            let words = error.get("message").and_then(serde_json::Value::as_str)?;
-            return VERDICTS.contains(&code).then(|| server_words(words));
+            let words = match error.get("message").and_then(serde_json::Value::as_str) {
+                Some(words) => words.to_owned(),
+                // The one thing bitcoind says under that code.
+                None if code == -27 => "Transaction outputs already in utxo set".to_owned(),
+                None => format!("error {code}, with no reason given"),
+            };
+            return VERDICTS.contains(&code).then(|| server_words(&words));
         }
         // Blockstream: the code, a colon, the words.
         let (code, words) = rest.split_once(':')?;
         let code: i64 = code.trim().parse().ok()?;
         return VERDICTS.contains(&code).then(|| server_words(words.trim()));
     }
-    REJECT_REASONS
+    (REJECT_REASONS
         .iter()
         .any(|reason| lower.starts_with(reason))
-        .then(|| server_words(message.trim()))
+        || REJECT_WORDS.contains(&lower.trim()))
+    .then(|| server_words(message.trim()))
 }
 
 /// How bitcoind's refusals of a transaction begin, its reject reasons and
@@ -1287,7 +1294,18 @@ const REJECT_REASONS: &[&str] = &[
     "unspendable output exceeds maximum configured",
     "max-fee-exceeded",
     "absurdly-high-fee",
+    "max feerate exceeded",
+    "mempool-script-verify-flag-failed",
+    "truc-violation",
+    "datacarrier",
+    "bip125-replacement-disallowed",
+    "replacement-failed",
+    "too-large-cluster",
 ];
+
+/// Reject reasons of a single common word: the whole message, or it is
+/// something else that starts the same.
+const REJECT_WORDS: &[&str] = &["version", "coinbase"];
 
 /// What the endpoints are asked for about a transaction to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2989,6 +3007,25 @@ mod tests {
             ),
             ("txn-mempool-conflict", "txn-mempool-conflict"),
             ("non-BIP68-final", "non-BIP68-final"),
+            (
+                "mempool-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)",
+                "mempool-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)",
+            ),
+            (
+                "TRUC-violation, version=3 tx is too big",
+                "TRUC-violation, version=3 tx is too big",
+            ),
+            ("too-large-cluster", "too-large-cluster"),
+            ("version", "version"),
+            // mempool.space's own server: the code without the words.
+            (
+                r#"sendrawtransaction RPC error: {"code":-25}"#,
+                "error -25, with no reason given",
+            ),
+            (
+                r#"sendrawtransaction RPC error: {"code":-27}"#,
+                "Transaction outputs already in utxo set",
+            ),
         ] {
             assert_eq!(node_verdict(message).as_deref(), Some(words), "{message}");
         }
@@ -2999,6 +3036,8 @@ mod tests {
             "Daemon is unavailable: connection refused",
             "sendrawtransaction RPC error -28: Loading block index...",
             "sendrawtransaction RPC error -22: TX decode failed",
+            r#"sendrawtransaction RPC error: {"code":-28}"#,
+            "version negotiation failed",
             "<html><title>Attention Required! | Cloudflare</title></html>",
             "unsupported protocol version: 1.2",
             "failed to broadcast transaction: connection refused",

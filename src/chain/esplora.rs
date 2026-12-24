@@ -377,8 +377,10 @@ impl Client {
     /// the words of electrs ([`crate::chain::node_verdict`]). Any other
     /// status, a proxy's page, a 2xx that is no txid, is no verdict. The
     /// transaction may have left all the same ([`Failure::Unanswered`]),
-    /// unless no connection was made or the status says the request was
-    /// turned away, as a rate limit or a wall in front of the server does.
+    /// a 400 without a verdict included: mempool.space answers so for a
+    /// node that took too long. Unless no connection was made or another
+    /// status says the request was turned away, as a rate limit or a wall
+    /// in front of the server does.
     async fn post_tx(&self, tx: &Transaction) -> Result<Txid, Failure> {
         let response = self
             .http
@@ -396,7 +398,7 @@ impl Client {
             })?;
         let status = response.status().as_u16();
         let without_verdict = |fault| {
-            if (300..500).contains(&status) {
+            if (300..500).contains(&status) && status != 400 {
                 Failure::Transport(fault)
             } else {
                 Failure::Unanswered(fault)
@@ -1629,13 +1631,18 @@ mod error_tests {
             ),
             (
                 "400 Bad Request",
-                "sendrawtransaction RPC error -28: Loading block index...",
-                transport("HTTP 400: bad request"),
+                r#"sendrawtransaction RPC error: {"code":-26}"#,
+                refused("error -26, with no reason given"),
             ),
             (
                 "400 Bad Request",
-                "Invalid hex string",
-                transport("HTTP 400: bad request"),
+                "sendrawtransaction RPC error -28: Loading block index...",
+                unanswered(Fault::other("HTTP 400: bad request")),
+            ),
+            (
+                "400 Bad Request",
+                "Failed to send raw transaction",
+                unanswered(Fault::other("HTTP 400: bad request")),
             ),
             (
                 "403 Forbidden",
@@ -1926,7 +1933,7 @@ mod error_tests {
         };
         assert_eq!(
             broadcast(&client, &tx).await.unwrap_err(),
-            Failure::Transport(Fault::other("the server sent an answer longer than 64 KiB"))
+            Failure::Unanswered(Fault::other("the server sent an answer longer than 64 KiB"))
         );
     }
 
