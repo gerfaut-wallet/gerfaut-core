@@ -2078,6 +2078,10 @@ fn files() -> Vec<Fixture> {
             already_watched: false,
             refused: None,
             last_receive_index: Some(4),
+            timelock_alerts: Some(WalletTimelockAlerts {
+                enabled: false,
+                ..WalletTimelockAlerts::default()
+            }),
         },
         BackupWalletPreview {
             index: 1,
@@ -2089,6 +2093,7 @@ fn files() -> Vec<Fixture> {
             already_watched: true,
             refused: None,
             last_receive_index: None,
+            timelock_alerts: None,
         },
         BackupWalletPreview {
             index: 2,
@@ -2098,6 +2103,7 @@ fn files() -> Vec<Fixture> {
             already_watched: false,
             refused: Some(handed_over_refusal.clone()),
             last_receive_index: None,
+            timelock_alerts: None,
         },
         BackupWalletPreview {
             index: 3,
@@ -2107,6 +2113,7 @@ fn files() -> Vec<Fixture> {
             already_watched: true,
             refused: None,
             last_receive_index: Some(9),
+            timelock_alerts: None,
         },
     ];
     let backend = BackupBackendPreview {

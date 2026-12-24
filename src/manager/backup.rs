@@ -163,6 +163,8 @@ impl WalletManager {
                         network: wallet.network,
                         kind: wallet.kind.clone(),
                         already_watched: matches!(fate, Fate::Watched),
+                        timelock_alerts: Some(wallet.timelock_alerts)
+                            .filter(|own| matches!(fate, Fate::Restored(_)) && !own.is_default()),
                         last_receive_index: match &fate {
                             Fate::Watched => moves_up_to(index),
                             Fate::Restored(Some(engine)) => {

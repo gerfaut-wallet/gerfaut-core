@@ -574,8 +574,12 @@ async fn the_alerts_travel_in_a_backup() {
 
     let target_dir = tempfile::tempdir().unwrap();
     let target = manager(target_dir.path()).await;
-    let preview = target.preview_backup(&backup, BACKUP_PASSWORD).await;
-    assert_eq!(preview.unwrap().timelock_alerts, Some(chosen.clone()));
+    let preview = target
+        .preview_backup(&backup, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(preview.timelock_alerts, Some(chosen.clone()));
+    assert_eq!(preview.wallets[0].timelock_alerts, Some(own));
     let restore = async |apply_settings: bool| {
         target
             .import_backup(
@@ -608,9 +612,28 @@ async fn the_alerts_travel_in_a_backup() {
     assert_eq!(target.list_wallets(None).await[0].timelock_alerts, changed);
     assert!(!target.preferences().await.notify_timelocks);
 
-    // Without the settings, only the wallet's own go along.
+    // Without the settings, only the wallet's own go along. A restore
+    // leaves the wallet watched here as it is, and says nothing of them;
+    // a device that does not watch it is told.
     let bare = export(false).await;
     let preview = target.preview_backup(&bare, BACKUP_PASSWORD).await.unwrap();
     assert!(!preview.has_settings);
     assert_eq!(preview.timelock_alerts, None);
+    assert_eq!(preview.wallets[0].timelock_alerts, None);
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = manager(other_dir.path()).await;
+    let preview = other.preview_backup(&bare, BACKUP_PASSWORD).await.unwrap();
+    assert_eq!(preview.wallets[0].timelock_alerts, Some(own));
+
+    // One that follows the settings has nothing to say.
+    source
+        .set_wallet_timelock_alerts(&id, WalletTimelockAlerts::default())
+        .await
+        .unwrap();
+    let following = export(false).await;
+    let preview = other
+        .preview_backup(&following, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(preview.wallets[0].timelock_alerts, None);
 }
