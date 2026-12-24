@@ -4,6 +4,7 @@
 pub mod meta;
 pub mod policy;
 pub mod snapshot;
+pub(crate) mod tally;
 pub mod tx_extras;
 pub mod views;
 

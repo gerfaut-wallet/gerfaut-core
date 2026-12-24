@@ -51,13 +51,30 @@ pub struct TotalBalance {
     /// Every unspent coin of these wallets, confirmed or not, each
     /// counted once: two wallets that watch the same coin (an address
     /// also watched on its own, an account imported twice) hold it once.
-    /// Without such a coin, the sum of the wallets' totals.
+    /// Without such a coin, the sum of the wallets' totals. A wallet that
+    /// synced before another one spent a coin they share still holds it,
+    /// and so does the total, until its next sync.
     pub total_sats: u64,
     /// How many wallets the network has.
     pub wallets: u32,
     /// How many of them never synced, or cannot be read: nothing of theirs
     /// is in the total yet.
     pub unsynced: u32,
+    /// What the transactions not yet in a block change in `total_sats`,
+    /// which already counts them. `None` once everything is settled.
+    #[serde(default)]
+    pub pending: Option<PendingTotal>,
+}
+
+/// The transactions not yet in a block, as they move what the wallets of
+/// a [`TotalBalance`] hold together. Each counts once, on one side: a
+/// payment from one wallet to another only takes its fee out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTotal {
+    /// Sum of the transactions that bring in more than they take out.
+    pub incoming_sats: u64,
+    /// Sum of those that take out more than they bring in, fees included.
+    pub outgoing_sats: u64,
 }
 
 /// Confirmation status of a transaction.

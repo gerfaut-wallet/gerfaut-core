@@ -1,9 +1,16 @@
 {
-  "none": {"network": "mainnet", "total_sats": 0, "wallets": 0, "unsynced": 0},
+  "none": {
+    "network": "mainnet",
+    "total_sats": 0,
+    "wallets": 0,
+    "unsynced": 0,
+    "pending": null
+  },
   "partly_synced": {
     "network": "signet",
     "total_sats": 82738900,
     "wallets": 4,
-    "unsynced": 1
+    "unsynced": 1,
+    "pending": {"incoming_sats": 250000, "outgoing_sats": 41150}
   }
 }
