@@ -93,7 +93,8 @@ use crate::wallet::policy::{
 };
 use crate::wallet::snapshot::{
     AddressEntry, AddressList, AddressReuse, AddressRow, BalanceSnapshot, Keychain, NewTx,
-    SyncReport, TotalBalance, TxDetail, TxIo, TxStatus, TxSummary, UtxoInfo, WalletSnapshot,
+    PendingTotal, SyncReport, TotalBalance, TxDetail, TxIo, TxStatus, TxSummary, UtxoInfo,
+    WalletSnapshot,
 };
 use crate::wallet::tx_extras::{self, OpReturnData, op_return_of};
 use crate::watch::{
@@ -1362,6 +1363,7 @@ fn wallet() -> Vec<Fixture> {
                         total_sats: 0,
                         wallets: 0,
                         unsynced: 0,
+                        pending: None,
                     },
                 ),
                 (
@@ -1371,6 +1373,10 @@ fn wallet() -> Vec<Fixture> {
                         total_sats: 82_738_900,
                         wallets: 4,
                         unsynced: 1,
+                        pending: Some(PendingTotal {
+                            incoming_sats: 250_000,
+                            outgoing_sats: 41_150,
+                        }),
                     },
                 ),
             ],
@@ -2401,6 +2407,20 @@ fn previews() -> Vec<(&'static str, TxPreview)> {
                         confirmed: false,
                         verified: true,
                     }),
+                    ..mine.clone()
+                },
+            ),
+        ),
+        // A caution that tells amounts, and what it reads like without.
+        (
+            "disputed_coin",
+            preview(
+                spend(false),
+                InputFacts {
+                    prevout: prevout.map(|coin| TxOut {
+                        value: Amount::from_sat(1_200_000),
+                        ..coin
+                    }),
                     ..mine
                 },
             ),
@@ -2432,6 +2452,13 @@ fn broadcasts() -> Vec<Fixture> {
         warnings.iter().any(|(_, w)| w.blocking) && warnings.iter().any(|(_, w)| !w.blocking),
         "the warnings show both a blocking caution and one that is not"
     );
+    for (case, caution) in &warnings {
+        let said = caution.masked_message.as_ref().unwrap_or(&caution.message);
+        assert!(
+            !said.contains(" sats") && !said.contains('%'),
+            "{case} tells an amount while they are hidden: {said}"
+        );
+    }
     let status = |found: bool, block_height: Option<u32>| {
         BroadcastStatus::new(
             ready.txid.clone(),

@@ -741,6 +741,242 @@ async fn a_wallet_that_does_not_load_leaves_the_total_of_the_others() {
     );
 }
 
+/// What is still out of a block, over wallets that share coins and pay
+/// each other: a transaction counts once, on one side, for what it moves
+/// of them all, and no longer counts once one of them holds it in a
+/// block. The total already has it.
+#[tokio::test]
+async fn the_total_tells_what_is_still_out_of_a_block_once() {
+    use crate::testkit::{nowhere, transaction};
+    use crate::wallet::AddressTx;
+    use crate::wallet::snapshot::{PendingTotal, TxIo};
+    use bdk_wallet::KeychainKind::External;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, cold, watch) = seeded(dir.path()).await;
+    let total = async |manager: &WalletManager| {
+        let total = manager.total_balance(Network::Signet).await.unwrap();
+        (
+            total.total_sats,
+            total
+                .pending
+                .map(|pending| (pending.incoming_sats, pending.outgoing_sats)),
+        )
+    };
+    let synced = crate::wallet::meta::SyncStamp {
+        at: 1,
+        tip_height: 10,
+        backend: "example.org".to_owned(),
+        server: None,
+    };
+    let side = |is_mine: bool, value_sats: u64, spends: Option<&Transaction>| TxIo {
+        address: None,
+        value_sats: Some(value_sats),
+        is_mine,
+        change: false,
+        op_return: None,
+        prev_txid: spends.map(|tx| tx.compute_txid().to_string()),
+        prev_vout: spends.map(|_| 0),
+    };
+    let seen = |tx: &Transaction, net_sats: i64, inputs: Vec<TxIo>, outputs: Vec<TxIo>| AddressTx {
+        txid: tx.compute_txid().to_string(),
+        net_sats,
+        fee_sats: None,
+        height: None,
+        timestamp: None,
+        vsize: 0,
+        inputs,
+        outputs,
+        extras: None,
+    };
+    let watched = ADDRESS
+        .parse::<Address<_>>()
+        .unwrap()
+        .assume_checked()
+        .script_pubkey()
+        .to_hex_string();
+
+    // Nothing moves yet.
+    {
+        let mut state = manager.state.lock().await;
+        for id in [&cold.id, &watch.id] {
+            find_record_mut(&mut state.payload, id)
+                .unwrap()
+                .meta
+                .last_sync = Some(synced.clone());
+        }
+    }
+    assert_eq!(total(&manager).await, (0, None));
+
+    // Two payments on their way to the descriptor wallet, whose first
+    // address is also watched apart.
+    let (first, second, first_address) = {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &cold.id).unwrap();
+        let addresses = [
+            engine.reveal_next_address(External),
+            engine.reveal_next_address(External),
+        ];
+        let [first, second] = [(1, 50_000), (2, 30_000)].map(|(n, sats)| {
+            transaction(
+                &[nowhere(n, 0)],
+                &[(
+                    addresses[usize::from(n) - 1]
+                        .script_pubkey()
+                        .to_hex_string()
+                        .as_str(),
+                    sats,
+                )],
+            )
+        });
+        engine.apply_unconfirmed_txs([
+            (first.clone(), 1_700_000_000),
+            (second.clone(), 1_700_000_000),
+        ]);
+        (first, second, addresses[0].address.to_string())
+    };
+    assert_eq!(total(&manager).await, (80_000, Some((80_000, 0))));
+
+    let apart = manager
+        .add_wallet(
+            "Apart",
+            &parse_input(&first_address).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    let hold = async |id: &str, watch: AddressWatchState| {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, id).unwrap();
+        record.meta.last_sync = Some(synced.clone());
+        record.address_state = Some(watch);
+    };
+    let unspent = |tx: &Transaction, vout: u32, value_sats: u64| crate::wallet::AddressUtxo {
+        txid: tx.compute_txid().to_string(),
+        vout,
+        value_sats,
+        height: None,
+        timestamp: None,
+    };
+    let received_apart = seen(&first, 50_000, vec![], vec![side(true, 50_000, None)]);
+    hold(
+        &apart.id,
+        AddressWatchState {
+            utxos: vec![unspent(&first, 0, 50_000)],
+            txs: vec![received_apart.clone()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        total(&manager).await,
+        (80_000, Some((80_000, 0))),
+        "a payment two wallets watch arrives once"
+    );
+
+    // The first coin goes to the watched address, 1,000 sats of fee: the
+    // three wallets see it, one as a payment out, one as its coin spent,
+    // one as a payment in, and together they only lose the fee.
+    let transfer = transaction(
+        &[bdk_wallet::bitcoin::OutPoint::new(first.compute_txid(), 0)],
+        &[(watched.as_str(), 49_000)],
+    );
+    {
+        let mut state = manager.state.lock().await;
+        ensure_engine(&mut state, &cold.id)
+            .unwrap()
+            .apply_unconfirmed_txs([(transfer.clone(), 1_700_000_001)]);
+    }
+    let spent = side(true, 50_000, Some(&first));
+    let mut sent_apart = seen(
+        &transfer,
+        -50_000,
+        vec![spent.clone()],
+        vec![side(false, 49_000, None)],
+    );
+    hold(
+        &apart.id,
+        AddressWatchState {
+            txs: vec![sent_apart.clone(), received_apart.clone()],
+            ..Default::default()
+        },
+    )
+    .await;
+    hold(
+        &watch.id,
+        AddressWatchState {
+            utxos: vec![unspent(&transfer, 0, 49_000)],
+            txs: vec![seen(
+                &transfer,
+                49_000,
+                vec![side(false, 50_000, Some(&first))],
+                vec![side(true, 49_000, None)],
+            )],
+            ..Default::default()
+        },
+    )
+    .await;
+    let moved = total(&manager).await;
+    assert_eq!(moved, (79_000, Some((80_000, 1_000))));
+    assert_eq!(second.output[0].value.to_sat() + 49_000, moved.0);
+
+    // The address watched apart synced after the block that took both of
+    // its transactions: only the second payment is still on its way,
+    // whatever the wallets that synced before the block hold.
+    let mut confirmed_apart = received_apart;
+    confirmed_apart.height = Some(10);
+    sent_apart.height = Some(10);
+    hold(
+        &apart.id,
+        AddressWatchState {
+            txs: vec![sent_apart, confirmed_apart],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(total(&manager).await, (79_000, Some((30_000, 0))));
+
+    // A wallet not synced yet tells nothing.
+    {
+        let mut state = manager.state.lock().await;
+        find_record_mut(&mut state.payload, &cold.id)
+            .unwrap()
+            .meta
+            .last_sync = None;
+    }
+    assert_eq!(total(&manager).await, (49_000, None));
+
+    // The amounts of a watched address are the server's word: absurd
+    // ones stop at all the bitcoin there will ever be.
+    let absurd = |tx: &Transaction| {
+        seen(
+            tx,
+            i64::MAX,
+            vec![],
+            vec![side(true, u64::MAX, None), side(true, u64::MAX, None)],
+        )
+    };
+    hold(
+        &watch.id,
+        AddressWatchState {
+            txs: vec![absurd(&second), absurd(&transaction(&[nowhere(3, 0)], &[]))],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        manager
+            .total_balance(Network::Signet)
+            .await
+            .unwrap()
+            .pending,
+        Some(PendingTotal {
+            incoming_sats: bdk_wallet::bitcoin::Amount::MAX_MONEY.to_sat(),
+            outgoing_sats: 0
+        })
+    );
+}
+
 /// A wallet removed leaves nothing in the vault that names it: its
 /// record, what was announced of it, the transactions this app
 /// broadcast that touch it, even one that touches another wallet too,
