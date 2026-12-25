@@ -25,6 +25,13 @@ pub(crate) struct Tally {
     /// The transactions one of the wallets holds in a block. Another may
     /// have synced before the block, and still hold one as pending.
     settled: HashSet<String>,
+    /// The coins those transactions spend, as seen by a wallet that also
+    /// knows its change: another that has not synced since may still hold
+    /// one as unspent, or hold the transaction this one replaced as
+    /// pending. A watched address, or a wallet without a change keychain,
+    /// sees a coin go and not the change that came back: the reading of
+    /// the wallet that has yet to sync, older but whole, stands.
+    gone: HashSet<Outpoint>,
 }
 
 /// What a transaction moves of the wallets' own coins.
@@ -45,10 +52,25 @@ impl Tally {
                 output.txout.value.to_sat(),
             );
         }
+        let knows_change = wallet.keychains().count() > 1;
         for wtx in wallet.transactions() {
             let txid = wtx.tx_node.txid.to_string();
             if !matches!(wtx.chain_position, ChainPosition::Unconfirmed { .. }) {
                 self.settled.insert(txid);
+                if !knows_change {
+                    continue;
+                }
+                let spent = wtx
+                    .tx_node
+                    .tx
+                    .input
+                    .iter()
+                    .map(|input| input.previous_output);
+                self.gone.extend(
+                    spent
+                        .filter(|coin| wallet.spk_index().txout(*coin).is_some())
+                        .map(|coin| (coin.txid.to_string(), coin.vout)),
+                );
                 continue;
             }
             let moved = self.pending.entry(txid).or_default();
@@ -101,14 +123,28 @@ impl Tally {
 
     /// Every unspent coin, confirmed or not.
     pub(crate) fn total_sats(&self) -> u64 {
-        sum(self.unspent.values())
+        sum(self
+            .unspent
+            .iter()
+            .filter(|(coin, _)| !self.gone.contains(coin) && !self.replaced(&coin.0))
+            .map(|(_, value)| value))
+    }
+
+    /// Whether `txid`, which one wallet holds as pending, spends a coin
+    /// another saw spent in a block by another transaction.
+    fn replaced(&self, txid: &str) -> bool {
+        !self.settled.contains(txid)
+            && self
+                .pending
+                .get(txid)
+                .is_some_and(|moved| moved.spent.keys().any(|coin| self.gone.contains(coin)))
     }
 
     /// What is still out of a block, or `None` when nothing is.
     pub(crate) fn pending(&self) -> Option<PendingTotal> {
         let mut total: Option<PendingTotal> = None;
         for (txid, moved) in &self.pending {
-            if self.settled.contains(txid) {
+            if self.settled.contains(txid) || self.replaced(txid) {
                 continue;
             }
             let (received, spent) = (sum(moved.received.values()), sum(moved.spent.values()));
@@ -275,6 +311,94 @@ mod tests {
         tally.add_engine(&wallet);
         assert_eq!(tally.total_sats(), 65_000);
         assert_eq!(tally.pending(), moving(0, 35_000));
+    }
+
+    /// An address watched beside its wallet, whose last sync is older: it
+    /// still lists the coin the wallet saw spent in a block, or the
+    /// payment another one replaced. Neither counts.
+    #[test]
+    fn a_coin_one_wallet_saw_spent_is_not_counted_for_another() {
+        let mut wallet = engine();
+        let ours = script_of(&wallet, External);
+        let coin = transaction(&[nowhere(1, 0)], &[(&ours, 100_000)]);
+        let spent = OutPoint::new(coin.compute_txid(), 0);
+        let paid = transaction(
+            &[spent],
+            &[
+                (&script(9), 30_000),
+                (&script_of(&wallet, Internal), 69_000),
+            ],
+        );
+        mine(&mut wallet, &coin);
+        mine(&mut wallet, &paid);
+        let replaced = transaction(&[spent], &[(&ours, 99_000)]);
+        let late = [
+            address(
+                &coin,
+                vec![],
+                vec![side(100_000, None)],
+                &[(spent, 100_000)],
+            ),
+            address(
+                &replaced,
+                vec![side(100_000, Some(spent))],
+                vec![side(99_000, None)],
+                &[(OutPoint::new(replaced.compute_txid(), 0), 99_000)],
+            ),
+        ];
+        for watch in late {
+            let mut tally = Tally::default();
+            tally.add_address(&watch);
+            tally.add_engine(&wallet);
+            assert_eq!(tally.total_sats(), 69_000);
+            assert_eq!(tally.pending(), None);
+        }
+    }
+
+    /// The other way round: the address synced since the wallet did. It
+    /// saw the coin go and knows nothing of the change, so the total
+    /// stays what the wallet last read rather than drop by all of it.
+    #[test]
+    fn a_spend_only_the_address_saw_leaves_the_wallet_s_reading() {
+        let mut wallet = engine();
+        let ours = script_of(&wallet, External);
+        let coin = transaction(&[nowhere(1, 0)], &[(&ours, 100_000)]);
+        let spent = OutPoint::new(coin.compute_txid(), 0);
+        let change = script_of(&wallet, Internal);
+        let paying = |change_sats: u64| {
+            transaction(&[spent], &[(&script(9), 30_000), (&change, change_sats)])
+        };
+        let mut settled = address(
+            &paying(68_000),
+            vec![side(100_000, Some(spent))],
+            vec![side(30_000, None)],
+            &[],
+        );
+        settled.txs[0].height = Some(101);
+        let total = |wallet: &bdk_wallet::Wallet| {
+            let mut tally = Tally::default();
+            tally.add_engine(wallet);
+            tally.add_address(&settled);
+            tally.total_sats()
+        };
+        mine(&mut wallet, &coin);
+        assert_eq!(total(&wallet), 100_000);
+        // The payment the wallet holds as pending is not the one that
+        // confirmed: its change stands until the wallet reads the other.
+        wallet.apply_unconfirmed_txs([(paying(69_000), 1_700_000_100)]);
+        assert_eq!(total(&wallet), 69_000);
+
+        // Nor does a wallet watched without its change keychain.
+        let mut receiving = bdk_wallet::Wallet::create_single(EXTERNAL)
+            .network(bdk_wallet::bitcoin::Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap();
+        mine(&mut receiving, &coin);
+        mine(&mut receiving, &paying(68_000));
+        let mut tally = Tally::default();
+        tally.add_engine(&receiving);
+        tally.add_engine(&wallet);
+        assert_eq!(tally.total_sats(), 69_000);
     }
 
     /// The same, seen by a watched address alone.
