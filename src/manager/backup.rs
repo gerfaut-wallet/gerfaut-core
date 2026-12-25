@@ -135,7 +135,7 @@ impl WalletManager {
         };
         let settings = &state.payload.settings;
         Ok(BackupPreview {
-            created_at: payload.created_at,
+            created_at: payload.created_at.min(LAST_DATE),
             has_settings: payload.has_settings(),
             backends: plan
                 .backends
@@ -159,7 +159,7 @@ impl WalletManager {
                     let wallet = &payload.wallets[index];
                     BackupWalletPreview {
                         index: index as u32,
-                        name: bounded_name(&wallet.name).to_owned(),
+                        name: bounded_name(&wallet.name),
                         network: wallet.network,
                         kind: wallet.kind.clone(),
                         already_watched: matches!(fate, Fate::Watched),
@@ -270,7 +270,7 @@ impl WalletManager {
                             reveal_handed_out(engine, last);
                         }
                         let mut meta = fresh_meta(
-                            name,
+                            &name,
                             wallet.network,
                             wallet.kind.clone(),
                             recognized_kind(&wallet.kind),
@@ -284,11 +284,11 @@ impl WalletManager {
                     Fate::Refused(error) if !asked_by_index && is_refusal(&error) => {
                         refused.push(RefusedWallet {
                             index: index as u32,
-                            name: wallet_called(index, name),
+                            name: wallet_called(index, &name),
                             reason: error.to_string(),
                         })
                     }
-                    Fate::Refused(error) => return Err(refused_wallet(index, name, error)),
+                    Fate::Refused(error) => return Err(refused_wallet(index, &name, error)),
                 }
             }
 
@@ -365,6 +365,10 @@ impl WalletManager {
         result
     }
 }
+
+/// The last second of the year 9999: a date past it, which only a file
+/// written by hand holds, is one no screen can write.
+const LAST_DATE: u64 = 253_402_300_799;
 
 /// What a restore of `payload` does to the vault `vault`, decided in one
 /// place: [`WalletManager::preview_backup`] shows it and
