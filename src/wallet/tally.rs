@@ -123,28 +123,41 @@ impl Tally {
 
     /// Every unspent coin, confirmed or not.
     pub(crate) fn total_sats(&self) -> u64 {
+        let replaced = self.replaced();
         sum(self
             .unspent
             .iter()
-            .filter(|(coin, _)| !self.gone.contains(coin) && !self.replaced(&coin.0))
+            .filter(|(coin, _)| !self.gone.contains(coin) && !replaced.contains(coin.0.as_str()))
             .map(|(_, value)| value))
     }
 
-    /// Whether `txid`, which one wallet holds as pending, spends a coin
-    /// another saw spent in a block by another transaction.
-    fn replaced(&self, txid: &str) -> bool {
-        !self.settled.contains(txid)
-            && self
-                .pending
-                .get(txid)
-                .is_some_and(|moved| moved.spent.keys().any(|coin| self.gone.contains(coin)))
+    /// The transactions one wallet holds as pending that can no longer
+    /// confirm: they spend a coin another saw spent in a block by another
+    /// transaction, or what one of those would have paid.
+    fn replaced(&self) -> HashSet<&str> {
+        let mut replaced = HashSet::new();
+        loop {
+            let before = replaced.len();
+            for (txid, moved) in &self.pending {
+                let lost = |coin: &Outpoint| {
+                    self.gone.contains(coin) || replaced.contains(coin.0.as_str())
+                };
+                if !self.settled.contains(txid) && moved.spent.keys().any(lost) {
+                    replaced.insert(txid.as_str());
+                }
+            }
+            if replaced.len() == before {
+                return replaced;
+            }
+        }
     }
 
     /// What is still out of a block, or `None` when nothing is.
     pub(crate) fn pending(&self) -> Option<PendingTotal> {
+        let replaced = self.replaced();
         let mut total: Option<PendingTotal> = None;
         for (txid, moved) in &self.pending {
-            if self.settled.contains(txid) || self.replaced(txid) {
+            if self.settled.contains(txid) || replaced.contains(txid.as_str()) {
                 continue;
             }
             let (received, spent) = (sum(moved.received.values()), sum(moved.spent.values()));
@@ -353,6 +366,32 @@ mod tests {
             assert_eq!(tally.total_sats(), 69_000);
             assert_eq!(tally.pending(), None);
         }
+    }
+
+    /// A payment another one replaced takes with it the one that spends
+    /// its change, which will never confirm either.
+    #[test]
+    fn a_payment_out_of_a_replaced_one_goes_with_it() {
+        let (mut synced, mut late) = (engine(), engine());
+        let ours = script_of(&synced, External);
+        let change = script_of(&synced, Internal);
+        let coin = transaction(&[nowhere(1, 0)], &[(&ours, 100_000)]);
+        let spent = OutPoint::new(coin.compute_txid(), 0);
+        let paid = transaction(&[spent], &[(&script(9), 30_000), (&change, 69_000)]);
+        let first = transaction(&[spent], &[(&script(8), 10_000), (&change, 89_000)]);
+        let then = transaction(
+            &[OutPoint::new(first.compute_txid(), 1)],
+            &[(&script(7), 8_000), (&change, 80_000)],
+        );
+        mine(&mut synced, &coin);
+        mine(&mut synced, &paid);
+        mine(&mut late, &coin);
+        late.apply_unconfirmed_txs([(first, 1_700_000_100), (then, 1_700_000_200)]);
+        let mut tally = Tally::default();
+        tally.add_engine(&late);
+        tally.add_engine(&synced);
+        assert_eq!(tally.total_sats(), 69_000);
+        assert_eq!(tally.pending(), None);
     }
 
     /// The other way round: the address synced since the wallet did. It
