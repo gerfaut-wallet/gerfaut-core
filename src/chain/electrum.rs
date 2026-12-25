@@ -576,7 +576,12 @@ pub(crate) async fn tx_standing(
             let height = u32::try_from(entry.height).unwrap_or_default();
             let proven =
                 height > 0 && proven_on(&mut connection, network, txid, height, tip).await?;
-            return Ok((true, proven.then_some(height), tip));
+            // Proven above the tip read first: a block came in since.
+            return Ok(if proven {
+                (true, Some(height), tip.max(height))
+            } else {
+                (true, None, tip)
+            });
         }
         Err(refused.map_or_else(
             || Fault::other("the transaction creates nothing"),
@@ -611,6 +616,23 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    /// Blocks come in between the tip and the history: the confirmation
+    /// the last one holds is proven, and the tip given with it is no lower.
+    #[tokio::test]
+    async fn a_confirmation_newer_than_the_tip_raises_it() {
+        use crate::testkit::{FakeElectrum, nowhere, script, transaction};
+        let server = FakeElectrum::start().await;
+        let tx = transaction(&[nowhere(1, 0)], &[(&script(1), 1_000)]);
+        server.set_history(&script(1), &[(tx.compute_txid(), 110)]);
+        server.state.lock().unwrap().tip_later = Some(110);
+        let target = Target::new(format!("tcp://{}", server.address), None);
+        let scripts = crate::chain::lookup_scripts(&tx);
+        let standing = tx_standing(&target, Network::Signet, tx.compute_txid(), scripts, None)
+            .await
+            .unwrap();
+        assert_eq!(standing, (true, Some(110), 110));
+    }
 
     /// A transaction is looked up through one of its scripts: one a coin
     /// may sit on before an OP_RETURN, and past one whose history the

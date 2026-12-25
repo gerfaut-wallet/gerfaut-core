@@ -1196,6 +1196,172 @@ async fn a_backup_wallet_the_parser_would_refuse_is_left_out() {
     }
 }
 
+/// A backup may hold an address adding refuses, one no key holds: a
+/// witness program of a later version, or the keyless anchor. An earlier
+/// version restored it. It is named, and the others come in.
+#[tokio::test]
+async fn an_address_no_key_holds_is_left_out_of_a_restore() {
+    use bdk_wallet::bitcoin::{Address, ScriptBuf};
+    let address = |script: &str| {
+        let script = ScriptBuf::from_hex(script).unwrap();
+        Address::from_script(&script, bdk_wallet::bitcoin::Network::Signet)
+            .unwrap()
+            .to_string()
+    };
+    let wallet = |name: &str, address: String| BackupWallet {
+        name: name.to_owned(),
+        network: Network::Signet,
+        kind: WalletKind::SingleAddress { address },
+        gap_limit: 20,
+        labels: Default::default(),
+        created_at: 1_755_000_000,
+        live_pinned: false,
+        timelock_alerts: Default::default(),
+        icon: WalletIcon::default(),
+        last_receive_index: None,
+    };
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: u64::MAX,
+        wallets: vec![
+            wallet(
+                "Later version",
+                address(&format!("5220{}", "ab".repeat(32))),
+            ),
+            wallet("Mine", ADDRESS.to_owned()),
+            wallet("Anchor", address("51024e73")),
+        ],
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+        timelock_alerts: None,
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let refused: Vec<bool> = preview
+        .wallets
+        .iter()
+        .map(|wallet| {
+            wallet
+                .refused
+                .as_deref()
+                .is_some_and(|reason| reason.contains("not tied to any key"))
+        })
+        .collect();
+    assert_eq!(refused, [true, false, true]);
+    // A date no calendar holds reads as the last one it does.
+    assert_eq!(preview.created_at, 253_402_300_799);
+
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    let named: Vec<&str> = report.refused.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(named, ["Later version", "Anchor"]);
+    let added: Vec<&str> = report.added.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(added, ["Mine"]);
+}
+
+/// The addresses a restore brings a watched wallet up to may have been
+/// paid long before: the sync that first reads them adds those payments
+/// to the wallet and announces none. One that confirmed after the last
+/// sync before the restore is news, there as anywhere, and so is any
+/// other once they were read.
+#[tokio::test]
+async fn old_payments_a_restore_brings_in_are_not_announced() {
+    use crate::manager::sync::Reach;
+    use crate::testkit::{FakeElectrum, nowhere, transaction};
+    use bdk_wallet::bitcoin::OutPoint;
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, text, behind) = watched_and_further_backup(dir.path()).await;
+    let server = FakeElectrum::start().await;
+    manager
+        .set_backend(Network::Signet, server.backend())
+        .await
+        .unwrap();
+    let script = async |index: u32| {
+        let mut state = manager.state.lock().await;
+        ensure_engine(&mut state, &behind)
+            .unwrap()
+            .peek_address(KeychainKind::External, index)
+            .script_pubkey()
+            .to_hex_string()
+    };
+    let pay = async |n: u8, index: u32, height: i64| {
+        let script = script(index).await;
+        let from = transaction(&[nowhere(n, 0)], &[(&script, 20_000)]);
+        let tx = transaction(
+            &[OutPoint::new(from.compute_txid(), 0)],
+            &[(&script, 10_000)],
+        );
+        server.add_tx(&from);
+        server.add_tx(&tx);
+        server.set_history(&script, &[(tx.compute_txid(), height)]);
+        tx.compute_txid().to_string()
+    };
+    let synced = async || {
+        let report = manager.sync_wallet(&behind).await.unwrap();
+        let told = manager.claim_announcements(&report).await.unwrap();
+        let told: Vec<String> = told.into_iter().map(|tx| tx.txid).collect();
+        (report.new_txs.len(), told)
+    };
+    assert_eq!(synced().await, (0, vec![]));
+
+    // Paid while the other device handed them out: past the addresses
+    // this one looks at, so no sync here saw them.
+    manager.set_gap_limit(1).await.unwrap();
+    pay(1, 7, 60).await;
+    pay(2, 8, 100).await;
+    let only_other = ImportChoices {
+        indexes: Some(vec![3]),
+        ..ImportChoices::default()
+    };
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &only_other)
+        .await
+        .unwrap();
+    assert_eq!(report.caught_up.len(), 1);
+    // The app may close before the sync that reads them.
+    let vault = dir.path().join("vault");
+    server.state.lock().unwrap().height = 101;
+    let since = pay(3, 9, 101).await;
+    let seventh = script(7).await;
+    drop(manager);
+    let manager = crate::manager::tests::support::manager(&vault).await;
+    let first = manager.sync_wallet(&behind).await.unwrap();
+    assert_eq!(first.new_txs.len(), 3, "all three are in the wallet");
+    let told = manager.claim_announcements(&first).await.unwrap();
+    let told: Vec<&str> = told.iter().map(|tx| tx.txid.as_str()).collect();
+    assert_eq!(told, [since.as_str()]);
+
+    // Read once: from then on an old payment is one a server kept back.
+    // The sync the live watch asks for reads every address too, one of
+    // what moved does not.
+    let mark = async || {
+        let state = manager.state.lock().await;
+        find_record(&state.payload, &behind).unwrap().caught_up_at
+    };
+    assert_eq!(mark().await, None);
+    let moved = Reach::Scripts(vec![
+        bdk_wallet::bitcoin::ScriptBuf::from_hex(&seventh).unwrap(),
+    ]);
+    for (reach, left) in [(moved, Some(100)), (Reach::Checked, None)] {
+        find_record_mut(&mut manager.state.lock().await.payload, &behind)
+            .unwrap()
+            .caught_up_at = Some(100);
+        manager
+            .sync_wallet_read(&behind, reach, None, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(mark().await, left);
+    }
+}
+
 #[tokio::test]
 async fn backup_needs_its_password_and_scans_as_a_qr() {
     let source_dir = tempfile::tempdir().unwrap();
@@ -1635,6 +1801,39 @@ async fn a_backup_wallet_without_a_name_is_left_out() {
     assert_eq!(report.refused.len(), 1);
     assert_eq!(report.refused[0].index, 0);
     assert_eq!(report.refused[0].name, "Wallet 1 of the backup");
+}
+
+/// An earlier version took a name made only of characters a name no
+/// longer keeps. The wallet comes back, named by its place in the
+/// backup, and the preview shows that name.
+#[tokio::test]
+async fn a_name_nothing_is_left_of_does_not_lose_the_wallet() {
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: 1_756_000_000,
+        wallets: vec![signet_wallet("Named", 0), signet_wallet("\u{202E}", 1)],
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+        timelock_alerts: None,
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(preview.wallets[1].name, "Wallet 2");
+    assert_eq!(preview.wallets[1].refused, None);
+
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    let added: Vec<&str> = report.added.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(added, ["Named", "Wallet 2"]);
+    assert!(report.refused.is_empty());
 }
 
 /// A pair whose change branch derives the receive branch's addresses

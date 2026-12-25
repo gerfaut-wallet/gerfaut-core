@@ -76,7 +76,7 @@ impl WalletManager {
                 return Err(CoreError::DuplicateWallet(existing.meta.name.clone()));
             }
 
-            let meta = fresh_meta(name, network, kind, parsed.kind);
+            let meta = fresh_meta(&name, network, kind, parsed.kind);
             let (record, engine) = build_record(meta.clone())?;
             state.commit(|payload| {
                 payload.wallets.push(record);
@@ -650,20 +650,31 @@ fn without(value: &str, named: &dyn Fn(&str) -> bool) -> Option<String> {
 pub const MAX_NAME_CHARS: usize = 64;
 
 /// The name a wallet is kept under: the one given, without the spaces
-/// around it, cut after [`MAX_NAME_CHARS`] characters. A longer name is
+/// around it, on one line, cut after [`MAX_NAME_CHARS`] characters. A
+/// line break or a tab parts two words: one space stands for it. A longer name is
 /// shortened rather than refused, so that a backup restores whatever
 /// names it holds.
-pub(super) fn bounded_name(name: &str) -> &str {
-    let name = name.trim();
+pub(super) fn bounded_name(name: &str) -> String {
+    let mut shown = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\u{2028}' | '\u{2029}') || (c.is_control() && c.is_whitespace()) {
+            if !shown.ends_with(' ') {
+                shown.push(' ');
+            }
+        } else if !c.is_control() && !crate::wallet::tx_extras::is_bidi_control(c) {
+            shown.push(c);
+        }
+    }
+    let name = shown.trim();
     match name.char_indices().nth(MAX_NAME_CHARS) {
-        Some((cut, _)) => name[..cut].trim_end(),
-        None => name,
+        Some((cut, _)) => name[..cut].trim_end().to_owned(),
+        None => name.to_owned(),
     }
 }
 
 /// [`bounded_name`], which a wallet needs, whether it is added, renamed
 /// or restored.
-pub(super) fn clean_name(name: &str) -> CoreResult<&str> {
+pub(super) fn clean_name(name: &str) -> CoreResult<String> {
     let name = bounded_name(name);
     if name.is_empty() {
         return Err(CoreError::InvalidInput {

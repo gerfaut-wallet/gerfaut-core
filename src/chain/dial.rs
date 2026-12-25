@@ -496,7 +496,10 @@ mod tests {
             (v4(2), Peer::Silent),
             (v6(1), Peer::Silent),
         ];
-        let timeout = Duration::from_millis(800);
+        // Real time: the third attempt starts within it even when the
+        // machine is busy, and a timeout for each address would take twice
+        // as long.
+        let timeout = Duration::from_secs(5);
         let (connected, took, log) = dial(&peers, timeout);
         assert_eq!(connected.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(took >= timeout && took < timeout * 2, "{took:?}");

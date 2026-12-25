@@ -1569,11 +1569,14 @@ pub(crate) async fn tx_standing(
             .is_some_and(Option::is_some),
         None => false,
     };
+    // Blocks may have come in since the tip was read: it is never under a
+    // block just proven.
+    let block_height = block.filter(|_| proven).map(|block| block.height);
     Ok(TxStanding {
         found: true,
         confirmed: proven,
-        block_height: block.filter(|_| proven).map(|block| block.height),
-        tip_height,
+        block_height,
+        tip_height: tip_height.max(block_height.unwrap_or(0)),
     })
 }
 

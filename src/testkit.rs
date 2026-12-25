@@ -298,6 +298,12 @@ pub(crate) struct ElectrumState {
     /// has passed since the last write; the first kilobyte goes out at
     /// once, for the handshake.
     pub hold: Option<(usize, std::time::Duration)>,
+    /// With `hold`: how many subscriptions a connection is to hold at
+    /// once, and how many it is to be sent in all. Until as many as that,
+    /// or the last of them, have come, the answers wait up to a minute,
+    /// however slow the machine; then as long as `hold` says after the
+    /// last one that comes, for any other that follows it.
+    pub hold_full: Option<(usize, usize)>,
     /// The most answers held back at once on a connection: what the
     /// client had sent and was waiting on.
     pub held_most: usize,
@@ -507,6 +513,9 @@ impl FakeElectrum {
         let hold = state.lock().unwrap().hold;
         let mut held: Vec<u8> = Vec::new();
         let mut held_answers = 0usize;
+        let hold_full = state.lock().unwrap().hold_full;
+        let mut subscriptions = 0usize;
+        let mut last_held = tokio::time::Instant::now();
         let mut last_write = tokio::time::Instant::now();
         // What was written, the first kilobyte of which goes out at once
         // so that the handshake is not held back.
@@ -529,7 +538,13 @@ impl FakeElectrum {
             }
             let flush_at = hold
                 .filter(|_| !held.is_empty())
-                .map(|(_, wait)| last_write + wait)
+                .map(|(_, wait)| match hold_full {
+                    Some((most, all)) if held_answers < most && subscriptions < all => {
+                        last_held + std::time::Duration::from_secs(60)
+                    }
+                    Some(_) => last_held + wait,
+                    None => last_write + wait,
+                })
                 .or(parked
                     .as_ref()
                     .map(|(at, _)| *at + std::time::Duration::from_millis(100)));
@@ -568,6 +583,9 @@ impl FakeElectrum {
                         return;
                     };
                     spoke = true;
+                    if method == "blockchain.scripthash.subscribe" {
+                        subscriptions += 1;
+                    }
                     let (answer, gate) = {
                         let mut state = state.lock().unwrap();
                         state.asked.push(method.clone());
@@ -637,6 +655,7 @@ impl FakeElectrum {
                     };
                     let Some(bytes) = hold_back(hold, &mut held, written, bytes) else {
                         held_answers += 1;
+                        last_held = tokio::time::Instant::now();
                         let mut state = state.lock().unwrap();
                         state.held_most = state.held_most.max(held_answers);
                         continue;
@@ -990,6 +1009,9 @@ pub(crate) struct MempoolState {
     /// polling opens.
     pub tips_asked: Vec<std::time::Instant>,
     pub tip: u32,
+    /// The tip the server moves to once it has listed its latest blocks:
+    /// blocks that come in while a client reads.
+    pub tip_later: Option<u32>,
     /// The transactions of the one address the REST side knows, as
     /// Esplora spells them, for a sync to read: the unconfirmed ones,
     /// then the confirmed ones, newest first.
@@ -1477,12 +1499,11 @@ impl FakeMempool {
                 ("200 OK", state.tip.to_string())
             } else if path.ends_with("/blocks") {
                 let listed = state.latest_listed.unwrap_or(10);
-                (
-                    "200 OK",
-                    state
-                        .blocks_down_from(&chain, state.tip, listed)
-                        .to_string(),
-                )
+                let blocks = state.blocks_down_from(&chain, state.tip, listed);
+                if let Some(later) = state.tip_later.take() {
+                    state.tip = later;
+                }
+                ("200 OK", blocks.to_string())
             } else if let Some(height) = path
                 .rsplit_once("/blocks/")
                 .and_then(|(_, height)| height.parse::<u32>().ok())
@@ -1576,6 +1597,18 @@ impl FakeMempool {
                     json!({ "scripthash": hash, "chain_stats": stats(0), "mempool_stats": stats(count) })
                         .to_string(),
                 )
+            } else if let Some((tx, whole)) = path.rsplit_once("/tx/").and_then(|(_, rest)| {
+                let txid = rest.strip_suffix("/status").unwrap_or(rest);
+                let tx = state
+                    .scripts
+                    .values()
+                    .flatten()
+                    .find(|tx| tx["txid"] == txid)?;
+                Some((state.as_listed(&chain, tx), txid == rest))
+            }) {
+                // A transaction a script lists, or its status alone.
+                let answer = if whole { &tx } else { &tx["status"] };
+                ("200 OK", answer.to_string())
             } else {
                 ("404 Not Found", "Not Found".to_owned())
             }

@@ -186,6 +186,19 @@ impl Chain {
         self.cli(&["generatetoaddress", "1", &self.miner]);
     }
 
+    /// Runs `reorganise`, which replaces blocks of the chain, while
+    /// electrs, done with the chain before it, is stopped: it then finds
+    /// the new chain whole. One that reads a chain as it shrinks panics,
+    /// which a node never shows it: a real reorganisation comes with its
+    /// new blocks. The wallets see no difference, between two syncs.
+    async fn reorganised<T>(&self, reorganise: impl FnOnce(&Self) -> T) -> T {
+        self.indexed().await;
+        docker(&["pause", &self.electrs]);
+        let done = reorganise(self);
+        docker(&["unpause", &self.electrs]);
+        done
+    }
+
     /// Takes the tip block out of the chain: its transactions go back to
     /// the mempool.
     fn drop_tip(&self) {
@@ -282,6 +295,22 @@ impl Tap {
             self.up.load(Ordering::SeqCst) + self.down.load(Ordering::SeqCst),
             self.lines.lock().unwrap().len(),
         )
+    }
+
+    /// Waits until nothing went over the tap for two seconds, and marks
+    /// it: what the watch still had to ask for is before the mark.
+    async fn quiet(&self) -> (u64, usize) {
+        let started = std::time::Instant::now();
+        let mut mark = self.mark();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let now = self.mark();
+            if now == mark {
+                return mark;
+            }
+            assert!(started.elapsed() < WAIT, "the wire never went quiet");
+            mark = now;
+        }
     }
 
     fn since(&self, mark: (u64, usize)) -> Window {
@@ -536,7 +565,7 @@ async fn a_sync_reads_only_what_the_wallet_lacks() {
     // the sync it runs reads that one, fetching the payment and the
     // coins it spends, for the fee, and nothing the wallet holds.
     let third = receive_address(2);
-    let mark = wire.mark();
+    let mark = wire.quiet().await;
     let paid = chain.pay(&third, "0.125");
     announced(&mut events, &paid, TxStage::Mempool).await;
     let window = wire.since(mark);
@@ -561,7 +590,7 @@ async fn a_sync_reads_only_what_the_wallet_lacks() {
     // one the wallet foretells from what it holds: no sync, so no new
     // connection and no history read, only the proof of the payment in
     // the block the server pushed, asked on the watch's connection.
-    let mark = wire.mark();
+    let mark = wire.quiet().await;
     chain.mine();
     announced(&mut events, &paid, TxStage::Confirmed).await;
     let window = wire.since(mark);
@@ -590,7 +619,7 @@ async fn a_sync_reads_only_what_the_wallet_lacks() {
         |txs| twice.iter().all(|txid| txs.contains(txid)),
     )
     .await;
-    let mark = wire.mark();
+    let mark = wire.quiet().await;
     let again = manager.sync_wallet(&wallet).await.unwrap();
     assert!(again.new_txs.is_empty());
     let histories = wire
@@ -1138,10 +1167,15 @@ async fn a_payment_a_reorganisation_replaced_costs_nothing_after() {
     // The block is taken out, the payment goes back to the mempool, a
     // spend of the same coins to the node replaces it, and a block
     // confirms that spend.
-    chain.drop_tip();
-    let elsewhere = chain.cli(&["getnewaddress"]);
-    let replacement = chain.replace(&paid, &elsewhere, 10_000_000);
-    chain.mine();
+    let replacement = chain
+        .reorganised(|chain| {
+            chain.drop_tip();
+            let elsewhere = chain.cli(&["getnewaddress"]);
+            let replacement = chain.replace(&paid, &elsewhere, 10_000_000);
+            chain.mine();
+            replacement
+        })
+        .await;
     chain.indexed().await;
     let seen: serde_json::Value =
         serde_json::from_str(&chain.cli(&["gettransaction", &replacement])).unwrap();

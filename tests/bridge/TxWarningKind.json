@@ -9,6 +9,7 @@
   "input_mismatch": "input_mismatch",
   "fee_unknown": "fee_unknown",
   "dust_output": "dust_output",
+  "burned_output": "burned_output",
   "spends_watched": "spends_watched",
   "uncommitted_outputs": "uncommitted_outputs"
 }

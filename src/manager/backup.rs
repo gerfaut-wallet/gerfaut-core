@@ -135,7 +135,7 @@ impl WalletManager {
         };
         let settings = &state.payload.settings;
         Ok(BackupPreview {
-            created_at: payload.created_at,
+            created_at: payload.created_at.min(LAST_DATE),
             has_settings: payload.has_settings(),
             backends: plan
                 .backends
@@ -159,7 +159,7 @@ impl WalletManager {
                     let wallet = &payload.wallets[index];
                     BackupWalletPreview {
                         index: index as u32,
-                        name: bounded_name(&wallet.name).to_owned(),
+                        name: restored_name(index, &wallet.name),
                         network: wallet.network,
                         kind: wallet.kind.clone(),
                         already_watched: matches!(fate, Fate::Watched),
@@ -259,7 +259,7 @@ impl WalletManager {
             let mut refused = Vec::new();
             for (index, fate) in plan.wallets {
                 let wallet = &payload.wallets[index];
-                let name = bounded_name(&wallet.name);
+                let name = restored_name(index, &wallet.name);
                 match fate {
                     Fate::Watched => skipped += 1,
                     Fate::Restored(mut engine) => {
@@ -270,7 +270,7 @@ impl WalletManager {
                             reveal_handed_out(engine, last);
                         }
                         let mut meta = fresh_meta(
-                            name,
+                            &name,
                             wallet.network,
                             wallet.kind.clone(),
                             recognized_kind(&wallet.kind),
@@ -284,11 +284,11 @@ impl WalletManager {
                     Fate::Refused(error) if !asked_by_index && is_refusal(&error) => {
                         refused.push(RefusedWallet {
                             index: index as u32,
-                            name: wallet_called(index, name),
+                            name: wallet_called(index, &name),
                             reason: error.to_string(),
                         })
                     }
-                    Fate::Refused(error) => return Err(refused_wallet(index, name, error)),
+                    Fate::Refused(error) => return Err(refused_wallet(index, &name, error)),
                 }
             }
 
@@ -322,6 +322,9 @@ impl WalletManager {
                     match &mut record.changeset {
                         Some(aggregate) => aggregate.merge(staged),
                         None => record.changeset = Some(staged),
+                    }
+                    if let (None, Some(stamp)) = (record.caught_up_at, &record.meta.last_sync) {
+                        record.caught_up_at = Some(stamp.tip_height);
                     }
                 }
                 if settings_applied {
@@ -365,6 +368,10 @@ impl WalletManager {
         result
     }
 }
+
+/// The last second of the year 9999: a date past it, which only a file
+/// written by hand holds, is one no screen can write.
+const LAST_DATE: u64 = 253_402_300_799;
 
 /// What a restore of `payload` does to the vault `vault`, decided in one
 /// place: [`WalletManager::preview_backup`] shows it and
@@ -420,7 +427,7 @@ fn plan_restore(
             let fate = if watched.find(identity).is_some() || restored.contains(&identity) {
                 Fate::Watched
             } else {
-                match restorable(wallet) {
+                match restorable(index, wallet) {
                     Ok(engine) => {
                         restored.push(identity);
                         Fate::Restored(engine.map(Box::new))
@@ -567,12 +574,24 @@ fn wallet_called(index: usize, name: &str) -> String {
     }
 }
 
+/// The name a wallet of the backup is restored under: its own, as
+/// [`bounded_name`] keeps it. An earlier version took a name made only
+/// of characters left out today: that wallet is named by its place in
+/// the backup rather than refused for it. A blank one stays blank.
+fn restored_name(index: usize, name: &str) -> String {
+    let kept = bounded_name(name);
+    if kept.is_empty() && !name.trim().is_empty() {
+        return format!("Wallet {}", index + 1);
+    }
+    kept
+}
+
 /// The engine a wallet of the backup is restored with, built the way
 /// adding a wallet builds it ([`engine_for`]), or what it is refused
 /// for: its name, its material in the words of [`check_material`], then
 /// whatever the engine refuses, which has the last word.
-fn restorable(wallet: &BackupWallet) -> CoreResult<Option<bdk_wallet::Wallet>> {
-    clean_name(&wallet.name)?;
+fn restorable(index: usize, wallet: &BackupWallet) -> CoreResult<Option<bdk_wallet::Wallet>> {
+    clean_name(&restored_name(index, &wallet.name))?;
     check_material(&wallet.kind, wallet.network)?;
     engine_for(&wallet.kind, wallet.network)
 }

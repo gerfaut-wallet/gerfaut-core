@@ -971,9 +971,10 @@ fn a_coinbase_proves_the_height_of_its_block() {
     assert_eq!(alone(&paired, 970_000), Proof::Unsure);
 }
 
-/// A checkpoint's height is known with no request, and so is one this
-/// session proved: the same block at another height is a false proof.
-/// Other networks need none.
+/// A checkpoint's height is known with no request, and the same block at
+/// another height is a false proof. A height this session proved is known
+/// too, but does not refuse the block elsewhere: its coinbase is read
+/// again, and says. Other networks need none.
 #[test]
 fn a_height_is_known_from_the_checkpoints_and_the_session() {
     let end: BlockHash = REAL[3].1.parse().unwrap();
@@ -999,10 +1000,7 @@ fn a_height_is_known_from_the_checkpoints_and_the_session() {
         height::known(Network::Mainnet, 980_000, block),
         Some(Proof::Holds)
     );
-    assert_eq!(
-        height::known(Network::Mainnet, 980_001, block),
-        Some(Proof::False)
-    );
+    assert_eq!(height::known(Network::Mainnet, 980_001, block), None);
     // What another network proves is kept nowhere.
     let signet = BlockHash::from_byte_array([0x5d; 32]);
     height::remember(Network::Signet, [(980_000, signet)]);
@@ -1998,6 +1996,77 @@ mod servers {
         }
     }
 
+    /// A height the session deduced wrongly, for a block under a tip whose
+    /// own coinbase said a wrong one, does not refuse the honest server
+    /// that puts the block where it is, over Electrum or Esplora: its
+    /// coinbase is asked for, settles it, and is asked for once.
+    #[tokio::test]
+    async fn a_height_wrongly_deduced_refuses_no_honest_server() {
+        let _one_at_a_time = COINBASE_BLOCK.lock().await;
+        let hash: BlockHash = CB_HASH.parse().unwrap();
+        let branch: Vec<String> = CB_BRANCH.iter().map(|hash| hash.to_string()).collect();
+        let coinbase: Transaction = deserialize_hex(CB_TX).unwrap();
+        let electrum = mainnet().await;
+        {
+            let mut state = electrum.state.lock().unwrap();
+            state.served.insert(CB_HEIGHT, header(CB_HEADER));
+            state
+                .from_pos
+                .insert(CB_HEIGHT, (CB_TXID.parse().unwrap(), branch.clone()));
+        }
+        electrum.add_tx(&coinbase);
+        let esplora = mainnet_mempool(10).await;
+        {
+            let mut state = esplora.state.lock().unwrap();
+            state.served.insert(CB_HEIGHT, header(CB_HEADER));
+            state
+                .first_txids
+                .insert(CB_HASH.to_owned(), CB_TXID.to_owned());
+            state.raw.insert(
+                CB_TXID.to_owned(),
+                bdk_wallet::bitcoin::consensus::encode::serialize(&coinbase),
+            );
+            state.proofs.insert(
+                CB_TXID.to_owned(),
+                serde_json::json!({
+                    "block_height": CB_HEIGHT, "merkle": branch, "pos": 0,
+                }),
+            );
+        }
+        let target = Target::new(format!("tcp://{}", electrum.address), None);
+        let over_electrum = async || {
+            crate::chain::electrum::sync(
+                &target,
+                with_a_block_of_its_own(CB_HEIGHT),
+                None,
+                Duration::from_secs(30),
+                &crate::chain::Spare::default(),
+            )
+            .await
+        };
+        // What a sync keeps of the parent of a tip said to be 702,862.
+        let deduce = || {
+            height::forget(hash);
+            height::remember(Network::Mainnet, [(CB_HEIGHT + 1, hash)]);
+        };
+
+        deduce();
+        let (positions, _) = proving(&electrum);
+        for _ in 0..2 {
+            over_electrum().await.unwrap();
+            assert_eq!(proving(&electrum).0, positions + 1);
+        }
+        deduce();
+        let shown = asked(&esplora, "/txid/0");
+        for _ in 0..2 {
+            esplora_sync(&esplora, with_a_block_of_its_own(CB_HEIGHT))
+                .await
+                .unwrap();
+            assert_eq!(asked(&esplora, "/txid/0"), shown + 1);
+        }
+        height::forget(hash);
+    }
+
     /// A plan for a mainnet wallet whose chain holds the block of `top`
     /// at its height and one a few blocks above: the server, at `top`, is
     /// behind it, and sends no latest blocks.
@@ -2038,7 +2107,7 @@ mod servers {
     /// for a descriptor wallet and a watched address: two requests, and
     /// none at the next sync of either. The same real block served a
     /// block higher refuses the server as a false proof, from its
-    /// coinbase and then from what the session proved. A server that
+    /// coinbase, whether or not the session proved the block. A server that
     /// will not send the coinbase is not followed, and not taken for a
     /// liar either.
     #[tokio::test]
@@ -2079,7 +2148,7 @@ mod servers {
         assert_eq!(proving(&server), (2, 2));
 
         // A block higher: the bits of its period hold, its coinbase does
-        // not; once the session knows the block, nothing is asked.
+        // not, read each time.
         for known in [false, true] {
             height::forget(hash);
             if known {
@@ -2092,7 +2161,7 @@ mod servers {
                 .await
                 .unwrap_err();
             assert!(refused.is_false_proof(), "{refused}");
-            assert_eq!(proving(&shifted).0, if known { 0 } else { 2 });
+            assert_eq!(proving(&shifted).0, 2, "known {known}");
         }
 
         // No coinbase to be had.
@@ -2487,6 +2556,28 @@ mod servers {
                 );
             }
         }
+    }
+
+    /// Blocks that come in between the tip and the status of a sent
+    /// transaction raise the tip it is given with: never under its block.
+    #[tokio::test]
+    async fn an_esplora_confirmation_newer_than_the_tip_raises_it() {
+        let server = mempool(Network::Signet).await;
+        list(&server, vec![esplora_payment(0x31, 0x41, 50_000, true)]);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.tip = 490;
+            state.tip_later = Some(500);
+        }
+        let txid: Txid = crate::testkit::esplora_txid(0x31).parse().unwrap();
+        let standing =
+            crate::chain::esplora::tx_standing(&esplora(&server), Network::Signet, &txid)
+                .await
+                .unwrap();
+        assert_eq!(
+            (standing.block_height, standing.tip_height),
+            (Some(500), 500)
+        );
     }
 
     /// An Esplora server proves a confirmation with the branch of its

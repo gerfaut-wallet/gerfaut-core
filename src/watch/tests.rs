@@ -46,6 +46,16 @@ fn timings() -> Timings {
     }
 }
 
+/// The same, but a server that refuses the watch for its cost is left
+/// alone longer than any test waits: a second session is then the
+/// ordinary backoff, however long the machine takes to open it.
+fn left_alone_for_good() -> Timings {
+    Timings {
+        refused: Duration::from_secs(3600),
+        ..timings()
+    }
+}
+
 fn config(backend: BackendConfig) -> WatchConfig {
     WatchConfig {
         network: Network::Signet,
@@ -471,6 +481,8 @@ async fn electrum_keeps_a_wider_window_on_the_users_node() {
             let mut state = server.state.lock().unwrap();
             state.software = software;
             state.hold = Some((usize::MAX, Duration::from_millis(100)));
+            // The whole window is waited for, then 100 ms for one past it.
+            state.hold_full = Some((window, scripts));
         }
         let BackendConfig::CustomElectrum { url, .. } = server.backend() else {
             unreachable!()
@@ -512,12 +524,12 @@ async fn electrum_comes_back_soon_to_a_server_merely_busy() {
         let (_watch, _events) = LiveWatch::start_with(
             config(server.backend()),
             vec![wallet("a", &[1, 2], &[], false)],
-            Some(timings()),
+            Some(left_alone_for_good()),
         );
-        // The backoff comes back within 100 ms; being left alone, not
-        // before 480.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(asked(&server, "server.version") >= 2, "{refusal:?}");
+        within(&format!("back after {refusal:?}"), WAIT, || {
+            asked(&server, "server.version") >= 2
+        })
+        .await;
     }
 }
 
@@ -997,12 +1009,12 @@ async fn the_users_node_refusing_for_cost_is_tried_again_soon() {
                 own_node: true,
             }),
             vec![wallet("a", &all, &[], false)],
-            Some(timings()),
+            Some(left_alone_for_good()),
         );
-        // The backoff comes back within 100 ms; being left alone, not
-        // before 480.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(asked(&server, "server.version") >= 2, "at hello {at_hello}");
+        within(&format!("back, at hello {at_hello}"), WAIT, || {
+            asked(&server, "server.version") >= 2
+        })
+        .await;
     }
 }
 

@@ -606,19 +606,23 @@ impl WalletManager {
         }
     }
 
-    /// Reads one older round and appends it. `None` when a sync moved the
-    /// cursor while it was read: the round no longer follows what the list
-    /// ends with, and is dropped.
+    /// Reads one older round and appends it, from the start of the block
+    /// the list stops in ([`block_start`]). A block that takes a round of
+    /// its own brings nothing new that way, and is read on from the
+    /// cursor. `None` when a sync moved the cursor while it was read: the
+    /// round no longer follows what the list ends with, and is dropped.
     async fn load_round(&self, id: &str) -> CoreResult<Option<u32>> {
-        let (meta, config, certs, cursor) = {
+        let (meta, config, certs, end) = {
             let state = self.state.lock().await;
             let record = find_record(&state.payload, id)?;
-            let cursor = record
-                .address_state
-                .as_ref()
-                .and_then(|watch| watch.history_cursor.clone());
+            let end = record.address_state.as_ref().and_then(|watch| {
+                let cursor = watch.history_cursor.clone()?;
+                let start = block_start(watch, &cursor).to_owned();
+                let held: HashSet<String> = watch.txs.iter().map(|tx| tx.txid.clone()).collect();
+                Some((cursor, start, held))
+            });
             let (config, certs) = state.chain_setup(record.meta.network);
-            (record.meta.clone(), config, certs, cursor)
+            (record.meta.clone(), config, certs, end)
         };
         let WalletKind::SingleAddress { address } = &meta.kind else {
             return Err(CoreError::InvalidInput {
@@ -626,7 +630,7 @@ impl WalletManager {
                 detail: "descriptor wallets already carry their full history".to_owned(),
             });
         };
-        let Some(cursor) = cursor else {
+        let Some((cursor, start, held)) = end else {
             return Ok(Some(0));
         };
         let endpoints = self.sync_endpoints(&meta, &config, &certs, None)?;
@@ -634,15 +638,25 @@ impl WalletManager {
 
         let mut attempts = Attempts::default();
         for endpoint in &endpoints {
-            match chain::fetch_address_history(
-                endpoint,
-                address,
-                meta.network,
-                &cursor,
-                proxy.as_deref(),
-            )
-            .await
+            let older = async |from: &str| {
+                chain::fetch_address_history(
+                    endpoint,
+                    address,
+                    meta.network,
+                    from,
+                    proxy.as_deref(),
+                )
+                .await
+            };
+            let mut round = older(&start).await;
+            if start != cursor
+                && let Ok(read) = &round
+                && read.cursor.is_some()
+                && read.txs.iter().all(|tx| held.contains(&tx.txid))
             {
+                round = older(&cursor).await;
+            }
+            match round {
                 Err(detail) => attempts.failed(endpoint, &detail),
                 Ok(round) => {
                     let mut state = self.state.lock().await;
@@ -864,13 +878,19 @@ fn apply_synced(
     };
     let recheck = views::recheck(engine, &vanishing, read.as_ref());
     let (new_txs, confirmed_txs) = moves.lines();
+    let mut news = moves;
+    if let Some(restored_at) = find_record(&state.payload, &meta.id)?.caught_up_at {
+        let engine = ensure_engine(state, &meta.id)?;
+        news.new
+            .retain(|tx| !views::confirmed_by(engine, &tx.txid, restored_at));
+    }
     keep_staged(state, &meta.id)?;
     let now = now_secs();
     crate::live::news::record(
         &mut state.payload,
         &meta.id,
         meta.last_sync.is_none(),
-        &moves,
+        &news,
         now,
     );
     crate::live::news::settle(&mut state.payload, &meta.id, &recheck, now);
@@ -884,9 +904,13 @@ fn apply_synced(
         took_ms: started.elapsed().as_millis() as u64,
         backend: endpoint.label(),
     };
-    find_record_mut(&mut state.payload, &meta.id)?
-        .timelocks
-        .saw_tip(tip_height, tip_time, now);
+    let record = find_record_mut(&mut state.payload, &meta.id)?;
+    record.timelocks.saw_tip(tip_height, tip_time, now);
+    // Every address a restore brought in was read: from now on, what they
+    // receive is news.
+    if whole && reach.rank() >= Reach::Checked.rank() {
+        record.caught_up_at = None;
+    }
     let scanned = (*reach == Reach::Full && whole).then_some(gap_limit);
     let complete = matches!(reach, Reach::Full | Reach::Complete) && whole;
     finish_sync(
@@ -1160,10 +1184,13 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// a reorg must not be resurrected).
 ///
 /// The round ends at its cursor, which may leave the rest of that block
-/// unread. A server lists a block's transactions in one order, so those
-/// held past the cursor in the same block were not reached and are kept;
-/// one held before it was, and is gone. Two servers may not agree on that
-/// order.
+/// unread. Those held past the cursor in the same block were not reached
+/// and are kept, as long as the round lists all of what is held of the
+/// block before it, and nothing else. Otherwise the block was read in
+/// another order, two servers not agreeing on one, or is another block:
+/// which of its transactions the round did not reach cannot be told.
+/// Nothing older is kept then, and "load older" reads that block again
+/// from its start ([`block_start`]).
 ///
 /// A round that stops at its cursor without reaching a transaction held
 /// confirmed says nothing of what lies between the two: more may have
@@ -1211,6 +1238,30 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
     });
     let known: std::collections::HashSet<&str> =
         watch.txs.iter().map(|tx| tx.txid.as_str()).collect();
+    if let Some(cursor) = &watch.history_cursor
+        && watch
+            .txs
+            .iter()
+            .any(|tx| tx.txid == *cursor && tx.height == Some(oldest_fresh))
+        && !stopped_at.is_some_and(|stop| {
+            let of_the_block: std::collections::HashSet<&str> = previous.txs[..=stop]
+                .iter()
+                .filter(|tx| tx.height.is_none_or(|height| height == oldest_fresh))
+                .map(|tx| tx.txid.as_str())
+                .collect();
+            previous.txs[..=stop]
+                .iter()
+                .filter(|tx| tx.height == Some(oldest_fresh))
+                .all(|tx| known.contains(tx.txid.as_str()))
+                && watch
+                    .txs
+                    .iter()
+                    .filter(|tx| tx.height == Some(oldest_fresh))
+                    .all(|tx| of_the_block.contains(tx.txid.as_str()))
+        })
+    {
+        return;
+    }
     // The first one held unproven past the last the round lists. A round
     // that read the whole history leaves none unread.
     let unproven = watch.history_cursor.as_ref().and_then(|_| {
@@ -1253,6 +1304,26 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
         None => previous.history_cursor.clone(),
     };
     watch.truncated = watch.history_cursor.is_some();
+}
+
+/// Where "load older" reads on from in a list that ends at `cursor`: the
+/// last transaction held above the block `cursor` is in, so that block is
+/// read again from its start, or `cursor` itself when nothing confirmed
+/// is held above it. The list may stop in the middle of a block, and the
+/// server asked now may list that block in another order than the one
+/// that was read: from `cursor`, those it lists before it would be left
+/// out for good.
+fn block_start<'a>(watch: &'a AddressWatchState, cursor: &'a str) -> &'a str {
+    let Some(at) = watch.txs.iter().rposition(|tx| tx.txid == cursor) else {
+        return cursor;
+    };
+    let Some(block) = watch.txs[at].height else {
+        return cursor;
+    };
+    watch.txs[..at]
+        .iter()
+        .rfind(|tx| tx.height.is_some_and(|height| height > block))
+        .map_or(cursor, |above| above.txid.as_str())
 }
 
 /// Updates cached totals and the sync stamp, then persists the vault.
