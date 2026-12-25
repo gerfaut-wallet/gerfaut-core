@@ -1009,6 +1009,9 @@ pub(crate) struct MempoolState {
     /// polling opens.
     pub tips_asked: Vec<std::time::Instant>,
     pub tip: u32,
+    /// The tip the server moves to once it has listed its latest blocks:
+    /// blocks that come in while a client reads.
+    pub tip_later: Option<u32>,
     /// The transactions of the one address the REST side knows, as
     /// Esplora spells them, for a sync to read: the unconfirmed ones,
     /// then the confirmed ones, newest first.
@@ -1496,12 +1499,11 @@ impl FakeMempool {
                 ("200 OK", state.tip.to_string())
             } else if path.ends_with("/blocks") {
                 let listed = state.latest_listed.unwrap_or(10);
-                (
-                    "200 OK",
-                    state
-                        .blocks_down_from(&chain, state.tip, listed)
-                        .to_string(),
-                )
+                let blocks = state.blocks_down_from(&chain, state.tip, listed);
+                if let Some(later) = state.tip_later.take() {
+                    state.tip = later;
+                }
+                ("200 OK", blocks.to_string())
             } else if let Some(height) = path
                 .rsplit_once("/blocks/")
                 .and_then(|(_, height)| height.parse::<u32>().ok())
@@ -1595,6 +1597,18 @@ impl FakeMempool {
                     json!({ "scripthash": hash, "chain_stats": stats(0), "mempool_stats": stats(count) })
                         .to_string(),
                 )
+            } else if let Some((tx, whole)) = path.rsplit_once("/tx/").and_then(|(_, rest)| {
+                let txid = rest.strip_suffix("/status").unwrap_or(rest);
+                let tx = state
+                    .scripts
+                    .values()
+                    .flatten()
+                    .find(|tx| tx["txid"] == txid)?;
+                Some((state.as_listed(&chain, tx), txid == rest))
+            }) {
+                // A transaction a script lists, or its status alone.
+                let answer = if whole { &tx } else { &tx["status"] };
+                ("200 OK", answer.to_string())
             } else {
                 ("404 Not Found", "Not Found".to_owned())
             }

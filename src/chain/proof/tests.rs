@@ -2558,6 +2558,28 @@ mod servers {
         }
     }
 
+    /// Blocks that come in between the tip and the status of a sent
+    /// transaction raise the tip it is given with: never under its block.
+    #[tokio::test]
+    async fn an_esplora_confirmation_newer_than_the_tip_raises_it() {
+        let server = mempool(Network::Signet).await;
+        list(&server, vec![esplora_payment(0x31, 0x41, 50_000, true)]);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.tip = 490;
+            state.tip_later = Some(500);
+        }
+        let txid: Txid = crate::testkit::esplora_txid(0x31).parse().unwrap();
+        let standing =
+            crate::chain::esplora::tx_standing(&esplora(&server), Network::Signet, &txid)
+                .await
+                .unwrap();
+        assert_eq!(
+            (standing.block_height, standing.tip_height),
+            (Some(500), 500)
+        );
+    }
+
     /// An Esplora server proves a confirmation with the branch of its
     /// block and the block's header: taken, at the time of the header. A
     /// branch that leads elsewhere refuses the server, where the status
