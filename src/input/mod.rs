@@ -1427,6 +1427,23 @@ fn payment_address(token: &str) -> &str {
     }
 }
 
+/// Refuses an address no one holds a key of, wherever a wallet comes from:
+/// one watched alone pays a key or a script someone holds, and a witness
+/// program of a version or length no standard gives meaning to, or the
+/// keyless anchor, is not one.
+pub(crate) fn refuse_keyless(address: &Address) -> CoreResult<()> {
+    use bdk_wallet::bitcoin::AddressType;
+    if matches!(address.address_type(), None | Some(AddressType::P2a)) {
+        return Err(CoreError::InvalidInput {
+            kind: "address",
+            detail: "this address is not tied to any key: outputs sent to it can be spent by \
+                     anyone, so it cannot be watched as a wallet"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn classify_address(
     address: Address<bdk_wallet::bitcoin::address::NetworkUnchecked>,
 ) -> CoreResult<ParsedInput> {
@@ -1443,18 +1460,7 @@ fn classify_address(
     // Canonical form: bech32 lowercased, base58 unchanged. The network
     // itself was validated just above.
     let address = address.assume_checked();
-    // An address watched alone pays a key or a script someone holds:
-    // a witness program of a version or length no standard gives
-    // meaning to, or the keyless anchor, is not one.
-    use bdk_wallet::bitcoin::AddressType;
-    if matches!(address.address_type(), None | Some(AddressType::P2a)) {
-        return Err(CoreError::InvalidInput {
-            kind: "address",
-            detail: "this address is not tied to any key: outputs sent to it can be spent by \
-                     anyone, so it cannot be watched as a wallet"
-                .to_owned(),
-        });
-    }
+    refuse_keyless(&address)?;
     let canonical = address.to_string();
     Ok(ParsedInput {
         kind: RecognizedKind::Address,

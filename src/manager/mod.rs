@@ -540,7 +540,7 @@ pub(crate) fn check_material(kind: &WalletKind, network: Network) -> CoreResult<
 }
 
 /// Refuses an address that is not one of `network`, naming the networks
-/// it is one of.
+/// it is one of, and one no key holds, as adding it does.
 fn check_address(address: &str, network: Network) -> CoreResult<()> {
     let address = address
         .parse::<bdk_wallet::bitcoin::Address<_>>()
@@ -549,7 +549,7 @@ fn check_address(address: &str, network: Network) -> CoreResult<()> {
             detail: e.to_string(),
         })?;
     if address.is_valid_for_network(network.to_bitcoin()) {
-        return Ok(());
+        return crate::input::refuse_keyless(&address.assume_checked());
     }
     let networks: Vec<Network> = Network::ALL
         .into_iter()

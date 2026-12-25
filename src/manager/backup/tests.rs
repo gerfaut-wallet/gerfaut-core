@@ -1196,6 +1196,77 @@ async fn a_backup_wallet_the_parser_would_refuse_is_left_out() {
     }
 }
 
+/// A backup may hold an address adding refuses, one no key holds: a
+/// witness program of a later version, or the keyless anchor. An earlier
+/// version restored it. It is named, and the others come in.
+#[tokio::test]
+async fn an_address_no_key_holds_is_left_out_of_a_restore() {
+    use bdk_wallet::bitcoin::{Address, ScriptBuf};
+    let address = |script: &str| {
+        let script = ScriptBuf::from_hex(script).unwrap();
+        Address::from_script(&script, bdk_wallet::bitcoin::Network::Signet)
+            .unwrap()
+            .to_string()
+    };
+    let wallet = |name: &str, address: String| BackupWallet {
+        name: name.to_owned(),
+        network: Network::Signet,
+        kind: WalletKind::SingleAddress { address },
+        gap_limit: 20,
+        labels: Default::default(),
+        created_at: 1_755_000_000,
+        live_pinned: false,
+        timelock_alerts: Default::default(),
+        icon: WalletIcon::default(),
+        last_receive_index: None,
+    };
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: u64::MAX,
+        wallets: vec![
+            wallet(
+                "Later version",
+                address(&format!("5220{}", "ab".repeat(32))),
+            ),
+            wallet("Mine", ADDRESS.to_owned()),
+            wallet("Anchor", address("51024e73")),
+        ],
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+        timelock_alerts: None,
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let refused: Vec<bool> = preview
+        .wallets
+        .iter()
+        .map(|wallet| {
+            wallet
+                .refused
+                .as_deref()
+                .is_some_and(|reason| reason.contains("not tied to any key"))
+        })
+        .collect();
+    assert_eq!(refused, [true, false, true]);
+    // A date no calendar holds reads as the last one it does.
+    assert_eq!(preview.created_at, 253_402_300_799);
+
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    let named: Vec<&str> = report.refused.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(named, ["Later version", "Anchor"]);
+    let added: Vec<&str> = report.added.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(added, ["Mine"]);
+}
+
 #[tokio::test]
 async fn backup_needs_its_password_and_scans_as_a_qr() {
     let source_dir = tempfile::tempdir().unwrap();
