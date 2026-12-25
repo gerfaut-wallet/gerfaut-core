@@ -904,9 +904,13 @@ fn apply_synced(
         took_ms: started.elapsed().as_millis() as u64,
         backend: endpoint.label(),
     };
-    find_record_mut(&mut state.payload, &meta.id)?
-        .timelocks
-        .saw_tip(tip_height, tip_time, now);
+    let record = find_record_mut(&mut state.payload, &meta.id)?;
+    record.timelocks.saw_tip(tip_height, tip_time, now);
+    // Every address a restore brought in was read: from now on, what they
+    // receive is news.
+    if whole && reach.rank() >= Reach::Checked.rank() {
+        record.caught_up_at = None;
+    }
     let scanned = (*reach == Reach::Full && whole).then_some(gap_limit);
     let complete = matches!(reach, Reach::Full | Reach::Complete) && whole;
     finish_sync(
@@ -1351,7 +1355,6 @@ fn finish_sync(
         }
         if complete {
             record.meta.complete_at = Some(now_secs());
-            record.caught_up_at = None;
         }
         record.meta.last_sync = Some(SyncStamp {
             at: now_secs(),

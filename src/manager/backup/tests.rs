@@ -1274,6 +1274,7 @@ async fn an_address_no_key_holds_is_left_out_of_a_restore() {
 /// other once they were read.
 #[tokio::test]
 async fn old_payments_a_restore_brings_in_are_not_announced() {
+    use crate::manager::sync::Reach;
     use crate::testkit::{FakeElectrum, nowhere, transaction};
     use bdk_wallet::bitcoin::OutPoint;
     let dir = tempfile::tempdir().unwrap();
@@ -1329,6 +1330,7 @@ async fn old_payments_a_restore_brings_in_are_not_announced() {
     let vault = dir.path().join("vault");
     server.state.lock().unwrap().height = 101;
     let since = pay(3, 9, 101).await;
+    let seventh = script(7).await;
     drop(manager);
     let manager = crate::manager::tests::support::manager(&vault).await;
     let first = manager.sync_wallet(&behind).await.unwrap();
@@ -1338,11 +1340,26 @@ async fn old_payments_a_restore_brings_in_are_not_announced() {
     assert_eq!(told, [since.as_str()]);
 
     // Read once: from then on an old payment is one a server kept back.
-    let state = manager.state.lock().await;
-    assert_eq!(
-        find_record(&state.payload, &behind).unwrap().caught_up_at,
-        None
-    );
+    // The sync the live watch asks for reads every address too, one of
+    // what moved does not.
+    let mark = async || {
+        let state = manager.state.lock().await;
+        find_record(&state.payload, &behind).unwrap().caught_up_at
+    };
+    assert_eq!(mark().await, None);
+    let moved = Reach::Scripts(vec![
+        bdk_wallet::bitcoin::ScriptBuf::from_hex(&seventh).unwrap(),
+    ]);
+    for (reach, left) in [(moved, Some(100)), (Reach::Checked, None)] {
+        find_record_mut(&mut manager.state.lock().await.payload, &behind)
+            .unwrap()
+            .caught_up_at = Some(100);
+        manager
+            .sync_wallet_read(&behind, reach, None, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(mark().await, left);
+    }
 }
 
 #[tokio::test]
