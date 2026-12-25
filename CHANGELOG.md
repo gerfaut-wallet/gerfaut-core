@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `TotalBalance` carries `pending`, what the transactions not yet in a block change in `total_sats`, which already counts them: `incoming_sats` for those that bring coins in, `outgoing_sats` for those that take coins out. A transaction counts once across the wallets, so a payment from one wallet to another only shows its fee. The field is empty once everything is settled.
 - `TxWarning` carries `masked_message`, the same caution written without its amounts, for an application that hides them. It is empty when `message` tells none.
 - `ErrorCode` has two more codes for a broadcast that failed. `broadcast_unanswered` is a transaction handed to a server that gave no verdict on it: it may be on the network, and sending the same one again does no harm. `broadcast_unsent` is one that no server has. Both used to come under `broadcast`, which now only means that a node refused the transaction.
+- `TxWarningKind` has one more value, `burned_output`: an OP_RETURN output that carries an amount, which nobody can ever spend again. Its tone is `alert`, and it does not block the send. A build that does not know it still shows the message.
 
 ### Changed
 
@@ -48,6 +49,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Through Tor, mempool.space is asked for the price and its history at its onion service, and nowhere else. Its site leaves most exit relays without an answer, so the price failed most of the time. Without Tor, the request still goes to the site.
 - The built-in Tor client tries every connection a second time, on another circuit of the same use, as soon as the first attempt fails or after 15 seconds of silence. Before, only an onion service had a second attempt, after 30 seconds of silence, so an exit relay that did not answer failed the price or the update check.
 - Over Electrum, a server still catching up with the chain could be refused for a false proof, because it had no headers yet up to the block an old confirmation is checked against. The payment now stays unconfirmed until the server has them.
+- On a watched address, `load_more_history` starts again from the beginning of the block the list stops in. Two servers may list the transactions of a block in two orders, and reading on from the middle of it with another server could leave some out. When a sync stops in a block listed in another order than before, the list is cut there, with `truncated` set, instead of being joined to what was held. The balance was right all along.
+- On mainnet, a block already proven at another height in the same session has its coinbase read again. It used to refuse the server, and a wrong height given by one server could then refuse the others until the application restarted. A checkpoint still refuses at once.
+- A restore refuses an address no key can spend from, as adding one does: a witness program no standard gives meaning to, or the keyless anchor. The preview gives the reason in `refused`, the other wallets are restored, and a vault that already watches one still opens.
+- After a restore that moves a wallet's receive addresses forward, the payments those addresses had already received are added to the wallet and no longer announced as new. The ones confirmed since the last sync are still announced.
+- Over Electrum, the time a server has to take a request in starts again with every 16 KB of it. A large transaction on a slow line had 20 seconds to go out whole.
+- The name of a wallet loses its control characters and the marks that reorder text, whether it is added, renamed or restored. A backup dated past the year 9999 reads as of its last second.
+- `preview_transaction` keeps the amount a descriptor wallet knows for a coin, even when a watched address lists the same one, and marks change as such whatever the order of the wallets.
+- `total_balance` leaves out a coin that a wallet has seen spent in a block, when another wallet that has not synced since still holds it.
+- `transaction_status` never answers a tip lower than the height it has just proven for the transaction.
 
 ### Security
 
