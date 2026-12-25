@@ -118,6 +118,17 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 # so nothing new is compiled.
 ring = "0.17"
 
+# Argon2 is slow by design and far slower unoptimised: the tests that seal
+# and open backups would spend nearly all their time in it. These two are
+# optimised in development and test builds, which nobody ships. Their
+# assertions and overflow checks stay on, and the tests hash at the same
+# cost as before.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 # A lint silenced without a reason hides why, and the next reader keeps
 # it out of habit: every #[allow] says why in its `reason`.
 [lints.clippy]
