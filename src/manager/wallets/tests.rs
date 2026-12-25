@@ -352,8 +352,8 @@ async fn an_address_row_never_overflows() {
     assert_eq!(list.external[0].balance_sats, u64::MAX);
 }
 
-/// A name is kept without the spaces around it, and a wallet is never
-/// left without one, added or renamed.
+/// A name is read on one line, in the order it is written: the marks
+/// that reorder text go, and a space stands for a line break.
 #[tokio::test]
 async fn a_name_keeps_nothing_that_reorders_or_breaks_its_line() {
     let dir = tempfile::tempdir().unwrap();
@@ -364,6 +364,10 @@ async fn a_name_keeps_nothing_that_reorders_or_breaks_its_line() {
         .await
         .unwrap();
     assert_eq!(wallet.name, "Savings");
+    for name in ["Cold\r\nstorage", "Cold\tstorage", "Cold\u{2028}storage"] {
+        manager.rename_wallet(&wallet.id, name).await.unwrap();
+        assert_eq!(manager.list_wallets(None).await[0].name, "Cold storage");
+    }
     // An emoji made of several, joined by a character of no width, and a
     // name read from right to left stay as typed.
     for name in ["👨\u{200D}👩\u{200D}👧 family", "חיסכון"] {
@@ -373,6 +377,8 @@ async fn a_name_keeps_nothing_that_reorders_or_breaks_its_line() {
     assert!(manager.rename_wallet(&wallet.id, "\u{202E}").await.is_err());
 }
 
+/// A name is kept without the spaces around it, and a wallet is never
+/// left without one, added or renamed.
 #[tokio::test]
 async fn a_name_is_trimmed_and_an_empty_one_refused() {
     let dir = tempfile::tempdir().unwrap();

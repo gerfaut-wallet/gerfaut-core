@@ -650,14 +650,21 @@ fn without(value: &str, named: &dyn Fn(&str) -> bool) -> Option<String> {
 pub const MAX_NAME_CHARS: usize = 64;
 
 /// The name a wallet is kept under: the one given, without the spaces
-/// around it, cut after [`MAX_NAME_CHARS`] characters. A longer name is
+/// around it, on one line, cut after [`MAX_NAME_CHARS`] characters. A
+/// line break or a tab parts two words: one space stands for it. A longer name is
 /// shortened rather than refused, so that a backup restores whatever
 /// names it holds.
 pub(super) fn bounded_name(name: &str) -> String {
-    let shown: String = name
-        .chars()
-        .filter(|c| !c.is_control() && !crate::wallet::tx_extras::is_bidi_control(*c))
-        .collect();
+    let mut shown = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\u{2028}' | '\u{2029}') || (c.is_control() && c.is_whitespace()) {
+            if !shown.ends_with(' ') {
+                shown.push(' ');
+            }
+        } else if !c.is_control() && !crate::wallet::tx_extras::is_bidi_control(c) {
+            shown.push(c);
+        }
+    }
     let name = shown.trim();
     match name.char_indices().nth(MAX_NAME_CHARS) {
         Some((cut, _)) => name[..cut].trim_end().to_owned(),
