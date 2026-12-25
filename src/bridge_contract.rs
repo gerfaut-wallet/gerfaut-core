@@ -2527,6 +2527,7 @@ fn broadcasts() -> Vec<Fixture> {
                 InputMismatch,
                 FeeUnknown,
                 DustOutput,
+                BurnedOutput,
                 SpendsWatched,
                 UncommittedOutputs,
             }),

@@ -143,6 +143,8 @@ pub enum TxWarningKind {
     FeeUnknown,
     /// An output below the dust threshold.
     DustOutput,
+    /// An OP_RETURN output carries an amount: no one can ever spend it.
+    BurnedOutput,
     /// The transaction spends coins of a watched wallet.
     SpendsWatched,
     /// An input is signed with `SIGHASH_NONE` or `SIGHASH_SINGLE`: its
@@ -176,6 +178,8 @@ impl TxWarningKind {
             // A fee far above what the chain asks, or eating a large
             // share of the inputs, is money gone the moment it is sent.
             TxWarningKind::HighFeeRate | TxWarningKind::HighFeeShare => TxSeverity::Alert,
+            // So are sats put in an output no one can spend.
+            TxWarningKind::BurnedOutput => TxSeverity::Alert,
             // A PSBT that declares a coin other than the one the chain
             // holds hides what the transaction really costs: the fee it
             // shows is whatever its author chose, and the signature is
@@ -1352,6 +1356,22 @@ pub fn build_preview(
             ..TxWarning::new(TxWarningKind::DustOutput, below("546 sats"))
         });
     }
+    let burned = outputs
+        .iter()
+        .filter(|o| o.op_return.is_some())
+        .fold(0u64, |sum, o| sum.saturating_add(o.value_sats));
+    if burned > 0 {
+        let lost = |amount: &str| {
+            format!(
+                "This transaction puts {amount} in an OP_RETURN output. No one can ever spend \
+                 it again."
+            )
+        };
+        warnings.push(TxWarning {
+            masked_message: Some(lost("an amount")),
+            ..TxWarning::new(TxWarningKind::BurnedOutput, lost(&format!("{burned} sats")))
+        });
+    }
     let watched: Vec<&str> = inputs
         .iter()
         .filter_map(|i| i.wallet.as_ref().map(|w| w.name.as_str()))
@@ -1519,7 +1539,7 @@ mod tests {
     /// break this test rather than fall silently into a tone. Red is a
     /// budget — it has to stay spendable the day it matters.
     #[test]
-    fn every_caution_has_a_tone_and_only_six_are_red() {
+    fn every_caution_has_a_tone_and_only_seven_are_red() {
         use TxWarningKind::*;
         let table = [
             (Unsigned, TxSeverity::Alert),
@@ -1528,6 +1548,7 @@ mod tests {
             (HighFeeShare, TxSeverity::Alert),
             (InputMismatch, TxSeverity::Alert),
             (UncommittedOutputs, TxSeverity::Alert),
+            (BurnedOutput, TxSeverity::Alert),
             (InputUnknown, TxSeverity::Info),
             (InMempool, TxSeverity::Info),
             (Locked, TxSeverity::Info),
@@ -1542,7 +1563,7 @@ mod tests {
             .iter()
             .filter(|(_, s)| *s == TxSeverity::Alert)
             .count();
-        assert_eq!(red, 6, "red widened without a decision");
+        assert_eq!(red, 7, "red widened without a decision");
     }
 
     /// The tone travels with the caution: a screen reads it, never
@@ -2709,6 +2730,38 @@ mod tests {
         let ready = build_preview(&signed, Network::Signet, &[], &[], Some(100), 0);
         assert_eq!(ready.readiness, TxReadiness::Ready);
         assert!(ready.ready());
+    }
+
+    /// Sats in an OP_RETURN output are gone for good: said in red, with
+    /// the amount only where amounts show, and never a refusal. One that
+    /// carries none, as they all should, is said nothing of.
+    #[test]
+    fn sats_in_an_op_return_are_called_out() {
+        let burning = |sats: u64| {
+            let mut tx = signed_tx();
+            tx.output.push(TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: ScriptBuf::from_hex("6a0474657374").unwrap(),
+            });
+            let decoded = decode_transaction(&encode::serialize_hex(&tx)).unwrap();
+            build_preview(&decoded, Network::Signet, &[], &[], Some(100), 0)
+        };
+        let of = |preview: &TxPreview| {
+            preview
+                .warnings
+                .iter()
+                .find(|w| w.kind == TxWarningKind::BurnedOutput)
+                .cloned()
+        };
+        assert_eq!(of(&burning(0)), None);
+        let preview = burning(10_000);
+        let warning = of(&preview).unwrap();
+        assert!(warning.message.contains("10000 sats"), "{warning:?}");
+        let masked = warning.masked_message.unwrap();
+        assert!(!masked.contains("sats"), "{masked}");
+        assert_eq!(warning.severity, TxSeverity::Alert);
+        assert!(!warning.blocking);
+        assert_eq!(preview.readiness, TxReadiness::Ready);
     }
 
     /// Red is not a refusal. A fee that hurts, a time lock read against
