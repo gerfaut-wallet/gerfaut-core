@@ -8,7 +8,8 @@
 //! verifier every Electrum connection goes through, an accepted
 //! fingerprint included. Every answer is one line of at most
 //! [`super::MAX_LINE`] bytes, a connection reads [`super::MAX_READ`] at
-//! most, every answer together, requests go out a window at a time, and
+//! most, every answer together, requests go out a window at a time, each
+//! [`WRITE_PART`] of one with the socket timeout to be taken in, and
 //! each answer has the socket timeout of the server to start arriving
 //! in, then again after each part of it: a long history over a slow line
 //! takes the time it takes, and the caller's deadline ends a server that
@@ -42,6 +43,10 @@ pub(crate) const WINDOW: usize = 50;
 /// fifty of them waiting there, it holds the client back for at least
 /// 200 ms (`bitcoind_throttle`).
 const TX_WINDOW: usize = 40;
+/// How much of a request is timed at once as it goes out: a transaction
+/// of hundreds of kilobytes takes a slow line more than the socket
+/// timeout to send, and only a server that takes none of it is down.
+const WRITE_PART: usize = 16 << 10;
 /// Lines that answer nothing asked, in a row, before the server is
 /// taken for one that does not speak the protocol.
 const MAX_STRAY: usize = 1_000;
@@ -354,22 +359,25 @@ impl Connection {
         let mut line = serde_json::to_string(&request)
             .map_err(|_| CallError::Failed(Fault::other("the request could not be written")))?;
         line.push('\n');
-        let write = async {
-            self.writer.write_all(line.as_bytes()).await?;
-            self.writer.flush().await
-        };
-        match tokio::time::timeout(self.timeout, write).await {
-            Ok(Ok(())) => {
-                self.owed += 1;
-                Ok(id)
+        for part in line.as_bytes().chunks(WRITE_PART) {
+            let write = async {
+                self.writer.write_all(part).await?;
+                self.writer.flush().await
+            };
+            match tokio::time::timeout(self.timeout, write).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(CallError::Failed(Fault::of_io(&error, None))),
+                // A server that takes no more of what it is sent is as
+                // down as one that sends nothing back.
+                Err(_) => {
+                    return Err(CallError::Failed(Fault::outage(
+                        "the server stopped reading",
+                    )));
+                }
             }
-            Ok(Err(error)) => Err(CallError::Failed(Fault::of_io(&error, None))),
-            // A server that takes no more of what it is sent is as
-            // down as one that sends nothing back.
-            Err(_) => Err(CallError::Failed(Fault::outage(
-                "the server stopped reading",
-            ))),
         }
+        self.owed += 1;
+        Ok(id)
     }
 
     /// The next answer to one of the requests `waiting` for one. Lines
@@ -477,6 +485,52 @@ mod tests {
             CallError::Failed(Fault::outage("timed out after 1 s"))
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A large transaction over a slow line takes the time it takes, as
+    /// long as the server keeps taking some of it; one that stops taking
+    /// it is given up on after the socket timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_request_is_timed_while_nothing_of_it_goes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SILENCE: Duration = Duration::from_secs(20);
+        // A server that takes 4 KiB a second, `taken` bytes at most.
+        let sending = async |taken: usize| {
+            let (client, mut server) = tokio::io::duplex(4 << 10);
+            tokio::spawn(async move {
+                let mut part = vec![0u8; 4 << 10];
+                let mut read = 0;
+                while read < taken {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let size = server.read(&mut part).await.unwrap();
+                    read += size;
+                    if part[..size].contains(&b'\n') {
+                        let _ = server.write_all(b"{\"id\":0,\"result\":\"ok\"}\n").await;
+                        break;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            let started = tokio::time::Instant::now();
+            let answer = Connection::over(Box::new(client), SILENCE)
+                .call::<String>(
+                    "blockchain.transaction.broadcast",
+                    json!(["ab".repeat(100 << 10)]),
+                )
+                .await;
+            (answer, started.elapsed())
+        };
+        let (answer, took) = sending(usize::MAX).await;
+        assert_eq!(answer, Ok("ok".to_owned()));
+        assert!(took > SILENCE * 2, "{took:?}");
+        let (answer, took) = sending(40 << 10).await;
+        assert_eq!(
+            answer,
+            Err(CallError::Failed(Fault::outage(
+                "the server stopped reading"
+            )))
+        );
+        assert!(took < SILENCE * 2, "{took:?}");
     }
 
     /// A long answer over a slow line takes the time it takes, as long as
