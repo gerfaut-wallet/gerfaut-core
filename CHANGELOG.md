@@ -54,7 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A restore refuses an address no key can spend from, as adding one does: a witness program no standard gives meaning to, or the keyless anchor. The preview gives the reason in `refused`, the other wallets are restored, and a vault that already watches one still opens.
 - After a restore that moves a wallet's receive addresses forward, the payments those addresses had already received are added to the wallet and no longer announced as new. The ones confirmed since the last sync are still announced.
 - Over Electrum, the time a server has to take a request in starts again with every 16 KB of it. A large transaction on a slow line had 20 seconds to go out whole.
-- The name of a wallet loses its control characters and the marks that reorder text, whether it is added, renamed or restored. A space stands for a line break or a tab. A backup dated past the year 9999 reads as of its last second.
+- The name of a wallet loses its control characters and the marks that reorder text, whether it is added, renamed or restored. A space stands for a line break or a tab. A restored wallet whose name held nothing else is called `Wallet 2`, by its place in the backup. A backup dated past the year 9999 reads as of its last second.
 - `preview_transaction` keeps the amount a descriptor wallet knows for a coin, even when a watched address lists the same one, and marks change as such whatever the order of the wallets.
 - `total_balance` leaves out a coin that a wallet has seen spent in a block, when another wallet that has not synced since still holds it.
 - `transaction_status` never answers a tip lower than the height it has just proven for the transaction.

@@ -159,7 +159,7 @@ impl WalletManager {
                     let wallet = &payload.wallets[index];
                     BackupWalletPreview {
                         index: index as u32,
-                        name: bounded_name(&wallet.name),
+                        name: restored_name(index, &wallet.name),
                         network: wallet.network,
                         kind: wallet.kind.clone(),
                         already_watched: matches!(fate, Fate::Watched),
@@ -259,7 +259,7 @@ impl WalletManager {
             let mut refused = Vec::new();
             for (index, fate) in plan.wallets {
                 let wallet = &payload.wallets[index];
-                let name = bounded_name(&wallet.name);
+                let name = restored_name(index, &wallet.name);
                 match fate {
                     Fate::Watched => skipped += 1,
                     Fate::Restored(mut engine) => {
@@ -427,7 +427,7 @@ fn plan_restore(
             let fate = if watched.find(identity).is_some() || restored.contains(&identity) {
                 Fate::Watched
             } else {
-                match restorable(wallet) {
+                match restorable(index, wallet) {
                     Ok(engine) => {
                         restored.push(identity);
                         Fate::Restored(engine.map(Box::new))
@@ -574,12 +574,24 @@ fn wallet_called(index: usize, name: &str) -> String {
     }
 }
 
+/// The name a wallet of the backup is restored under: its own, as
+/// [`bounded_name`] keeps it. An earlier version took a name made only
+/// of characters left out today: that wallet is named by its place in
+/// the backup rather than refused for it. A blank one stays blank.
+fn restored_name(index: usize, name: &str) -> String {
+    let kept = bounded_name(name);
+    if kept.is_empty() && !name.trim().is_empty() {
+        return format!("Wallet {}", index + 1);
+    }
+    kept
+}
+
 /// The engine a wallet of the backup is restored with, built the way
 /// adding a wallet builds it ([`engine_for`]), or what it is refused
 /// for: its name, its material in the words of [`check_material`], then
 /// whatever the engine refuses, which has the last word.
-fn restorable(wallet: &BackupWallet) -> CoreResult<Option<bdk_wallet::Wallet>> {
-    clean_name(&wallet.name)?;
+fn restorable(index: usize, wallet: &BackupWallet) -> CoreResult<Option<bdk_wallet::Wallet>> {
+    clean_name(&restored_name(index, &wallet.name))?;
     check_material(&wallet.kind, wallet.network)?;
     engine_for(&wallet.kind, wallet.network)
 }

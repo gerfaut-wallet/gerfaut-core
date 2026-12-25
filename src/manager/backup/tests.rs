@@ -1803,6 +1803,39 @@ async fn a_backup_wallet_without_a_name_is_left_out() {
     assert_eq!(report.refused[0].name, "Wallet 1 of the backup");
 }
 
+/// An earlier version took a name made only of characters a name no
+/// longer keeps. The wallet comes back, named by its place in the
+/// backup, and the preview shows that name.
+#[tokio::test]
+async fn a_name_nothing_is_left_of_does_not_lose_the_wallet() {
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: 1_756_000_000,
+        wallets: vec![signet_wallet("Named", 0), signet_wallet("\u{202E}", 1)],
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+        timelock_alerts: None,
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(preview.wallets[1].name, "Wallet 2");
+    assert_eq!(preview.wallets[1].refused, None);
+
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    let added: Vec<&str> = report.added.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(added, ["Named", "Wallet 2"]);
+    assert!(report.refused.is_empty());
+}
+
 /// A pair whose change branch derives the receive branch's addresses
 /// under another spelling, a key origin added or the keys of a
 /// `sortedmulti` in another order, reads as one wallet on two branches,
