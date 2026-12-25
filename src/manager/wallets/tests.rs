@@ -408,6 +408,57 @@ async fn a_name_is_trimmed_and_an_empty_one_refused() {
     assert_eq!(manager.list_wallets(None).await[0].name, "Vault");
 }
 
+/// An address no key holds is refused when it is added. One that an
+/// earlier version let into the vault stays there, and still syncs.
+#[tokio::test]
+async fn a_keyless_address_already_watched_opens_and_syncs() {
+    use bdk_wallet::bitcoin::{Address, ScriptBuf};
+    let anchor = Address::from_script(
+        &ScriptBuf::from_hex("51024e73").unwrap(),
+        bdk_wallet::bitcoin::Network::Signet,
+    )
+    .unwrap()
+    .to_string();
+    assert!(parse_input(&anchor).is_err());
+
+    let server = crate::testkit::FakeElectrum::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let watched = {
+        let manager = manager(dir.path()).await;
+        manager
+            .set_backend(Network::Signet, server.backend())
+            .await
+            .unwrap();
+        let watched = manager
+            .add_wallet("Anchor", &parse_input(ADDRESS).unwrap(), Network::Signet)
+            .await
+            .unwrap();
+        manager
+            .state
+            .lock()
+            .await
+            .commit(|payload| {
+                payload.wallets[0].meta.kind = WalletKind::SingleAddress {
+                    address: anchor.clone(),
+                };
+                Ok(())
+            })
+            .unwrap();
+        watched
+    };
+
+    let manager = manager(dir.path()).await;
+    let wallets = manager.list_wallets(None).await;
+    assert_eq!(wallets.len(), 1);
+    assert_eq!(
+        wallets[0].kind,
+        WalletKind::SingleAddress { address: anchor }
+    );
+    manager.sync_wallet(&watched.id).await.unwrap();
+    let wallets = manager.list_wallets(None).await;
+    assert!(wallets[0].last_sync.is_some());
+}
+
 #[tokio::test]
 async fn rename_persists() {
     let dir = tempfile::tempdir().unwrap();
