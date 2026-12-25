@@ -291,15 +291,19 @@ pub(crate) fn words(error: &serde_json::Value) -> String {
 // --- broadcast ------------------------------------------------------------
 
 /// Hands a transaction to the server, and returns the txid it answers
-/// with. A server short of memory is asked again once.
+/// with. A server short of memory is asked again once. Once the request
+/// may have been written, a failure says so ([`Failure::Unanswered`]),
+/// the time limit of the whole included.
 pub(crate) async fn broadcast(
     target: &Target,
     tx: &Transaction,
     proxy: Option<&str>,
 ) -> Result<Txid, Failure> {
     let hex = serialize_hex(tx);
+    let mut handed = false;
     let sent = within(call_deadline(target), async {
         let mut connection = Connection::open(target, proxy).await?;
+        handed = true;
         Ok(connection
             .call("blockchain.transaction.broadcast", json!([hex]))
             .await)
@@ -307,6 +311,7 @@ pub(crate) async fn broadcast(
     .await;
     match sent {
         Ok(answer) => answer.map_err(sent_failure),
+        Err(fault) if handed => Err(Failure::Unanswered(fault)),
         Err(fault) => Err(Failure::Transport(fault)),
     }
 }
@@ -315,13 +320,14 @@ pub(crate) async fn broadcast(
 /// the server's error is the node's verdict in one of the forms server
 /// software gives it ([`crate::chain::node_verdict`]); anything else, a
 /// server short of memory, "excessive resource usage", a daemon it cannot
-/// reach, an answer that is not the protocol, is the way there failing.
+/// reach, an answer that is not the protocol, leaves the transaction
+/// without a verdict, and maybe on its way.
 fn sent_failure(error: CallError) -> Failure {
     let verdict = match &error {
         CallError::Refused { words, busy: false } => crate::chain::node_verdict(words),
         _ => None,
     };
-    verdict.map_or_else(|| Failure::Transport(error.into()), Failure::Refused)
+    verdict.map_or_else(|| Failure::Unanswered(error.into()), Failure::Refused)
 }
 
 /// Whether an error says the server has no such transaction, in the
@@ -1674,15 +1680,18 @@ mod tests {
             (1, "failed to broadcast transaction: connection refused"),
         ] {
             assert!(
-                matches!(sent_failure(answered(code, message)), Failure::Transport(_)),
+                matches!(
+                    sent_failure(answered(code, message)),
+                    Failure::Unanswered(_)
+                ),
                 "{message}"
             );
         }
         let cut = CallError::Failed(Fault::outage("the connection was closed"));
-        assert!(matches!(sent_failure(cut), Failure::Transport(_)));
+        assert!(matches!(sent_failure(cut), Failure::Unanswered(_)));
         assert!(matches!(
             sent_failure(reads::unexpected()),
-            Failure::Transport(_)
+            Failure::Unanswered(_)
         ));
     }
 

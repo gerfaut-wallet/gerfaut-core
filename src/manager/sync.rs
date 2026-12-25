@@ -1160,9 +1160,10 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// a reorg must not be resurrected).
 ///
 /// The round ends at its cursor, which may leave the rest of that block
-/// unread. Both servers list a block's transactions in one order, so
-/// those held past the cursor in the same block were not reached and are
-/// kept; one held before it was, and is gone.
+/// unread. A server lists a block's transactions in one order, so those
+/// held past the cursor in the same block were not reached and are kept;
+/// one held before it was, and is gone. Two servers may not agree on that
+/// order.
 ///
 /// A round that stops at its cursor without reaching a transaction held
 /// confirmed says nothing of what lies between the two: more may have
@@ -1170,10 +1171,15 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// the history goes on from the round's own cursor, rather than leave a
 /// gap in the list that nothing names.
 ///
+/// An older transaction held without its height is one an older round
+/// could not prove, and no sync reads it again. What is kept stops above
+/// it, and the history goes on from there: "load older" reads it again,
+/// and what follows it.
+///
 /// What `watch` holds past the cursor are older transactions the sync
 /// read again, an earlier version having read them wrong: each takes the
 /// place of the one held.
-fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchState) {
+pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchState) {
     let round = watch
         .history_cursor
         .as_ref()
@@ -1196,17 +1202,28 @@ fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchStat
         return;
     }
     // Where the round stopped in what was held, if it stopped short and
-    // that transaction is still in the block it was in.
+    // that transaction is still in the block it was in, or was held
+    // without one.
     let stopped_at = watch.history_cursor.as_ref().and_then(|cursor| {
-        previous
-            .txs
-            .iter()
-            .position(|tx| tx.txid == *cursor && tx.height == Some(oldest_fresh))
+        previous.txs.iter().position(|tx| {
+            tx.txid == *cursor && tx.height.is_none_or(|height| height == oldest_fresh)
+        })
     });
     let known: std::collections::HashSet<&str> =
         watch.txs.iter().map(|tx| tx.txid.as_str()).collect();
-    let older: Vec<AddressTx> = previous
-        .txs
+    // The first one held unproven past the last the round lists. A round
+    // that read the whole history leaves none unread.
+    let unproven = watch.history_cursor.as_ref().and_then(|_| {
+        let past = 1 + previous
+            .txs
+            .iter()
+            .rposition(|tx| known.contains(tx.txid.as_str()))?;
+        let first = previous.txs[past..]
+            .iter()
+            .position(|tx| tx.height.is_none())?;
+        Some(past + first)
+    });
+    let older: Vec<AddressTx> = previous.txs[..unproven.unwrap_or(previous.txs.len())]
         .iter()
         .enumerate()
         .filter(|(at, tx)| {
@@ -1229,8 +1246,12 @@ fn keep_older_history(watch: &mut AddressWatchState, previous: &AddressWatchStat
         return;
     }
     watch.txs.extend(older);
-    // The deeper cursor wins: the list now reaches at least that far.
-    watch.history_cursor = previous.history_cursor.clone();
+    // The deeper cursor wins: the list now reaches at least that far,
+    // unless it stops above one unproven.
+    watch.history_cursor = match unproven {
+        Some(_) => watch.txs.last().map(|tx| tx.txid.clone()),
+        None => previous.history_cursor.clone(),
+    };
     watch.truncated = watch.history_cursor.is_some();
 }
 

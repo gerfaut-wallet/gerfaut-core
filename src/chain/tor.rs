@@ -608,8 +608,13 @@ async fn resolve_with(
 
 /// Whether a SOCKS5 proxy answers at `address`: connect, offer "no
 /// authentication", expect it accepted. Anything else, silence past the
-/// budget included, is a no.
+/// budget included, is a no. So is an onion address, kept from before
+/// [`parse_socks_address`] refused one, without a look at it: the
+/// connection would ask the system resolver for its name.
 pub(crate) async fn probe(address: &str) -> bool {
+    if names_an_onion(address) {
+        return false;
+    }
     let greeting = async {
         let mut stream = TcpStream::connect(address).await.ok()?;
         stream
@@ -797,11 +802,26 @@ fn system_socks_owner(address: &str) -> Option<LoopbackOwner> {
         .and_then(|seen| seen.get(address).copied())
 }
 
+/// The names a text typed as an address may hold, whatever is around
+/// them: a scheme, a port, a path, brackets.
+fn names_in(address: &str) -> impl Iterator<Item = &str> {
+    address
+        .split([':', '/', '\\', '@', '[', ']'])
+        .map(str::trim)
+}
+
+/// Whether an address holds the name of a hidden service, in any place.
+fn names_an_onion(address: &str) -> bool {
+    names_in(address).any(super::is_onion_host)
+}
+
 /// Checks a proxy address the user typed, `host:port` with the port in
 /// range, and returns it trimmed. A typo fails here, at the settings
 /// screen, not at the next sync. A private key or a seed phrase typed
 /// in its place is refused as private material, as in a server address,
-/// and a space unquoted: stored, the words would go to the resolver. An
+/// and a space unquoted: stored, the words would go to the resolver. So
+/// would an onion address, a Bitcoin address or an extended key, refused
+/// for what they are: a proxy is reached before there is any Tor. An
 /// IPv6 address typed without its brackets is read as a connection reads
 /// it, the port after the last colon, and stored between brackets, the
 /// one form every client of the core reads the same way.
@@ -812,6 +832,16 @@ pub fn parse_socks_address(value: &str) -> CoreResult<String> {
     };
     super::connect::refuse_typed_secret(value, "tor proxy")?;
     let value = value.trim();
+    if names_an_onion(value) {
+        return Err(invalid(
+            "an onion address is a server, not a Tor proxy; enter it as your backend instead",
+        ));
+    }
+    if let Some(what) = names_in(value).find_map(super::connect::wallet_material) {
+        return Err(invalid(&format!(
+            "the host is {what}, not the address of a proxy"
+        )));
+    }
     let (host, port) = value
         .rsplit_once(':')
         .ok_or_else(|| invalid("expected host:port"))?;
@@ -1512,6 +1542,48 @@ mod tests {
                 "{wrong:?} must be refused"
             );
         }
+    }
+
+    /// An onion address, a Bitcoin address or an extended key typed into
+    /// the proxy field would go to the system resolver at the next probe:
+    /// refused, whatever is typed around it.
+    #[test]
+    fn a_name_the_resolver_must_not_hear_is_no_proxy() {
+        let onion = format!("{}.onion", "a".repeat(56));
+        for text in [
+            onion.clone(),
+            format!("{onion}:9050"),
+            format!("{onion}.:9050"),
+            format!("{}:9050", onion.to_uppercase()),
+            format!("{onion}:50001:9050"),
+            format!("socks5h://{onion}:9050"),
+            format!("http://{onion}/api:9050"),
+        ] {
+            let error = parse_socks_address(&text).unwrap_err().to_string();
+            assert!(error.contains("an onion address is a server"), "{error}");
+        }
+        for text in [
+            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq:9050",
+            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2:9050",
+        ] {
+            let error = parse_socks_address(text).unwrap_err().to_string();
+            assert!(error.contains("a Bitcoin address"), "{error}");
+        }
+        // The word alone makes no onion.
+        assert!(parse_socks_address("onion:9050").is_ok());
+        assert!(parse_socks_address("tor.onions.lan:9050").is_ok());
+    }
+
+    /// One kept from before the field refused it is not looked up either:
+    /// a proxy answers under that name here, and it is not asked.
+    #[tokio::test]
+    async fn an_onion_kept_as_a_proxy_is_never_probed() {
+        let proxy = fake_tor().await;
+        assert!(probe(&proxy).await);
+        let started = Instant::now();
+        assert!(!probe(&format!("{}.onion:9050", "a".repeat(56))).await);
+        assert!(names_an_onion("x.onion:9050") && !names_an_onion(&proxy));
+        assert!(started.elapsed() < PROBE_BUDGET, "nothing was waited for");
     }
 
     /// A seed phrase or a private key typed into the proxy field, port

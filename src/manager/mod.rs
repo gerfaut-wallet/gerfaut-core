@@ -59,6 +59,10 @@ mod timelocks;
 mod updates;
 mod wallets;
 
+/// For the tests of the proofs, which plant what one left unsure in the
+/// history a sync carries over.
+#[cfg(test)]
+pub(crate) use sync::keep_older_history;
 /// For the tests of the live watch, which plant a failure as a sync
 /// would have kept it.
 #[cfg(test)]
@@ -83,6 +87,8 @@ pub(crate) struct ManagerState {
     /// The order an Electrum server listed each script's history in, as
     /// the syncs read it: what the statuses handed to the watch hash.
     pub(crate) orders: views::HistoryOrders,
+    /// The paths said open to the host in this run, by wallet id.
+    openings: HashMap<String, crate::timelock::Openings>,
     /// Told when a change to the settings may lead to the servers of a
     /// network by another way: see [`WalletManager::on_current_route`].
     route_moved: tokio::sync::watch::Sender<()>,
@@ -204,6 +210,7 @@ impl WalletManager {
                     engines: HashMap::new(),
                     data_dir,
                     orders: views::HistoryOrders::new(),
+                    openings: HashMap::new(),
                     route_moved: tokio::sync::watch::Sender::new(()),
                 }),
                 attempts: Mutex::new(attempts),

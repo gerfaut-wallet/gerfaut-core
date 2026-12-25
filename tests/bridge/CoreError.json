@@ -59,6 +59,14 @@
     "kind": "broadcast",
     "message": "electrum.example.org refused the transaction: bad-txns-inputs-missingorspent"
   },
+  "broadcast_unanswered": {
+    "kind": "broadcast_unanswered",
+    "message": "electrum.example.org gave no verdict on the transaction: the server closed the connection"
+  },
+  "broadcast_unsent": {
+    "kind": "broadcast_unsent",
+    "message": "electrum.example.org did not take the transaction: host not found"
+  },
   "backend_unavailable": {
     "kind": "backend_unavailable",
     "message": "backend unavailable: no public backend for regtest"

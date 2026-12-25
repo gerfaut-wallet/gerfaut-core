@@ -369,7 +369,7 @@ fn typed_words(text: &str) -> &str {
 /// Bitcoin address, on any network and in either case bech32 allows,
 /// or an extended key. Both carry a checksum, so no server name passes
 /// for one.
-fn wallet_material(host: &str) -> Option<&'static str> {
+pub(crate) fn wallet_material(host: &str) -> Option<&'static str> {
     use bdk_wallet::bitcoin::address::{Address, NetworkUnchecked};
     use bdk_wallet::bitcoin::base58;
     let host = host.strip_suffix('.').unwrap_or(host);

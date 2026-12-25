@@ -18,7 +18,7 @@ use crate::prefs::{PreferencesChange, Unit};
 use crate::testkit::{nowhere, transaction};
 use crate::timelock::{AlertPaths, MutedUntil, Threshold, TimelockStanding};
 use crate::wallet::meta::SyncStamp;
-use crate::wallet::policy::BranchTone;
+use crate::wallet::policy::{BranchTone, CoinState, LockState};
 
 // Public signet keys the other tests use.
 const K1: &str = "tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M";
@@ -134,20 +134,30 @@ async fn show(manager: &WalletManager) {
         .unwrap();
 }
 
-/// The words of what is posted, as title and text.
+/// The words of what a host posts, as title and text.
 async fn posted(manager: &WalletManager, details: bool, now: u64) -> Vec<(String, String)> {
+    let mut words = Vec::new();
+    for notice in handed(manager, details, now).await {
+        if let Some(id) = &notice.wallet_id {
+            manager
+                .timelock_posted_at(id, &notice.opened, now)
+                .await
+                .unwrap();
+        }
+        words.push((notice.title, notice.body));
+    }
+    words
+}
+
+/// What a host is handed, before it posts any of it.
+async fn handed(manager: &WalletManager, details: bool, now: u64) -> Vec<Notice> {
     let context = context(manager, details).await;
-    manager
-        .timelock_notices_at(&context, now)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|notice| {
-            assert_eq!(notice.kind, NoticeKind::Timelock);
-            assert_eq!(notice.id, None);
-            (notice.title, notice.body)
-        })
-        .collect()
+    let notices = manager.timelock_notices_at(&context, now).await.unwrap();
+    for notice in &notices {
+        assert_eq!(notice.kind, NoticeKind::Timelock);
+        assert_eq!(notice.id, None);
+    }
+    notices
 }
 
 fn words(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -256,6 +266,126 @@ async fn a_near_timelock_is_announced_once_across_restarts() {
     assert!(posted(&reopened, true, now + 3 * 3_600).await.is_empty());
 }
 
+/// A host that could not post that a path opened, or was stopped before
+/// it did, is handed it again; one that answered never is, restarts
+/// included. A path that only comes near is said once either way.
+#[tokio::test]
+async fn an_opening_waits_for_the_host_to_have_posted_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = manager(dir.path()).await;
+    let now = now_secs();
+    let open = holding(&opened, "Open", RECOVERY, &[0], now).await;
+    holding(&opened, "Days", RECOVERY + 1, &[432], now).await;
+    notify(&opened, true).await;
+    let titles = async |manager: &WalletManager, now: u64| {
+        let notices = handed(manager, true, now).await;
+        notices.into_iter().map(|n| n.title).collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&opened, now).await, ["Open", "Days"]);
+    assert!(titles(&opened, now + 60).await.is_empty(), "on its way");
+    assert_eq!(titles(&opened, now + 3_600).await, ["Open"]);
+    drop(opened);
+
+    let reopened = WalletManager::open(dir.path(), key()).unwrap();
+    let notices = handed(&reopened, true, now + 3_660).await;
+    assert_eq!(notices.len(), 1);
+    reopened
+        .timelock_posted_at(&open, &notices[0].opened, now + 3_660)
+        .await
+        .unwrap();
+    assert!(titles(&reopened, now + 2 * 3_600).await.is_empty());
+    drop(reopened);
+    let again = WalletManager::open(dir.path(), key()).unwrap();
+    assert!(titles(&again, now + 2 * 3_600).await.is_empty());
+}
+
+/// A coin that can wait is said beside those that press more, however
+/// many, and takes the place of none.
+#[tokio::test]
+async fn a_notice_that_can_wait_hides_none_that_presses() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let id = holding(&manager, "Two", RECOVERY, &[0, 432, 2_880], now).await;
+    notify(&manager, true).await;
+    let mut said = Vec::new();
+    for day in 0..3 {
+        let later = now + day * (DAY + 3_600);
+        find_record_mut(&mut manager.state.lock().await.payload, &id)
+            .unwrap()
+            .meta
+            .last_sync
+            .as_mut()
+            .unwrap()
+            .at = later;
+        for notice in handed(&manager, true, later).await {
+            manager
+                .timelock_posted_at(&id, &notice.opened, later)
+                .await
+                .unwrap();
+            said.push((notice.body, notice.behind));
+        }
+    }
+    assert_eq!(
+        said,
+        [
+            ("Recovery is open for 1 of 3 coins".to_owned(), 0),
+            (
+                "Recovery opens in about 3 days for 1 of 3 coins".to_owned(),
+                1
+            ),
+            (
+                "Recovery opens in about 20 days for 1 of 3 coins".to_owned(),
+                2
+            ),
+        ]
+    );
+}
+
+/// Past the notices a minute lets through, the wallets left unsaid are
+/// said at the next call.
+#[tokio::test]
+async fn what_the_budget_holds_back_is_said_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let budget = crate::live::notice::BUDGET;
+    for n in 0..budget + 2 {
+        holding(&manager, &format!("W{n}"), RECOVERY + n, &[432], now).await;
+    }
+    notify(&manager, true).await;
+    let first = handed(&manager, true, now).await;
+    // The last one let through only says that more is waiting.
+    assert_eq!(first.len() as u32, budget);
+    assert_eq!(first.last().unwrap().wallet_id, None);
+    let unsaid = {
+        let state = manager.state.lock().await;
+        let marked = |record: &&WalletRecord| record.timelocks.is_empty();
+        state.payload.wallets.iter().filter(marked).count()
+    };
+    assert_eq!(unsaid, 3);
+}
+
+/// An opening the budget held back was not handed over: it is, at the
+/// next chance, and those already posted are not.
+#[tokio::test]
+async fn an_opening_the_budget_holds_back_is_said_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = manager(dir.path()).await;
+    let now = now_secs();
+    let budget = crate::live::notice::BUDGET;
+    for n in 0..budget + 2 {
+        holding(&opened, &format!("W{n}"), RECOVERY + n, &[0], now).await;
+    }
+    notify(&opened, true).await;
+    assert_eq!(posted(&opened, true, now).await.len() as u32, budget);
+    drop(opened);
+    // A new run, for the budget to be whole again.
+    let reopened = WalletManager::open(dir.path(), key()).unwrap();
+    assert_eq!(posted(&reopened, true, now + 60).await.len(), 3);
+    assert!(posted(&reopened, true, now + 120).await.is_empty());
+}
+
 /// Where a transaction would name neither wallet nor amount, a timelock
 /// names neither wallet nor path.
 #[tokio::test]
@@ -326,6 +456,177 @@ async fn a_mute_is_kept_and_undone() {
         reopened.mute_timelock_alert("nope", true).await,
         Err(CoreError::WalletNotFound(_))
     ));
+}
+
+/// A renewal still out of a block silences a path that comes near, and
+/// not one that is open: whoever holds its keys can replace the renewal.
+/// The renewal falling through, the coin is said again.
+#[tokio::test]
+async fn a_pending_spend_silences_what_comes_near_and_not_what_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let near = holding(&manager, "Days", RECOVERY, &[432], now).await;
+    let open = holding(&manager, "Open", RECOVERY + 1, &[0, 20_000], now).await;
+    show(&manager).await;
+    notify(&manager, true).await;
+    assert_eq!(posted(&manager, true, now).await.len(), 2);
+
+    // Both wallets moved whole, by a transaction in the mempool each.
+    let mut renewals = Vec::new();
+    for id in [&near, &open] {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, id).unwrap();
+        let coins: Vec<_> = engine.list_unspent().map(|coin| coin.outpoint).collect();
+        let change = engine
+            .reveal_next_address(KeychainKind::Internal)
+            .script_pubkey()
+            .to_hex_string();
+        let tx = transaction(&coins, &[(change.as_str(), 49_000)]);
+        renewals.push((id, tx.compute_txid()));
+        engine.apply_unconfirmed_txs([(tx, now)]);
+    }
+    let alerts = manager.timelock_alerts_at(Network::Signet, now).await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].wallet_id, open);
+    assert_eq!(alerts[0].standing, TimelockStanding::Open);
+    // The coin that is far from open is gone, as it is from the wallet.
+    assert_eq!((alerts[0].coins, alerts[0].of), (1, 1));
+    // Said before the spend, it does not ring for it.
+    let later = now + DAY + 3_600;
+    assert!(posted(&manager, true, later).await.is_empty());
+
+    for (id, renewal) in renewals {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, id).unwrap();
+        engine.apply_evicted_txs([(renewal, now + 1)]);
+    }
+    assert_eq!(
+        posted(&manager, true, later).await,
+        words(&[("Days", "Recovery opens in about 2 days")])
+    );
+}
+
+/// A path that opens while the renewal waits is said open.
+#[tokio::test]
+async fn a_path_that_opens_under_a_pending_spend_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let id = holding(&manager, "Open", RECOVERY, &[0], now).await;
+    notify(&manager, true).await;
+    {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &id).unwrap();
+        let coin = engine.list_unspent().next().unwrap().outpoint;
+        let tx = transaction(&[coin], &[("51", 49_000)]);
+        engine.apply_unconfirmed_txs([(tx, now)]);
+    }
+    assert_eq!(
+        posted(&manager, true, now).await,
+        words(&[("Open", "Recovery is open")])
+    );
+}
+
+/// The path that was coming near when the renewal was sent opens at the
+/// next block, before the renewal is in one: it is said open.
+#[tokio::test]
+async fn a_path_near_when_its_coin_was_spent_is_said_once_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    let id = holding(&manager, "Close", RECOVERY, &[1], now).await;
+    notify(&manager, true).await;
+    assert_eq!(
+        posted(&manager, true, now).await,
+        words(&[("Close", "Recovery opens in about 10 minutes")])
+    );
+    {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &id).unwrap();
+        let coin = engine.list_unspent().next().unwrap().outpoint;
+        let tx = transaction(&[coin], &[("51", 49_000)]);
+        engine.apply_unconfirmed_txs([(tx, now)]);
+    }
+    assert!(posted(&manager, true, now + 60).await.is_empty());
+    {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &id).unwrap();
+        let block = BlockId {
+            height: TIP + 1,
+            hash: BlockHash::hash(&(TIP + 1).to_be_bytes()),
+        };
+        let update = bdk_wallet::Update {
+            chain: Some(engine.latest_checkpoint().push(block).unwrap()),
+            ..bdk_wallet::Update::default()
+        };
+        engine.apply_update(update).unwrap();
+    }
+    assert_eq!(
+        posted(&manager, true, now + 600).await,
+        words(&[("Close", "Recovery is open")])
+    );
+}
+
+/// Thirty hours after the last sync, the policy page and the alert give
+/// the same days, in the tone of a lock that is near, and the date the
+/// last sync gave. The blocks stay those of the tip the page names.
+#[tokio::test]
+async fn the_policy_page_counts_as_the_alert_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    show(&manager).await;
+    let now = now_secs();
+    let synced = now - 30 * 3_600;
+    // 30 days and 16 hours left at the last sync.
+    let left: u32 = 4_416;
+    let id = holding(&manager, "Weeks", RECOVERY, &[left], synced).await;
+
+    let alerts = manager.timelock_alerts_at(Network::Signet, now).await;
+    let TimelockStanding::Closing { until: said } = alerts[0].standing else {
+        panic!("said open");
+    };
+    assert_eq!(said.remaining_seconds, Some(u64::from(left - 180) * 600));
+
+    let page = manager.policy_at(&id, now).await.unwrap();
+    assert_eq!(page.branches[1].tone, BranchTone::Pending);
+    let CoinState::Locked { until: shown } = page.branches[1].coins[0].state else {
+        panic!("not locked");
+    };
+    assert_eq!(shown, said);
+    assert_eq!(shown.remaining_blocks, Some(left));
+    assert_eq!(shown.unlocks_at_unix, Some(synced + u64::from(left) * 600));
+
+    // Not opened for weeks, the alert has stopped at two days, and the
+    // page still gives the days that are left.
+    let page = manager.policy_at(&id, synced + 20 * DAY).await.unwrap();
+    let CoinState::Locked { until: shown } = page.branches[1].coins[0].state else {
+        panic!("not locked");
+    };
+    assert_eq!(
+        shown.remaining_seconds,
+        Some(u64::from(left) * 600 - 20 * DAY)
+    );
+    assert_eq!(shown.unlocks_at_unix, Some(synced + u64::from(left) * 600));
+}
+
+/// Days after the last sync, two coins are both down to the block that is
+/// always left. The one that needed fewer is still the next to open,
+/// whichever is listed first.
+#[tokio::test]
+async fn the_next_coin_is_the_one_with_fewer_blocks_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    for (n, left) in [[1, 3], [3, 1]].iter().enumerate() {
+        let recovery = RECOVERY + n as u32;
+        let id = holding(&manager, "Two", recovery, left, now - DAY).await;
+        let page = manager.policy_at(&id, now).await.unwrap();
+        let LockState::PerCoin { next, .. } = page.branches[1].timelocks[0].state else {
+            panic!("not counted by coin");
+        };
+        assert_eq!(next.unwrap().remaining_blocks, Some(1), "{left:?}");
+    }
 }
 
 /// The policy page tones a path by the same threshold as the alerts, the
@@ -407,8 +708,12 @@ async fn the_alerts_travel_in_a_backup() {
 
     let target_dir = tempfile::tempdir().unwrap();
     let target = manager(target_dir.path()).await;
-    let preview = target.preview_backup(&backup, BACKUP_PASSWORD).await;
-    assert_eq!(preview.unwrap().timelock_alerts, Some(chosen.clone()));
+    let preview = target
+        .preview_backup(&backup, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(preview.timelock_alerts, Some(chosen.clone()));
+    assert_eq!(preview.wallets[0].timelock_alerts, Some(own));
     let restore = async |apply_settings: bool| {
         target
             .import_backup(
@@ -441,9 +746,28 @@ async fn the_alerts_travel_in_a_backup() {
     assert_eq!(target.list_wallets(None).await[0].timelock_alerts, changed);
     assert!(!target.preferences().await.notify_timelocks);
 
-    // Without the settings, only the wallet's own go along.
+    // Without the settings, only the wallet's own go along. A restore
+    // leaves the wallet watched here as it is, and says nothing of them;
+    // a device that does not watch it is told.
     let bare = export(false).await;
     let preview = target.preview_backup(&bare, BACKUP_PASSWORD).await.unwrap();
     assert!(!preview.has_settings);
     assert_eq!(preview.timelock_alerts, None);
+    assert_eq!(preview.wallets[0].timelock_alerts, None);
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = manager(other_dir.path()).await;
+    let preview = other.preview_backup(&bare, BACKUP_PASSWORD).await.unwrap();
+    assert_eq!(preview.wallets[0].timelock_alerts, Some(own));
+
+    // One that follows the settings has nothing to say.
+    source
+        .set_wallet_timelock_alerts(&id, WalletTimelockAlerts::default())
+        .await
+        .unwrap();
+    let following = export(false).await;
+    let preview = other
+        .preview_backup(&following, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(preview.wallets[0].timelock_alerts, None);
 }

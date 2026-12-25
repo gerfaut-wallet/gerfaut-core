@@ -313,6 +313,11 @@ impl WalletManager {
     /// said it already held it and handed it over. A transaction the
     /// network took is kept among the [`Self::recent_broadcasts`].
     ///
+    /// A failure says how far the transaction went: refused, never handed
+    /// to anyone, or handed over with no verdict in return, in which case
+    /// it may be on the network ([`CoreError::BroadcastUnanswered`]), what
+    /// another server says of it and what fails afterwards aside.
+    ///
     /// Settings that change the way to the servers meanwhile are followed
     /// from the next server on. The one it is being handed to is waited
     /// for: it may have the transaction already, and what it answers is
@@ -329,12 +334,20 @@ impl WalletManager {
                 detail: "the transaction is not fully signed".to_owned(),
             });
         }
+        let mut turns: Vec<Turn> = Vec::new();
         'way: loop {
+            // The servers of the way left behind have nothing to say any
+            // more, except those that may have the transaction.
+            turns.retain(|turn| turn.end == TurnEnd::NoVerdict);
             let route = self.current_route(network).await;
-            let (endpoints, proxy) = self
+            let setup = self
                 .on_current_route(network, || self.broadcast_setup(network))
-                .await?;
-            let mut refusals: Vec<(String, String)> = Vec::new();
+                .await;
+            let (endpoints, proxy) = match setup {
+                Ok(setup) => setup,
+                Err(_) if !turns.is_empty() => return Err(broadcast_failure(&turns)),
+                Err(error) => return Err(error),
+            };
             let mut failures: Vec<(&chain::Endpoint, Failure)> = Vec::new();
             for endpoint in &endpoints {
                 match chain::broadcast(endpoint, &decoded.tx, proxy.as_deref()).await {
@@ -348,20 +361,21 @@ impl WalletManager {
                         self.remember_broadcast(network, &decoded.tx, &report).await;
                         return Ok(report);
                     }
-                    Err(Failure::Transport(detail)) => {
+                    Err(failure) => {
+                        let turn = Turn::of(endpoint, &failure);
+                        let refused = turn.end == TurnEnd::Refused;
+                        turns.push(turn);
+                        if refused {
+                            break;
+                        }
                         if self.current_route(network).await != route {
                             continue 'way;
                         }
-                        refusals.push((endpoint.label(), detail.to_string()));
-                        failures.push((endpoint, Failure::Transport(detail)));
-                    }
-                    Err(Failure::Refused(detail)) => {
-                        refusals.push((endpoint.label(), detail));
-                        break;
+                        failures.push((endpoint, failure));
                     }
                 }
             }
-            return Err(broadcast_failure(refusals));
+            return Err(broadcast_failure(&turns));
         }
     }
 
@@ -407,9 +421,7 @@ impl WalletManager {
     fn note_send(&self, answered: &chain::Endpoint, failed: &[(&chain::Endpoint, Failure)]) {
         let down: Vec<&chain::Endpoint> = failed
             .iter()
-            .filter(
-                |(_, failure)| matches!(failure, Failure::Transport(fault) if fault.is_outage()),
-            )
+            .filter(|(_, failure)| failure.fault().is_some_and(chain::Fault::is_outage))
             .map(|(endpoint, _)| *endpoint)
             .collect();
         self.answered_after(answered, &down);
@@ -636,32 +648,79 @@ fn backed(facts: &mut InputFacts, txout: TxOut) {
     facts.prevout = Some(txout);
 }
 
-/// Every node said the same thing: say it once, with the first host.
-/// Different answers are listed, each with its host.
-fn broadcast_failure(refusals: Vec<(String, String)>) -> CoreError {
-    let Some((first_host, first_detail)) = refusals.first().cloned() else {
-        return CoreError::Broadcast {
-            backend: "backend".to_owned(),
-            detail: "no backend available".to_owned(),
+/// How the turn of one server that did not take a transaction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnEnd {
+    /// It never got the transaction.
+    NotHanded,
+    /// It got it, or may have, and gave no verdict.
+    NoVerdict,
+    /// Its node refused it.
+    Refused,
+}
+
+/// The turn of one server that did not take a transaction, and what it
+/// said, or what went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Turn {
+    host: String,
+    detail: String,
+    end: TurnEnd,
+}
+
+impl Turn {
+    fn of(endpoint: &chain::Endpoint, failure: &Failure) -> Self {
+        let (end, detail) = match failure {
+            Failure::Transport(fault) => (TurnEnd::NotHanded, fault.to_string()),
+            Failure::Unanswered(fault) => (TurnEnd::NoVerdict, fault.to_string()),
+            Failure::Refused(words) => (TurnEnd::Refused, words.clone()),
         };
-    };
-    if refusals.iter().all(|(_, detail)| *detail == first_detail) {
-        return CoreError::Broadcast {
-            backend: first_host,
-            detail: first_detail,
-        };
+        Turn {
+            host: endpoint.label(),
+            detail,
+            end,
+        }
     }
-    CoreError::Broadcast {
-        backend: refusals
-            .iter()
-            .map(|(host, _)| host.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-        detail: refusals
-            .iter()
-            .map(|(host, detail)| format!("{host}: {}", one_part(detail)))
-            .collect::<Vec<_>>()
-            .join("; "),
+}
+
+/// Why no server took a transaction. One that may have it outweighs one
+/// that refused it: what a node turns down, another may have passed on.
+/// Every server said the same thing: say it once, with one host.
+/// Different answers are listed, each with its host; without a verdict,
+/// the servers named are those that may have the transaction.
+fn broadcast_failure(turns: &[Turn]) -> CoreError {
+    let ended = |end: TurnEnd| turns.iter().any(|turn| turn.end == end);
+    let unanswered = ended(TurnEnd::NoVerdict);
+    let (backend, detail) = match turns {
+        [] => ("backend".to_owned(), "no backend available".to_owned()),
+        [first, others @ ..] if others.iter().all(|turn| turn.detail == first.detail) => {
+            let named = turns
+                .iter()
+                .find(|turn| !unanswered || turn.end == TurnEnd::NoVerdict)
+                .unwrap_or(first);
+            (named.host.clone(), first.detail.clone())
+        }
+        _ => {
+            let mut hosts: Vec<&str> = Vec::new();
+            for turn in turns {
+                let named = !unanswered || turn.end == TurnEnd::NoVerdict;
+                if named && !hosts.contains(&turn.host.as_str()) {
+                    hosts.push(&turn.host);
+                }
+            }
+            let details: Vec<String> = turns
+                .iter()
+                .map(|turn| format!("{}: {}", turn.host, one_part(&turn.detail)))
+                .collect();
+            (hosts.join(", "), details.join("; "))
+        }
+    };
+    if unanswered {
+        CoreError::BroadcastUnanswered { backend, detail }
+    } else if ended(TurnEnd::Refused) {
+        CoreError::Broadcast { backend, detail }
+    } else {
+        CoreError::BroadcastUnsent { backend, detail }
     }
 }
 

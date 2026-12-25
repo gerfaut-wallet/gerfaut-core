@@ -71,12 +71,39 @@ pub struct PolicyInput<'a> {
     /// Height locks are then of unknown distance, rather than measured
     /// from a tip of zero.
     pub tip_height: Option<u32>,
-    /// Wall clock, unix seconds.
-    pub now_unix: u64,
+    /// The time the locks are read at.
+    pub moment: Moment,
     /// Under this many seconds left, a branch reads as close rather than
     /// far off; at them exactly, not yet. The threshold the person set
     /// for the wallet: see [`crate::timelock::Threshold`].
     pub close_seconds: u64,
+}
+
+/// The time a policy is read at, all in unix seconds. The chain is
+/// known as of a last block, which may be hours or days behind the
+/// clock: what is left of a lock runs down with the clock, and only what
+/// that block says opens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    /// What the time left is counted from.
+    pub now: u64,
+    /// The time the chain is known to have reached: a date, or a wait in
+    /// seconds, is over once this is past it.
+    pub reached: u64,
+    /// When the tip was the chain's: blocks are counted as mined since,
+    /// one every ten minutes.
+    pub tip_at: u64,
+}
+
+impl Moment {
+    /// The clock alone, the chain taken as up to date with it.
+    pub fn at(now: u64) -> Self {
+        Moment {
+            now,
+            reached: now,
+            tip_at: now,
+        }
+    }
 }
 
 /// One unspent output, reduced to what a timelock needs to know.
@@ -111,12 +138,14 @@ pub enum PolicyKind {
     Address,
 }
 
-/// What the time-based figures of a snapshot were measured against.
+/// What the time-based figures of a snapshot were measured against. A
+/// lock they bring to its end is only open once a block says so too: see
+/// [`Moment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeBasis {
-    /// The device clock. The chain's median time trails it by up to a
-    /// couple of hours, so a time lock reads as open a little before
+    /// The device clock. The chain's median time trails its last block
+    /// by an hour or so, so a time lock reads as open a little before
     /// the chain agrees.
     WallClock,
 }
@@ -209,8 +238,9 @@ pub enum TimelockRef {
     Relative { lock: RelativeLock },
 }
 
-/// What still separates a lock from opening. Block figures come with
-/// their ten-minute estimate; a time figure has no block count. All
+/// What still separates a lock from opening. Block figures are counted
+/// from the tip, and come with their ten-minute estimate, less the time
+/// gone by since that tip; a time figure has no block count. All
 /// three are `None` when the distance cannot be measured, the wallet
 /// never having synced: locked, for an unknown time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,7 +479,7 @@ pub fn analyze(input: PolicyInput<'_>) -> CoreResult<PolicySnapshot> {
     let book = KeyBook::collect(&policy);
     let clock = Clock {
         tip: input.tip_height,
-        now: input.now_unix,
+        moment: input.moment,
         close: input.close_seconds,
     };
     let drafts = disjuncts(&policy)
@@ -493,7 +523,7 @@ pub fn analyze(input: PolicyInput<'_>) -> CoreResult<PolicySnapshot> {
         keys: book.keys,
         branches,
         tip_height: input.tip_height,
-        computed_at: input.now_unix,
+        computed_at: input.moment.now,
         time_basis: TimeBasis::WallClock,
         coins: input.coins.len() as u32,
     })
@@ -932,10 +962,10 @@ fn render(policy: &Semantic, book: &KeyBook) -> String {
 // --- timelocks -----------------------------------------------------------
 
 /// The chain as the analysis sees it: the tip, `None` before the first
-/// sync, the wall clock, and how many seconds left are near.
+/// sync, the time it is read at, and how many seconds left are near.
 struct Clock {
     tip: Option<u32>,
-    now: u64,
+    moment: Moment,
     close: u64,
 }
 
@@ -963,7 +993,7 @@ impl Lock {
             Lock::Absolute(AbsoluteLock::Height { height }) => {
                 u64::from(height.saturating_sub(clock.tip.unwrap_or(0))) * BLOCK_SECONDS
             }
-            Lock::Absolute(AbsoluteLock::Time { unix }) => unix.saturating_sub(clock.now),
+            Lock::Absolute(AbsoluteLock::Time { unix }) => unix.saturating_sub(clock.moment.now),
             Lock::Relative(RelativeLock::Blocks { blocks }) => u64::from(blocks) * BLOCK_SECONDS,
             Lock::Relative(RelativeLock::Seconds { seconds }) => seconds,
         }
@@ -971,19 +1001,26 @@ impl Lock {
 }
 
 impl Remaining {
-    fn blocks(blocks: u32, now: u64) -> Remaining {
-        let seconds = u64::from(blocks) * BLOCK_SECONDS;
+    /// So many blocks past the tip. The count is the chain's, as of that
+    /// tip; the time left is less by the blocks mined since. No block was
+    /// seen to open the lock: one is always left.
+    fn blocks(blocks: u32, moment: &Moment) -> Remaining {
+        let mined = moment.now.saturating_sub(moment.tip_at) / BLOCK_SECONDS;
+        let seconds = u64::from(blocks).saturating_sub(mined).max(1) * BLOCK_SECONDS;
         Remaining {
             remaining_blocks: Some(blocks),
             remaining_seconds: Some(seconds),
-            unlocks_at_unix: Some(now.saturating_add(seconds)),
+            unlocks_at_unix: Some(moment.now.saturating_add(seconds)),
         }
     }
 
-    fn seconds(seconds: u64, unlocks_at: u64) -> Remaining {
+    /// So many seconds past the time the chain has reached, less those
+    /// gone by since. It was not seen past them: one is always left.
+    fn seconds(seconds: u64, unlocks_at: u64, moment: &Moment) -> Remaining {
+        let since = moment.now.saturating_sub(moment.reached);
         Remaining {
             remaining_blocks: None,
-            remaining_seconds: Some(seconds),
+            remaining_seconds: Some(seconds.saturating_sub(since).max(1)),
             unlocks_at_unix: Some(unlocks_at),
         }
     }
@@ -998,10 +1035,12 @@ impl Remaining {
     }
 
     /// Known figures rank by their seconds, an unknown one after them.
-    fn rank(&self) -> (u8, u64) {
+    /// Long after the last sync, several locks can be down to the one
+    /// block that is always left: the blocks past the tip tell them apart.
+    fn rank(&self) -> (u8, u64, u32) {
         match self.remaining_seconds {
-            Some(seconds) => (0, seconds),
-            None => (1, 0),
+            Some(seconds) => (0, seconds, self.remaining_blocks.unwrap_or(0)),
+            None => (1, 0, 0),
         }
     }
 
@@ -1031,15 +1070,19 @@ impl AbsoluteLock {
                 if tip >= height {
                     return None;
                 }
-                Some(Remaining::blocks(height - tip, clock.now))
+                Some(Remaining::blocks(height - tip, &clock.moment))
             }
             AbsoluteLock::Time { unix } => {
-                // Judged against the wall clock; the chain's median
-                // time lags it by up to a couple of hours.
-                if clock.now >= unix {
+                // Judged against the last block; the chain's median
+                // time lags it by an hour or so.
+                if clock.moment.reached >= unix {
                     return None;
                 }
-                Some(Remaining::seconds(unix - clock.now, unix))
+                Some(Remaining::seconds(
+                    unix - clock.moment.reached,
+                    unix,
+                    &clock.moment,
+                ))
             }
         }
     }
@@ -1070,7 +1113,7 @@ impl RelativeLock {
                     CoinState::Unlocked
                 } else {
                     CoinState::Locked {
-                        until: Remaining::blocks(blocks - waited, clock.now),
+                        until: Remaining::blocks(blocks - waited, &clock.moment),
                     }
                 }
             }
@@ -1078,14 +1121,18 @@ impl RelativeLock {
                 let Some(since) = coin.timestamp else {
                     return CoinState::Waiting;
                 };
-                let waited = clock.now.saturating_sub(since);
+                let waited = clock.moment.reached.saturating_sub(since);
                 if waited >= seconds {
                     CoinState::Unlocked
                 } else {
                     // `since` is a server's block time: a date no block
                     // has yet unlocks at the end of time, not in 1970.
                     CoinState::Locked {
-                        until: Remaining::seconds(seconds - waited, since.saturating_add(seconds)),
+                        until: Remaining::seconds(
+                            seconds - waited,
+                            since.saturating_add(seconds),
+                            &clock.moment,
+                        ),
                     }
                 }
             }
@@ -1173,16 +1220,16 @@ enum Estimate {
 }
 
 impl Estimate {
-    fn rank(self) -> (u8, u64) {
+    fn rank(self) -> (u8, u64, u32) {
         match self {
-            Estimate::Open => (0, 0),
+            Estimate::Open => (0, 0, 0),
             Estimate::Later(remaining) => {
-                let (unknown, seconds) = remaining.rank();
-                (1 + unknown, seconds)
+                let (unknown, seconds, blocks) = remaining.rank();
+                (1 + unknown, seconds, blocks)
             }
-            Estimate::Waiting => (3, 0),
-            Estimate::NoCoins => (4, 0),
-            Estimate::Never => (5, 0),
+            Estimate::Waiting => (3, 0, 0),
+            Estimate::NoCoins => (4, 0, 0),
+            Estimate::Never => (5, 0, 0),
         }
     }
 }
@@ -1875,7 +1922,7 @@ mod tests {
             script,
             coins,
             tip_height: Some(TIP),
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         })
         .expect("policy")
@@ -2134,7 +2181,7 @@ mod tests {
 
     fn locked(blocks: u32) -> CoinState {
         CoinState::Locked {
-            until: Remaining::blocks(blocks, NOW),
+            until: Remaining::blocks(blocks, &Moment::at(NOW)),
         }
     }
 
@@ -2176,7 +2223,7 @@ mod tests {
                 unlocked: 2,
                 waiting: 1,
                 locked: 2,
-                next: Some(Remaining::blocks(559, NOW)),
+                next: Some(Remaining::blocks(559, &Moment::at(NOW))),
             }
         );
     }
@@ -2244,7 +2291,7 @@ mod tests {
         assert_eq!(
             recovery.state,
             BranchState::Locked {
-                until: Remaining::blocks(1_432, NOW)
+                until: Remaining::blocks(1_432, &Moment::at(NOW))
             }
         );
         assert_eq!(
@@ -2263,7 +2310,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: vec![coin("aa:0", Some(790_000), None)],
             tip_height: None,
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         })
         .expect("policy");
@@ -2424,7 +2471,7 @@ mod tests {
             unlocked: 1,
             waiting: 1,
             locked: 1,
-            next: Some(Remaining::blocks(left, NOW)),
+            next: Some(Remaining::blocks(left, &Moment::at(NOW))),
         };
         let states: Vec<(&str, &BranchState)> = snapshot
             .branches
@@ -2485,7 +2532,7 @@ mod tests {
         assert_eq!(
             snapshot.branches[1].state,
             BranchState::Locked {
-                until: Remaining::blocks(1_432, NOW)
+                until: Remaining::blocks(1_432, &Moment::at(NOW))
             }
         );
     }
@@ -2518,7 +2565,7 @@ mod tests {
                     unlocked: 0,
                     waiting: 0,
                     locked: 1,
-                    next: Some(Remaining::blocks(left, NOW)),
+                    next: Some(Remaining::blocks(left, &Moment::at(NOW))),
                 }
             );
             recovery.tone
@@ -2595,7 +2642,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: Vec::new(),
             tip_height: None,
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         })
         .unwrap();
@@ -2611,7 +2658,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: vec![old()],
             tip_height: None,
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         })
         .unwrap();
@@ -2626,7 +2673,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: Vec::new(),
             tip_height: Some(899_999),
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         })
         .unwrap();
@@ -2683,7 +2730,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: Vec::new(),
             tip_height: Some(900_000),
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         })
         .unwrap();
@@ -2720,7 +2767,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: Vec::new(),
             tip_height: Some(TIP),
-            now_unix: unix,
+            moment: Moment::at(unix),
             close_seconds: CLOSE,
         })
         .unwrap();
@@ -2885,7 +2932,7 @@ mod tests {
             script: ScriptKind::Taproot,
             coins: Vec::new(),
             tip_height: Some(TIP),
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         });
         assert!(
@@ -2911,7 +2958,7 @@ mod tests {
                 script: ScriptKind::WitnessScript,
                 coins: Vec::new(),
                 tip_height: Some(TIP),
-                now_unix: NOW,
+                moment: Moment::at(NOW),
                 close_seconds: CLOSE,
             })
             .unwrap_err()
@@ -3085,7 +3132,7 @@ mod tests {
                 unlocked: 0,
                 waiting: 0,
                 locked: 1,
-                next: Some(Remaining::blocks(99, NOW)),
+                next: Some(Remaining::blocks(99, &Moment::at(NOW))),
             }
         );
     }
@@ -3117,7 +3164,7 @@ mod tests {
         );
         assert_eq!(branch.role, BranchRole::Primary, "the only way to spend");
         assert!(!branch.spendable_now);
-        let next = Remaining::blocks(49, NOW);
+        let next = Remaining::blocks(49, &Moment::at(NOW));
         assert_eq!(
             branch.state,
             BranchState::PerCoin {
@@ -3133,7 +3180,7 @@ mod tests {
         assert_eq!(
             branch.timelocks[0].state,
             LockState::Locked {
-                until: Remaining::blocks(100_000, NOW)
+                until: Remaining::blocks(100_000, &Moment::at(NOW))
             }
         );
         assert_eq!(
@@ -3157,7 +3204,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: vec![coin("cc:0", Some(899_999), Some(NOW - 600))],
             tip_height: Some(900_000),
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         })
         .unwrap();
@@ -3197,7 +3244,7 @@ mod tests {
                 unlocked: 1,
                 waiting: 0,
                 locked: 1,
-                next: Some(Remaining::blocks(79, NOW)),
+                next: Some(Remaining::blocks(79, &Moment::at(NOW))),
             }
         );
         assert!(
@@ -3294,7 +3341,7 @@ mod tests {
             script: ScriptKind::WitnessScript,
             coins: Vec::new(),
             tip_height: Some(TIP),
-            now_unix: NOW,
+            moment: Moment::at(NOW),
             close_seconds: CLOSE,
         });
         assert!(matches!(
@@ -3314,7 +3361,7 @@ mod tests {
                 script: ScriptKind::WitnessScript,
                 coins: Vec::new(),
                 tip_height: Some(TIP),
-                now_unix: NOW,
+                moment: Moment::at(NOW),
                 close_seconds: CLOSE,
             })
             .is_err()
@@ -3356,7 +3403,7 @@ mod tests {
                 script: ScriptKind::WitnessScript,
                 coins,
                 tip_height: None,
-                now_unix: NOW,
+                moment: Moment::at(NOW),
                 close_seconds: CLOSE,
             })
             .unwrap()
@@ -3399,7 +3446,7 @@ mod tests {
         assert_eq!(
             snapshot.branches[0].state,
             BranchState::Locked {
-                until: Remaining::seconds(unix - NOW, unix)
+                until: Remaining::seconds(unix - NOW, unix, &Moment::at(NOW))
             }
         );
 

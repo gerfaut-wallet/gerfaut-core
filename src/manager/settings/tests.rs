@@ -870,7 +870,8 @@ async fn a_reading_under_way_leaves_the_clear_when_tor_is_asked_for() {
 /// server in the clear. That server may have it already: its answer is
 /// waited for, and the transaction it took is said sent and kept. A
 /// server that fails is followed by the servers of the new way, never by
-/// one of the old.
+/// one of the old, and when it hangs up with the transaction in hand, no
+/// failure of the new way hides that it may have left.
 #[tokio::test]
 async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -878,7 +879,14 @@ async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
     let tx = signed_by_nobody();
     let txid = tx.compute_txid().to_string();
     let hex = bdk_wallet::bitcoin::consensus::encode::serialize_hex(&tx);
-    for answers in [true, false] {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Server {
+        Takes,
+        HangsUpBefore,
+        HangsUpWithIt,
+    }
+    use Server::*;
+    for server in [Takes, HangsUpBefore, HangsUpWithIt] {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path()).await;
         manager
@@ -906,13 +914,16 @@ async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
         tokio::time::sleep(short).await;
         assert!(!sending.is_finished(), "dropped halfway");
 
-        if answers {
+        if server == HangsUpBefore {
+            drop(socket);
+        } else {
             let txid = txid.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(socket).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
                     let result = match asked["method"].as_str().unwrap() {
+                        "blockchain.transaction.broadcast" if server == HangsUpWithIt => return,
                         "blockchain.transaction.broadcast" => {
                             serde_json::json!(txid)
                         }
@@ -925,21 +936,29 @@ async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
                     lines.get_mut().write_all(line.as_bytes()).await.unwrap();
                 }
             });
-        } else {
-            drop(socket);
         }
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), sending)
             .await
             .expect("the broadcast ends")
             .unwrap();
         let kept = manager.recent_broadcasts(Network::Signet).await;
-        if answers {
-            assert_eq!(kept.len(), 1);
-            assert_eq!(ended.unwrap().txid, kept[0].txid);
-        } else {
+        match server {
+            Takes => {
+                assert_eq!(kept.len(), 1);
+                assert_eq!(ended.unwrap().txid, kept[0].txid);
+            }
             // No Tor answers here.
-            assert!(matches!(ended, Err(CoreError::Tor(_))), "{ended:?}");
-            assert!(kept.is_empty());
+            HangsUpBefore => {
+                assert!(matches!(ended, Err(CoreError::Tor(_))), "{ended:?}");
+                assert!(kept.is_empty());
+            }
+            HangsUpWithIt => {
+                assert!(
+                    matches!(ended, Err(CoreError::BroadcastUnanswered { .. })),
+                    "{ended:?}"
+                );
+                assert!(kept.is_empty());
+            }
         }
         assert!(
             tokio::time::timeout(short, silent.accept()).await.is_err(),

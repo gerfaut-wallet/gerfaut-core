@@ -220,6 +220,179 @@ fn a_round_that_reaches_nothing_held_keeps_its_own_cursor() {
     assert!(fresh.truncated);
 }
 
+/// What a sync keeps of the older transactions held when a proof left one
+/// of them unsure: those before it, and the history goes on from there.
+/// The cursor held, further down, would leave it out for good.
+#[test]
+fn an_older_transaction_left_unproven_is_read_again() {
+    let tx = |txid: &str, height: Option<u32>| AddressTx {
+        txid: txid.to_owned(),
+        net_sats: 0,
+        fee_sats: None,
+        height,
+        timestamp: None,
+        vsize: 100,
+        inputs: vec![],
+        outputs: vec![],
+        extras: None,
+    };
+    let after_a_sync = |held: Vec<AddressTx>, cursor: Option<&str>| {
+        let previous = AddressWatchState {
+            txs: held,
+            history_cursor: None,
+            ..Default::default()
+        };
+        let mut fresh = AddressWatchState {
+            txs: vec![tx("new", None), tx("aa", Some(900)), tx("bb", Some(500))],
+            history_cursor: cursor.map(str::to_owned),
+            truncated: cursor.is_some(),
+            ..Default::default()
+        };
+        keep_older_history(&mut fresh, &previous);
+        assert_eq!(fresh.truncated, fresh.history_cursor.is_some());
+        let ids: Vec<String> = fresh.txs.into_iter().map(|tx| tx.txid).collect();
+        (ids.join(" "), fresh.history_cursor)
+    };
+    let stops_at = |ids: &str, cursor: &str| (ids.to_owned(), Some(cursor.to_owned()));
+    let whole = |ids: &str| (ids.to_owned(), None);
+    let held = |unproven: &[&str]| {
+        [("aa", 900), ("bb", 500), ("cc", 500), ("dd", 100)]
+            .map(|(txid, height)| tx(txid, (!unproven.contains(&txid)).then_some(height)))
+            .to_vec()
+    };
+    assert_eq!(
+        after_a_sync(held(&["dd"]), Some("bb")),
+        stops_at("new aa bb cc", "cc")
+    );
+    assert_eq!(
+        after_a_sync(held(&["cc"]), Some("bb")),
+        stops_at("new aa bb", "bb")
+    );
+    // The one the round stops at, proven since: the rest of its block is
+    // still past the round.
+    assert_eq!(
+        after_a_sync(held(&["bb"]), Some("bb")),
+        whole("new aa bb cc dd")
+    );
+    // One that waited for a block, and is gone, stops nothing.
+    let mut replaced = held(&[]);
+    replaced.insert(0, tx("gone", None));
+    assert_eq!(after_a_sync(replaced, Some("bb")), whole("new aa bb cc dd"));
+    // Nor does one the server no longer lists, its history read whole.
+    assert_eq!(after_a_sync(held(&["dd"]), None), whole("new aa bb"));
+}
+
+/// An older round holds a transaction the server could not prove that
+/// time. The sync after it stops the list above it and says so, "load
+/// older" reads it again, once each time it is asked, and it takes its
+/// height once proven. What the address holds never moves.
+#[tokio::test]
+async fn an_unproven_transaction_of_an_older_round_is_not_lost() {
+    use crate::chain::electrum::address::state_in_rounds_of;
+    use crate::testkit::{ADDRESS, ADDRESS_SCRIPT};
+    use crate::wallet::snapshot::TxStatus;
+    let server = crate::testkit::FakeElectrum::start().await;
+    let paid = paid_in_blocks(&server, 4);
+    lists(&server, &paid, 4);
+    let coins: Vec<(Txid, u32, i64, u64)> = paid
+        .iter()
+        .zip(1..)
+        .map(|(txid, height)| (*txid, 0, height, 1_000))
+        .collect();
+    server.set_unspent(ADDRESS_SCRIPT, &coins);
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    manager
+        .set_backend(Network::Signet, server.backend())
+        .await
+        .unwrap();
+    let parsed = parse_input(ADDRESS).unwrap();
+    let wallet = manager
+        .add_wallet("Watch", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    // A sync, its rounds two transactions long.
+    let sync = async || {
+        let mut state = manager.state.lock().await;
+        let record = find_record(&state.payload, &wallet.id).unwrap().clone();
+        let held = record.address_state.unwrap_or_default().txs;
+        let (config, certs) = state.chain_setup(Network::Signet);
+        let endpoint = chain::endpoints(&config, Network::Signet, &certs)
+            .unwrap()
+            .remove(0);
+        let Endpoint::Electrum(target) = &endpoint else {
+            panic!("an Electrum server");
+        };
+        let watch = state_in_rounds_of(
+            target,
+            ADDRESS,
+            Network::Signet,
+            None,
+            2,
+            &held,
+            None,
+            &Spare::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        apply_address_state(
+            &mut state,
+            &record.meta,
+            watch,
+            &endpoint,
+            Instant::now(),
+            true,
+        )
+        .unwrap();
+    };
+    // The ids listed, whether older ones are said to remain, and the
+    // status of `paid[1]`.
+    let shown = async || {
+        let snapshot = manager.wallet_snapshot(&wallet.id).await.unwrap();
+        assert_eq!(snapshot.balance.total, 4_000);
+        let status = snapshot
+            .txs
+            .iter()
+            .find(|tx| tx.txid == paid[1].to_string())
+            .map(|tx| tx.status);
+        let ids: Vec<String> = snapshot.txs.into_iter().map(|tx| tx.txid).collect();
+        (ids, snapshot.truncated, status)
+    };
+    let newest_first: Vec<String> = paid.iter().rev().map(Txid::to_string).collect();
+    sync().await;
+
+    server
+        .state
+        .lock()
+        .unwrap()
+        .refused_branches
+        .insert(paid[1]);
+    for _ in 0..2 {
+        let asked = server.histories_of(ADDRESS_SCRIPT);
+        assert_eq!(manager.load_more_history(&wallet.id).await.unwrap(), 2);
+        assert_eq!(server.histories_of(ADDRESS_SCRIPT), asked + 1);
+        let (ids, truncated, status) = shown().await;
+        assert_eq!((ids.len(), truncated), (4, false));
+        assert!(ids.contains(&paid[1].to_string()));
+        assert_eq!(status, Some(TxStatus::Pending));
+        sync().await;
+        assert_eq!(shown().await, (newest_first[..2].to_vec(), true, None));
+    }
+
+    server.state.lock().unwrap().refused_branches.clear();
+    assert_eq!(manager.load_more_history(&wallet.id).await.unwrap(), 2);
+    for _ in 0..2 {
+        let (ids, truncated, status) = shown().await;
+        assert_eq!((ids, truncated), (newest_first.clone(), false));
+        assert!(
+            matches!(status, Some(TxStatus::Confirmed { height: 2, .. })),
+            "{status:?}"
+        );
+        sync().await;
+    }
+}
+
 /// `count` payments to the watched address of the tests, each alone in
 /// its block from height 1 on, given to `server`: their ids, oldest first.
 fn paid_in_blocks(server: &crate::testkit::FakeElectrum, count: u32) -> Vec<Txid> {
@@ -743,7 +916,10 @@ async fn a_sync_keeps_the_time_of_the_tip() {
         manager.sync_wallet(&id).await.unwrap();
         let mut state = manager.state.lock().await;
         let record = find_record_mut(&mut state.payload, &id).unwrap();
-        assert_eq!(record.timelocks.policy_time(u64::MAX, u64::MAX), block_time);
+        assert_eq!(
+            record.timelocks.moment(u64::MAX, u64::MAX).reached,
+            block_time
+        );
     }
 }
 

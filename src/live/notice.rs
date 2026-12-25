@@ -125,6 +125,10 @@ impl NoticeId {
     }
 }
 
+fn is_zero(count: &u8) -> bool {
+    *count == 0
+}
+
 /// The txid a transaction's payment was first announced under.
 fn payment(tx: &LiveTx) -> &str {
     tx.replaces.as_deref().unwrap_or(&tx.txid)
@@ -143,6 +147,17 @@ pub struct Notice {
     /// The wallet it is about, a line that counts the rest of a sync
     /// included; `None` for the line that says more is waiting.
     pub wallet_id: Option<String>,
+    /// On a notice that a path opened, what the host hands back to
+    /// [`crate::WalletManager::timelock_posted`] once it has posted it;
+    /// it is said again otherwise. Empty on every other notice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened: Vec<String>,
+    /// On a timelock notice, how many others of the wallet, said before,
+    /// press as much or more, three at most. It goes beside them, in the
+    /// place of the last one posted behind as many. Zero on every other
+    /// notice.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub behind: u8,
 }
 
 /// What one sync of one wallet has to announce: the first few
@@ -335,6 +350,8 @@ pub fn compose(wallet_id: &str, held: &Held, context: &Context) -> Vec<Notice> {
         kind,
         id,
         wallet_id: Some(wallet_id.to_owned()),
+        opened: Vec::new(),
+        behind: 0,
     };
     let mut notices: Vec<Notice> = held
         .first
@@ -414,6 +431,8 @@ pub(crate) fn compose_timelock(alert: &TimelockAlert, context: &Context) -> Noti
         kind: NoticeKind::Timelock,
         id: None,
         wallet_id: Some(alert.wallet_id.clone()),
+        opened: Vec::new(),
+        behind: 0,
     }
 }
 
@@ -425,6 +444,8 @@ pub(crate) fn test_notice() -> Notice {
         kind: NoticeKind::Transaction,
         id: None,
         wallet_id: None,
+        opened: Vec::new(),
+        behind: 0,
     }
 }
 
@@ -513,6 +534,8 @@ pub(crate) fn within_budget(
                 kind: notice.kind,
                 id: None,
                 wallet_id: None,
+                opened: Vec::new(),
+                behind: 0,
             }),
             Allowance::Silent => {}
         }
@@ -633,6 +656,8 @@ mod tests {
             kind: NoticeKind::Transaction,
             id,
             wallet_id: w1(),
+            opened: Vec::new(),
+            behind: 0,
         };
         assert_eq!(
             notices,
@@ -665,6 +690,8 @@ mod tests {
                 kind: NoticeKind::Dropped,
                 id: id("a"),
                 wallet_id: w1(),
+                opened: Vec::new(),
+                behind: 0,
             }]
         );
 
@@ -974,6 +1001,8 @@ mod tests {
                     txid: format!("t{i}"),
                 }),
                 wallet_id: Some("w".to_owned()),
+                opened: Vec::new(),
+                behind: 0,
             })
             .collect()
     }
@@ -1028,6 +1057,8 @@ mod tests {
             kind: NoticeKind::Dropped,
             id: None,
             wallet_id: w1(),
+            opened: Vec::new(),
+            behind: 0,
         });
         let posted = within_budget(&mut budgets, all, start);
         assert_eq!(posted.len(), BUDGET as usize + 1);

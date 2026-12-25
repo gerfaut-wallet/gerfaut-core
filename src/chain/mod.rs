@@ -1162,13 +1162,38 @@ pub(crate) enum Failure {
     /// proxy's page, an answer that is not the protocol, a request the
     /// server turned away. Nothing was said about the transaction, and
     /// the next endpoint may be asked. Its kind says whether the server
-    /// itself is down ([`FaultKind::Outage`]).
+    /// itself is down ([`FaultKind::Outage`]). Of a transaction being
+    /// sent, it says one thing more: the server does not have it.
     Transport(Fault),
+    /// Only of a transaction being sent: it was handed over, or may have
+    /// been, and what came back is no verdict of the node's. The server
+    /// may have passed it on before it failed. The next endpoint may be
+    /// asked as well: the same transaction sent twice is one transaction.
+    Unanswered(Fault),
     /// The node itself turned the transaction down, in these words: a
     /// verdict recognised as bitcoind's ([`node_verdict`]). That is the
     /// answer: another operator's node would say the same, and seeing
     /// the transaction would cost it its privacy for nothing.
     Refused(String),
+}
+
+impl Failure {
+    /// What went wrong on the way, `None` for a node's verdict.
+    pub(crate) fn fault(&self) -> Option<&Fault> {
+        match self {
+            Failure::Transport(fault) | Failure::Unanswered(fault) => Some(fault),
+            Failure::Refused(_) => None,
+        }
+    }
+
+    /// The same failure once the transaction is known to have been handed
+    /// over: whatever failed then failed after it left.
+    fn once_handed(self) -> Failure {
+        match self {
+            Failure::Transport(fault) => Failure::Unanswered(fault),
+            other => other,
+        }
+    }
 }
 
 /// The node's own words when `message` is bitcoind's verdict on a
@@ -1180,7 +1205,8 @@ pub(crate) enum Failure {
 /// - the electrs of Blockstream, over Electrum and its web API:
 ///   "sendrawtransaction RPC error -26: …", the code before the words;
 /// - the electrs of mempool.space: "sendrawtransaction RPC error:
-///   {"code":-26,"message":"…"}";
+///   {"code":-26,"message":"…"}", and its own server the same without the
+///   message;
 /// - electrs (romanz): the node's words alone, under code 2, told by the
 ///   reasons bitcoind gives ([`REJECT_REASONS`]).
 ///
@@ -1212,18 +1238,24 @@ pub(crate) fn node_verdict(message: &str) -> Option<String> {
             && let Ok(error) = serde_json::from_str::<serde_json::Value>(object)
         {
             let code = error.get("code").and_then(serde_json::Value::as_i64)?;
-            let words = error.get("message").and_then(serde_json::Value::as_str)?;
-            return VERDICTS.contains(&code).then(|| server_words(words));
+            let words = match error.get("message").and_then(serde_json::Value::as_str) {
+                Some(words) => words.to_owned(),
+                // The one thing bitcoind says under that code.
+                None if code == -27 => "Transaction outputs already in utxo set".to_owned(),
+                None => format!("error {code}, with no reason given"),
+            };
+            return VERDICTS.contains(&code).then(|| server_words(&words));
         }
         // Blockstream: the code, a colon, the words.
         let (code, words) = rest.split_once(':')?;
         let code: i64 = code.trim().parse().ok()?;
         return VERDICTS.contains(&code).then(|| server_words(words.trim()));
     }
-    REJECT_REASONS
+    (REJECT_REASONS
         .iter()
         .any(|reason| lower.starts_with(reason))
-        .then(|| server_words(message.trim()))
+        || REJECT_WORDS.contains(&lower.trim()))
+    .then(|| server_words(message.trim()))
 }
 
 /// How bitcoind's refusals of a transaction begin, its reject reasons and
@@ -1262,7 +1294,18 @@ const REJECT_REASONS: &[&str] = &[
     "unspendable output exceeds maximum configured",
     "max-fee-exceeded",
     "absurdly-high-fee",
+    "max feerate exceeded",
+    "mempool-script-verify-flag-failed",
+    "truc-violation",
+    "datacarrier",
+    "bip125-replacement-disallowed",
+    "replacement-failed",
+    "too-large-cluster",
 ];
+
+/// Reject reasons of a single common word: the whole message, or it is
+/// something else that starts the same.
+const REJECT_WORDS: &[&str] = &["version", "coinbase"];
 
 /// What the endpoints are asked for about a transaction to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1362,7 +1405,7 @@ pub(crate) async fn broadcast(
         Ok(answered) if answered == txid => Ok(()),
         // No verdict of the node's: a server that says it took another
         // transaction has not said it took this one.
-        Ok(answered) => Err(Failure::Transport(Fault::other(format!(
+        Ok(answered) => Err(Failure::Unanswered(Fault::other(format!(
             "the server answered with the txid {answered}, not {txid}"
         )))),
         // The node says it holds it already. The same server is asked for
@@ -1373,11 +1416,11 @@ pub(crate) async fn broadcast(
         Err(Failure::Refused(words)) if already_known(&words) => {
             match fetch_tx(endpoint, txid, proxy).await {
                 Ok(Some(held)) if held.compute_txid() == txid => Ok(()),
-                Ok(Some(_)) => Err(Failure::Transport(Fault::other(format!(
+                Ok(Some(_)) => Err(Failure::Unanswered(Fault::other(format!(
                     "the server handed over another transaction as {txid}"
                 )))),
                 Ok(None) => Ok(()),
-                Err(failure) => Err(failure),
+                Err(failure) => Err(failure.once_handed()),
             }
         }
         Err(failure) => Err(failure),
@@ -2964,6 +3007,25 @@ mod tests {
             ),
             ("txn-mempool-conflict", "txn-mempool-conflict"),
             ("non-BIP68-final", "non-BIP68-final"),
+            (
+                "mempool-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)",
+                "mempool-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)",
+            ),
+            (
+                "TRUC-violation, version=3 tx is too big",
+                "TRUC-violation, version=3 tx is too big",
+            ),
+            ("too-large-cluster", "too-large-cluster"),
+            ("version", "version"),
+            // mempool.space's own server: the code without the words.
+            (
+                r#"sendrawtransaction RPC error: {"code":-25}"#,
+                "error -25, with no reason given",
+            ),
+            (
+                r#"sendrawtransaction RPC error: {"code":-27}"#,
+                "Transaction outputs already in utxo set",
+            ),
         ] {
             assert_eq!(node_verdict(message).as_deref(), Some(words), "{message}");
         }
@@ -2974,6 +3036,8 @@ mod tests {
             "Daemon is unavailable: connection refused",
             "sendrawtransaction RPC error -28: Loading block index...",
             "sendrawtransaction RPC error -22: TX decode failed",
+            r#"sendrawtransaction RPC error: {"code":-28}"#,
+            "version negotiation failed",
             "<html><title>Attention Required! | Cloudflare</title></html>",
             "unsupported protocol version: 1.2",
             "failed to broadcast transaction: connection refused",

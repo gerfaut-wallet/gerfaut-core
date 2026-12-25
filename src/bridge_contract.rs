@@ -88,8 +88,8 @@ use crate::wallet::meta::{
 };
 use crate::wallet::policy::{
     AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, CoinStanding, CoinState, Condition,
-    LockState, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot, RelativeLock, Remaining,
-    TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
+    LockState, Moment, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot, RelativeLock,
+    Remaining, TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
 };
 use crate::wallet::snapshot::{
     AddressEntry, AddressList, AddressReuse, AddressRow, BalanceSnapshot, Keychain, NewTx,
@@ -1684,7 +1684,7 @@ fn read_policy(descriptor: &str, script: ScriptKind, coins: Vec<Coin>) -> Policy
         script,
         coins,
         tip_height: Some(TIP),
-        now_unix: NOW,
+        moment: Moment::at(NOW),
         close_seconds: 86_400 * 30,
     })
     .expect("a test policy")
@@ -1700,7 +1700,7 @@ fn policies() -> Vec<(&'static str, PolicySnapshot)> {
         script,
         coins: vec![],
         tip_height: None,
-        now_unix: NOW,
+        moment: Moment::at(NOW),
         close_seconds: 86_400 * 30,
     })
     .expect("a test policy");
@@ -2078,6 +2078,10 @@ fn files() -> Vec<Fixture> {
             already_watched: false,
             refused: None,
             last_receive_index: Some(4),
+            timelock_alerts: Some(WalletTimelockAlerts {
+                enabled: false,
+                ..WalletTimelockAlerts::default()
+            }),
         },
         BackupWalletPreview {
             index: 1,
@@ -2089,6 +2093,7 @@ fn files() -> Vec<Fixture> {
             already_watched: true,
             refused: None,
             last_receive_index: None,
+            timelock_alerts: None,
         },
         BackupWalletPreview {
             index: 2,
@@ -2098,6 +2103,7 @@ fn files() -> Vec<Fixture> {
             already_watched: false,
             refused: Some(handed_over_refusal.clone()),
             last_receive_index: None,
+            timelock_alerts: None,
         },
         BackupWalletPreview {
             index: 3,
@@ -2107,6 +2113,7 @@ fn files() -> Vec<Fixture> {
             already_watched: true,
             refused: None,
             last_receive_index: Some(9),
+            timelock_alerts: None,
         },
     ];
     let backend = BackupBackendPreview {
@@ -3422,8 +3429,22 @@ fn live() -> Vec<Fixture> {
                     notice::compose_timelock(&closing_alert(), &told),
                 ),
                 (
+                    "timelock_behind",
+                    Notice {
+                        behind: 2,
+                        ..notice::compose_timelock(&closing_alert(), &told)
+                    },
+                ),
+                (
                     "timelock_discreet",
                     notice::compose_timelock(&open_alert(), &discreet),
+                ),
+                (
+                    "timelock_open",
+                    Notice {
+                        opened: vec!["5d41402abc4b2a76".to_owned()],
+                        ..notice::compose_timelock(&open_alert(), &told)
+                    },
                 ),
                 ("test", notice::test_notice()),
             ],
@@ -3475,6 +3496,14 @@ fn errors() -> Vec<Fixture> {
         CoreError::Broadcast {
             backend: text("electrum.example.org"),
             detail: text("bad-txns-inputs-missingorspent"),
+        },
+        CoreError::BroadcastUnanswered {
+            backend: text("electrum.example.org"),
+            detail: text("the server closed the connection"),
+        },
+        CoreError::BroadcastUnsent {
+            backend: text("electrum.example.org"),
+            detail: text("host not found"),
         },
         CoreError::BackendUnavailable(text("no public backend for regtest")),
         CoreError::Tor(text("no Tor answers on 127.0.0.1:9050")),

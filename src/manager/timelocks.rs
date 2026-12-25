@@ -2,7 +2,7 @@
 //! is to notify, and what the person mutes. The rules are those of
 //! [`crate::timelock`].
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::error::{CoreError, CoreResult};
 use crate::live::notice::{self, Context, Notice};
@@ -10,7 +10,8 @@ use crate::network::Network;
 use crate::now_secs;
 use crate::store::WalletRecord;
 use crate::timelock::{
-    self, Reading, Rules, TimelockAlert, TimelockAlerts, TimelockAlertsChange, WalletTimelockAlerts,
+    self, Due, Held, Reading, Rules, TimelockAlert, TimelockAlerts, TimelockAlertsChange,
+    WalletTimelockAlerts,
 };
 use crate::wallet::meta::WalletKind;
 use crate::wallet::policy::{self, PolicyInput};
@@ -129,11 +130,13 @@ impl WalletManager {
         })
     }
 
-    /// The timelocks to announce now, one notification a wallet at most,
-    /// recorded as announced: each coin is said once when it comes under
-    /// the threshold, once at each reminder, and once its path is open.
-    /// Every network is read. Nothing for a wallet muted, left out, or
-    /// last synced too long ago to speak for the chain.
+    /// The timelocks to announce now, one notification a wallet at most:
+    /// each coin is said once when it comes under the threshold, once at
+    /// each reminder, and once its path is open. A notification is about
+    /// the coins that open together; the others of the wallet follow a
+    /// day later, or at once when they press more. Every network is
+    /// read. Nothing for a wallet muted, left out, or last synced too
+    /// long ago to speak for the chain.
     ///
     /// # Contract for a host
     ///
@@ -142,11 +145,18 @@ impl WalletManager {
     ///   the app is open.
     /// - Post everything returned, under the words of
     ///   [`WalletManager::notices`]: the context is read at the moment
-    ///   of posting, and what is returned is never returned again. Do
-    ///   not call it from an app that must stay quiet, disguised or
-    ///   refused by the system: what is due then waits.
-    /// - A notice has no payment: file it by its kind and its wallet, so
-    ///   that the next one of that wallet takes its place.
+    ///   of posting. A notice that a path comes near is recorded as said
+    ///   when it is returned, and never returned again. Do not call it
+    ///   from an app that must stay quiet, disguised or refused by the
+    ///   system: what is due then waits.
+    /// - A notice with something in `opened` says that a path opened. Once
+    ///   the system took it, and only then, answer
+    ///   [`WalletManager::timelock_posted`]. Unanswered, it is returned
+    ///   again half an hour later, and at the next run.
+    /// - A notice has no payment: file it by its kind, its wallet and
+    ///   `behind`, so that the next one filed the same takes its place,
+    ///   and one that can wait goes beside those that press more. All of
+    ///   them go with their wallet.
     /// - Empty while [`crate::prefs::Preferences::notify_timelocks`] is
     ///   off, and nothing is recorded then.
     pub async fn timelock_notices(&self, context: &Context) -> CoreResult<Vec<Notice>> {
@@ -158,49 +168,109 @@ impl WalletManager {
         context: &Context,
         now: u64,
     ) -> CoreResult<Vec<Notice>> {
-        let mut due = Vec::new();
-        {
-            let mut state = self.state.lock().await;
-            if !state.payload.settings.preferences.notify_timelocks {
-                return Ok(Vec::new());
-            }
-            let mut said = Vec::new();
-            for id in ids_of(&state, |record| {
-                record
-                    .meta
-                    .last_sync
-                    .as_ref()
-                    .is_some_and(|stamp| timelock::is_fresh(stamp.at, now))
-            }) {
-                let Some((reading, _)) = near(&mut state, &id, now) else {
-                    continue;
-                };
-                let before = &find_record(&state.payload, &id)?.timelocks;
-                let mut marks = before.clone();
-                due.extend(marks.say(&id, &reading, now));
-                // Also with nothing to say: a mark found wrong must not
-                // come back at the next reading.
-                if marks != *before {
-                    said.push((id, marks));
-                }
-            }
-            // Recorded before anything is posted: a notice lost is better
-            // than one said at every sync.
-            if !said.is_empty() {
-                state.commit(|payload| {
-                    for (id, marks) in said {
-                        find_record_mut(payload, &id)?.timelocks = marks;
-                    }
-                    Ok(())
-                })?;
+        let mut state = self.state.lock().await;
+        if !state.payload.settings.preferences.notify_timelocks {
+            return Ok(Vec::new());
+        }
+        let mut marks = HashMap::new();
+        let mut due: Vec<Due> = Vec::new();
+        for id in ids_of(&state, |record| {
+            record
+                .meta
+                .last_sync
+                .as_ref()
+                .is_some_and(|stamp| timelock::is_fresh(stamp.at, now))
+        }) {
+            let Some((reading, _)) = near(&mut state, &id, now) else {
+                continue;
+            };
+            let state = &mut *state;
+            let mut settled = find_record(&state.payload, &id)?.timelocks.clone();
+            let openings = state.openings.entry(id.clone()).or_default();
+            settled.settle(&reading, openings);
+            due.extend(settled.due(&id, &reading, openings, now));
+            marks.insert(id, settled);
+        }
+        due.sort_by_key(|due| due.alert.left());
+        let mut notices = self.within_budget(
+            due.iter()
+                .map(|due| Notice {
+                    opened: due.opened(),
+                    behind: due.behind,
+                    ..notice::compose_timelock(&due.alert, context)
+                })
+                .collect(),
+        );
+        // What the budget held back is not said: it is due again at the
+        // next call. The rest is recorded before anything is posted, but
+        // for the openings, which wait for the host's answer.
+        due.retain(|due| {
+            let id = Some(&due.alert.wallet_id);
+            notices.iter().any(|notice| notice.wallet_id.as_ref() == id)
+        });
+        for due in due.iter().filter(|due| due.opened().is_empty()) {
+            if let Some(marks) = marks.get_mut(&due.alert.wallet_id) {
+                marks.say(due, now);
             }
         }
-        due.sort_by_key(TimelockAlert::left);
-        Ok(self.within_budget(
-            due.iter()
-                .map(|alert| notice::compose_timelock(alert, context))
-                .collect(),
-        ))
+        // Also with nothing to say: a mark found wrong must not come back
+        // at the next reading.
+        let mut changed = Vec::new();
+        for (id, marks) in marks {
+            if find_record(&state.payload, &id)?.timelocks != marks {
+                changed.push((id, marks));
+            }
+        }
+        if !changed.is_empty() {
+            state.commit(|payload| {
+                for (id, marks) in changed {
+                    find_record_mut(payload, &id)?.timelocks = marks;
+                }
+                Ok(())
+            })?;
+        }
+        for notice in &mut notices {
+            if let Some(id) = notice.wallet_id.as_ref()
+                && let Some(openings) = state.openings.get_mut(id)
+            {
+                openings.hand(notice.opened.clone(), now);
+            }
+        }
+        Ok(notices)
+    }
+
+    /// Records that the host posted a notice of
+    /// [`Self::timelock_notices`] that said a path open: `opened` is what
+    /// the notice carried. Nothing to do for the others, and nothing
+    /// happens twice.
+    ///
+    /// An error means the vault could not record it. It is not said again
+    /// in this run all the same, only after a restart.
+    pub async fn timelock_posted(&self, wallet_id: &str, opened: &[String]) -> CoreResult<()> {
+        self.timelock_posted_at(wallet_id, opened, now_secs()).await
+    }
+
+    pub(crate) async fn timelock_posted_at(
+        &self,
+        wallet_id: &str,
+        opened: &[String],
+        now: u64,
+    ) -> CoreResult<()> {
+        let mut state = self.state.lock().await;
+        let posted = state
+            .openings
+            .get_mut(wallet_id)
+            .map(|openings| openings.post(opened))
+            .unwrap_or_default();
+        if posted.is_empty() {
+            return Ok(());
+        }
+        state.commit(|payload| {
+            find_record_mut(payload, wallet_id)?
+                .timelocks
+                .say_open(posted, now);
+            Ok(())
+        })
     }
 }
 
@@ -243,23 +313,26 @@ fn near(state: &mut ManagerState, id: &str, now: u64) -> Option<(Reading, Rules)
         return None;
     };
     let read = |engine: &bdk_wallet::Wallet| {
-        let coins = views::coins(engine);
-        let confirmed: HashSet<String> = coins
-            .iter()
-            .filter(|coin| coin.height.is_some())
-            .map(|coin| coin.outpoint.clone())
-            .collect();
+        let mut coins = views::coins(engine);
+        let leaving = views::coins_leaving(engine);
+        let held = Held {
+            unspent: coins
+                .iter()
+                .filter(|coin| coin.height.is_some())
+                .map(|coin| coin.outpoint.clone())
+                .collect(),
+            leaving: leaving.iter().map(|coin| coin.outpoint.clone()).collect(),
+        };
+        coins.extend(leaving);
         let snapshot = policy::analyze(PolicyInput {
             external_descriptor: &external,
             script,
             coins,
             tip_height: Some(views::tip_height(engine)),
-            now_unix: marks.policy_time(synced, now),
+            moment: marks.moment(synced, now),
             close_seconds: rules.threshold(),
         })?;
-        Ok::<_, CoreError>(timelock::read(
-            &snapshot, &confirmed, &rules, synced, now, &marks,
-        ))
+        Ok::<_, CoreError>(timelock::read(&snapshot, &held, &rules, synced))
     };
     match ensure_engine(state, id).and_then(|engine| read(engine)) {
         Ok(reading) => Some((reading, rules)),

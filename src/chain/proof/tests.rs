@@ -2786,6 +2786,76 @@ mod servers {
         assert_eq!(asked(&server, "/blocks/"), 404);
     }
 
+    /// An older round of a watched address whose runs do not all fit in
+    /// what one proving may spend: the newest are proven first, so the
+    /// sync after it keeps those and stops the list above the one left
+    /// out, and the next older round goes on from there, reading its run
+    /// alone.
+    #[tokio::test]
+    async fn an_older_esplora_round_past_the_budget_goes_on_where_it_stopped() {
+        use crate::chain::esplora::fetch_address_history;
+        use crate::manager::keep_older_history;
+        let _first = marks::first_blocks().await;
+        let server = mainnet_mempool(1).await;
+        let newest_first: Vec<serde_json::Value> = marks::COINBASES
+            .iter()
+            .rev()
+            .map(|(height, hex)| {
+                let coinbase: Transaction = deserialize_hex(hex).unwrap();
+                listed_coinbase(&coinbase, *height, marks::first(*height).time)
+            })
+            .collect();
+        {
+            let mut state = server.state.lock().unwrap();
+            for height in 0..marks::FIRST_COUNT {
+                state.served.insert(height, marks::first(height));
+            }
+            state.address_txs = newest_first[..1].to_vec();
+        }
+        // The list as a sync leaves it when its round stops at the newest.
+        let mut synced = esplora_address(&server, Network::Mainnet).await.unwrap();
+        let newest = synced.txs[0].txid.clone();
+        synced.history_cursor = Some(newest.clone());
+        synced.truncated = true;
+        server.state.lock().unwrap().address_txs = newest_first;
+
+        let client = esplora(&server);
+        let load = async |list: &mut crate::wallet::AddressWatchState| {
+            let from = list.history_cursor.clone().unwrap();
+            let before = asked(&server, "/blocks/");
+            let round = fetch_address_history(&client, MAINNET_ADDRESS, Network::Mainnet, &from)
+                .await
+                .unwrap();
+            list.txs.extend(round.txs);
+            list.history_cursor = round.cursor;
+            list.truncated = list.history_cursor.is_some();
+            asked(&server, "/blocks/") - before
+        };
+        let heights = |list: &crate::wallet::AddressWatchState| -> Vec<Option<u32>> {
+            list.txs.iter().map(|tx| tx.height).collect()
+        };
+        let proven = [441, 378, 315, 252, 189, 126, 63].map(Some);
+
+        let mut list = synced.clone();
+        assert_eq!(load(&mut list).await, 404);
+        assert_eq!(heights(&list), [&proven[..], &[None]].concat());
+        assert!(!list.truncated);
+
+        let mut after = synced.clone();
+        keep_older_history(&mut after, &list);
+        assert_eq!(heights(&after), proven);
+        assert_eq!(after.history_cursor, Some(list.txs[6].txid.clone()));
+        assert!(after.truncated);
+
+        assert_eq!(load(&mut after).await, 62);
+        assert_eq!(heights(&after), [&proven[..], &[Some(1)]].concat());
+        assert!(!after.truncated);
+        let mut whole = synced;
+        keep_older_history(&mut whole, &after);
+        assert_eq!(whole.txs, after.txs);
+        assert!(!whole.truncated);
+    }
+
     /// The tip a mainnet server gives is proven by its latest blocks'
     /// work, for a watched address as for a descriptor wallet: a tip in a
     /// header no one mined, or a real one whose summary names another

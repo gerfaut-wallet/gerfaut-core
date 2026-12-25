@@ -237,6 +237,13 @@ pub struct BackupWalletPreview {
     /// starts from its first address, or stays where it is.
     #[serde(default)]
     pub last_receive_index: Option<u32>,
+    /// What the wallet does its own way about timelock alerts, when it
+    /// comes back with a choice of its own, whether or not the settings
+    /// of the backup are applied: a wallet that was silenced stays so.
+    /// `None` for one that follows the settings, and for one a restore
+    /// leaves alone.
+    #[serde(default)]
+    pub timelock_alerts: Option<WalletTimelockAlerts>,
 }
 
 /// What to restore out of a backup.

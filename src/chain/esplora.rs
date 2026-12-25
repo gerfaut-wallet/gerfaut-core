@@ -375,8 +375,12 @@ impl Client {
     /// answers with. Only the node's verdict comes back as a refusal: a
     /// 400 whose body, held to a few kilobytes, is bitcoind's refusal in
     /// the words of electrs ([`crate::chain::node_verdict`]). Any other
-    /// status, a proxy's page, a 2xx that is no txid, is the way there
-    /// failing.
+    /// status, a proxy's page, a 2xx that is no txid, is no verdict. The
+    /// transaction may have left all the same ([`Failure::Unanswered`]),
+    /// a 400 without a verdict included: mempool.space answers so for a
+    /// node that took too long. Unless no connection was made or another
+    /// status says the request was turned away, as a rate limit or a wall
+    /// in front of the server does.
     async fn post_tx(&self, tx: &Transaction) -> Result<Txid, Failure> {
         let response = self
             .http
@@ -384,17 +388,31 @@ impl Client {
             .body(bdk_wallet::bitcoin::consensus::encode::serialize_hex(tx))
             .send()
             .await
-            .map_err(|e| Failure::Transport(describe_request(&e, self.budget)))?;
+            .map_err(|e| {
+                let fault = describe_request(&e, self.budget);
+                if e.is_connect() || e.is_builder() {
+                    Failure::Transport(fault)
+                } else {
+                    Failure::Unanswered(fault)
+                }
+            })?;
         let status = response.status().as_u16();
+        let without_verdict = |fault| {
+            if (300..500).contains(&status) && status != 400 {
+                Failure::Transport(fault)
+            } else {
+                Failure::Unanswered(fault)
+            }
+        };
         let body = self
             .body(response, REFUSAL_MAX)
             .await
-            .map_err(Failure::Transport)?;
+            .map_err(without_verdict)?;
         let text = String::from_utf8_lossy(&body);
         if (200..300).contains(&status) {
             // Esplora answers with the txid, and nothing else.
             return text.trim().parse().map_err(|_| {
-                Failure::Transport(Fault::other(format!(
+                without_verdict(Fault::other(format!(
                     "the server answered {} instead of a txid",
                     crate::chain::server_words(text.trim())
                 )))
@@ -405,7 +423,7 @@ impl Client {
         {
             return Err(Failure::Refused(words));
         }
-        Err(Failure::Transport(describe_status(status)))
+        Err(without_verdict(describe_status(status)))
     }
 }
 
@@ -1019,7 +1037,9 @@ pub(crate) fn parse_address(address: &str, network: Network) -> Result<Address, 
 /// it is what the wallet holds, and the round is filled from there. An
 /// address paid a thousand times reads one page a sync, not forty. When
 /// what the wallet holds below would come to more than the server counts,
-/// the pages are read on.
+/// or holds one the wallet could not prove, the pages are read on. As
+/// long as no server proves that one, each sync reads down to it again,
+/// a round at most: the price of not leaving it out.
 #[allow(
     clippy::too_many_arguments,
     reason = "two callers in this file, each with its own paging state; a struct would only rename them"
@@ -1268,10 +1288,14 @@ struct SaidCoin {
 }
 
 /// Fills a round read down to a page the wallet holds whole from the
-/// confirmed transactions it holds below that page, as many as a round
-/// takes. `None`, and nothing filled, when those and what was read
-/// would come to more than the server counts: what the wallet holds
-/// below is then not the server's history, and the pages are read on.
+/// transactions it holds below that page, as many as a round takes.
+/// `None`, and nothing filled, when those and what was read would come to
+/// more than the server counts: what the wallet holds below is then not
+/// the server's history, and the pages are read on. So are they when one
+/// the round takes is held without its height, its proof having been
+/// unsure, to prove it again, and when those held do not fill the round
+/// though the server counts more: one is missing, as an earlier version
+/// dropped those it could not prove.
 fn fill_from_held(
     client: &Client,
     txs: &mut Vec<AddressTx>,
@@ -1283,16 +1307,24 @@ fn fill_from_held(
         return Ok(None);
     };
     let taken: std::collections::HashSet<&str> = txs.iter().map(|tx| tx.txid.as_str()).collect();
+    // By their place, newest first as the server lists them: one held
+    // without its height has nothing else to tell where it stands. From
+    // the block the pages stopped in, and not from their last transaction:
+    // two servers may list a block in two orders.
     let older: Vec<&AddressTx> = held
         .iter()
-        .filter(|tx| tx.height.is_some_and(|height| height <= below))
+        .skip_while(|tx| tx.height.is_none_or(|height| height > below))
         .filter(|tx| !taken.contains(tx.txid.as_str()))
         .collect();
     if confirmed_so_far + older.len() > total {
         return Ok(None);
     }
     let room = (HISTORY_PAGES_PER_ROUND * PAGE).saturating_sub(confirmed_so_far);
+    let wanted = room.min(total - confirmed_so_far);
     let older: Vec<AddressTx> = older.into_iter().take(room).cloned().collect();
+    if older.len() < wanted || older.iter().any(|tx| tx.height.is_none()) {
+        return Ok(None);
+    }
     for tx in &older {
         client.keep(crate::chain::held_by(tx))?;
     }
@@ -1558,7 +1590,8 @@ mod error_tests {
     /// refusal only when a 400 carries the node's verdict in the words of
     /// electrs, Blockstream's or mempool.space's; anything else, another
     /// status, a proxy's page, a node warming up, a body that is no txid,
-    /// is the way there failing, and the next endpoint may be asked.
+    /// is the way there failing, and the next endpoint may be asked. One
+    /// that failed once it had the transaction may have passed it on.
     #[tokio::test]
     async fn only_the_nodes_verdict_refuses_a_posted_transaction() {
         let tx = Transaction {
@@ -1576,6 +1609,7 @@ mod error_tests {
         let refused = |words: &str| Err(Failure::Refused(words.to_owned()));
         let transport = |text: &str| Err::<Txid, _>(Failure::Transport(Fault::other(text)));
         let down = |text: &str| Err::<Txid, _>(Failure::Transport(Fault::outage(text)));
+        let unanswered = |fault: Fault| Err::<Txid, _>(Failure::Unanswered(fault));
         let txid = tx.compute_txid().to_string();
         for (status, body, expected) in [
             ("200 OK", txid.as_str(), Ok(tx.compute_txid())),
@@ -1601,13 +1635,19 @@ mod error_tests {
             ),
             (
                 "400 Bad Request",
-                "sendrawtransaction RPC error -28: Loading block index...",
-                transport("HTTP 400: bad request"),
+                r#"sendrawtransaction RPC error: {"code":-26}"#,
+                refused("error -26, with no reason given"),
             ),
             (
                 "400 Bad Request",
-                "Invalid hex string",
-                transport("HTTP 400: bad request"),
+                "sendrawtransaction RPC error -28: Loading block index...",
+                unanswered(Fault::other("HTTP 400: bad request")),
+            ),
+            // The node took longer than mempool.space waits for it.
+            (
+                "400 Bad Request",
+                "Failed to send raw transaction",
+                unanswered(Fault::other("HTTP 400: bad request")),
             ),
             (
                 "403 Forbidden",
@@ -1632,13 +1672,15 @@ mod error_tests {
             (
                 "503 Service Unavailable",
                 "busy",
-                down("HTTP 503: server error"),
+                unanswered(Fault::outage("HTTP 503: server error")),
             ),
             ("429 Too Many Requests", "", down("HTTP 429: rate limited")),
             (
                 "200 OK",
                 "<html>maintenance</html>",
-                transport("the server answered <html>maintenance</html> instead of a txid"),
+                unanswered(Fault::other(
+                    "the server answered <html>maintenance</html> instead of a txid",
+                )),
             ),
         ] {
             let (address, _) = answering(vec![answer(status, body)]).await;
@@ -1896,7 +1938,7 @@ mod error_tests {
         };
         assert_eq!(
             broadcast(&client, &tx).await.unwrap_err(),
-            Failure::Transport(Fault::other("the server sent an answer longer than 64 KiB"))
+            Failure::Unanswered(Fault::other("the server sent an answer longer than 64 KiB"))
         );
     }
 
@@ -2091,6 +2133,43 @@ mod error_tests {
         assert_eq!(arrived, fetch(Vec::new()).await);
         assert_eq!(arrived.txs.len(), 61);
         assert_eq!(arrived.txs[0].height, None);
+    }
+
+    /// A transaction the wallet holds without its height, its proof having
+    /// been unsure, is not skipped for what it holds around it: the pages
+    /// are read down to it, and it is proven again. The page after it ends
+    /// the reading. So does one missing from what it holds, as an earlier
+    /// version left it, come back.
+    #[tokio::test]
+    async fn an_address_reads_down_to_one_it_holds_unproven() {
+        use crate::testkit::{ADDRESS, FakeMempool, esplora_payment};
+        let server = FakeMempool::start(false, 0).await;
+        server.state.lock().unwrap().address_txs = (1..=100u8)
+            .map(|n| esplora_payment(n, n + 100, 1_000, true))
+            .collect();
+        let client = client_for_run(&format!("http://{}/api", server.address), None).unwrap();
+        let fetch = async |held: &[AddressTx]| {
+            let before = server.state.lock().unwrap().history_pages;
+            let state = fetch_address_state(&client, ADDRESS, Network::Signet, held)
+                .await
+                .unwrap();
+            (state, server.state.lock().unwrap().history_pages - before)
+        };
+        let (whole, _) = fetch(&[]).await;
+        let mut held = whole.txs.clone();
+        held[30].height = None;
+        held[30].timestamp = None;
+        assert_eq!(fetch(&held).await, (whole.clone(), 3));
+        held.remove(30);
+        assert_eq!(fetch(&held).await, (whole.clone(), 3));
+        assert_eq!(fetch(&whole.txs).await, (whole.clone(), 1));
+
+        // Another server listed the block the first page stops in the other
+        // way round: the wallet holds it whole all the same.
+        assert_eq!(whole.txs[24].height, whole.txs[25].height);
+        let mut held = whole.txs.clone();
+        held.swap(24, 25);
+        assert_eq!(fetch(&held).await, (whole, 1));
     }
 
     /// A server that redirects is not followed: an Esplora instance

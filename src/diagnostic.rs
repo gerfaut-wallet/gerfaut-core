@@ -130,7 +130,9 @@ pub fn category(code: ErrorCode) -> &'static str {
         ErrorCode::WrongKey | ErrorCode::VaultInUse | ErrorCode::Vault => "vault",
         ErrorCode::UnreadableBackup | ErrorCode::NewerFormat => "backup",
         ErrorCode::Sync | ErrorCode::FalseProof | ErrorCode::BackendUnavailable => "chain",
-        ErrorCode::Broadcast => "broadcast",
+        ErrorCode::Broadcast | ErrorCode::BroadcastUnanswered | ErrorCode::BroadcastUnsent => {
+            "broadcast"
+        }
         ErrorCode::Tor => "tor",
         ErrorCode::Internal => "internal",
     }
