@@ -878,13 +878,19 @@ fn apply_synced(
     };
     let recheck = views::recheck(engine, &vanishing, read.as_ref());
     let (new_txs, confirmed_txs) = moves.lines();
+    let mut news = moves;
+    if let Some(restored_at) = find_record(&state.payload, &meta.id)?.caught_up_at {
+        let engine = ensure_engine(state, &meta.id)?;
+        news.new
+            .retain(|tx| !views::confirmed_by(engine, &tx.txid, restored_at));
+    }
     keep_staged(state, &meta.id)?;
     let now = now_secs();
     crate::live::news::record(
         &mut state.payload,
         &meta.id,
         meta.last_sync.is_none(),
-        &moves,
+        &news,
         now,
     );
     crate::live::news::settle(&mut state.payload, &meta.id, &recheck, now);
@@ -1174,10 +1180,13 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// a reorg must not be resurrected).
 ///
 /// The round ends at its cursor, which may leave the rest of that block
-/// unread. A server lists a block's transactions in one order, so those
-/// held past the cursor in the same block were not reached and are kept;
-/// one held before it was, and is gone. Two servers may not agree on that
-/// order.
+/// unread. Those held past the cursor in the same block were not reached
+/// and are kept, as long as the round lists all of what is held of the
+/// block before it, and nothing else. Otherwise the block was read in
+/// another order, two servers not agreeing on one, or is another block:
+/// which of its transactions the round did not reach cannot be told.
+/// Nothing older is kept then, and "load older" reads that block again
+/// from its start ([`block_start`]).
 ///
 /// A round that stops at its cursor without reaching a transaction held
 /// confirmed says nothing of what lies between the two: more may have
@@ -1342,6 +1351,7 @@ fn finish_sync(
         }
         if complete {
             record.meta.complete_at = Some(now_secs());
+            record.caught_up_at = None;
         }
         record.meta.last_sync = Some(SyncStamp {
             at: now_secs(),

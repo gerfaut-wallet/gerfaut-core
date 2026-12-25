@@ -482,6 +482,7 @@ fn record_with(
             changeset,
             address_state: None,
             timelocks: TimelockMarks::default(),
+            caught_up_at: None,
         },
         engine,
     ))

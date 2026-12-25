@@ -1267,6 +1267,84 @@ async fn an_address_no_key_holds_is_left_out_of_a_restore() {
     assert_eq!(added, ["Mine"]);
 }
 
+/// The addresses a restore brings a watched wallet up to may have been
+/// paid long before: the sync that first reads them adds those payments
+/// to the wallet and announces none. One that confirmed after the last
+/// sync before the restore is news, there as anywhere, and so is any
+/// other once they were read.
+#[tokio::test]
+async fn old_payments_a_restore_brings_in_are_not_announced() {
+    use crate::testkit::{FakeElectrum, nowhere, transaction};
+    use bdk_wallet::bitcoin::OutPoint;
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, text, behind) = watched_and_further_backup(dir.path()).await;
+    let server = FakeElectrum::start().await;
+    manager
+        .set_backend(Network::Signet, server.backend())
+        .await
+        .unwrap();
+    let script = async |index: u32| {
+        let mut state = manager.state.lock().await;
+        ensure_engine(&mut state, &behind)
+            .unwrap()
+            .peek_address(KeychainKind::External, index)
+            .script_pubkey()
+            .to_hex_string()
+    };
+    let pay = async |n: u8, index: u32, height: i64| {
+        let script = script(index).await;
+        let from = transaction(&[nowhere(n, 0)], &[(&script, 20_000)]);
+        let tx = transaction(
+            &[OutPoint::new(from.compute_txid(), 0)],
+            &[(&script, 10_000)],
+        );
+        server.add_tx(&from);
+        server.add_tx(&tx);
+        server.set_history(&script, &[(tx.compute_txid(), height)]);
+        tx.compute_txid().to_string()
+    };
+    let synced = async || {
+        let report = manager.sync_wallet(&behind).await.unwrap();
+        let told = manager.claim_announcements(&report).await.unwrap();
+        let told: Vec<String> = told.into_iter().map(|tx| tx.txid).collect();
+        (report.new_txs.len(), told)
+    };
+    assert_eq!(synced().await, (0, vec![]));
+
+    // Paid while the other device handed them out: past the addresses
+    // this one looks at, so no sync here saw them.
+    manager.set_gap_limit(1).await.unwrap();
+    pay(1, 7, 60).await;
+    pay(2, 8, 100).await;
+    let only_other = ImportChoices {
+        indexes: Some(vec![3]),
+        ..ImportChoices::default()
+    };
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &only_other)
+        .await
+        .unwrap();
+    assert_eq!(report.caught_up.len(), 1);
+    // The app may close before the sync that reads them.
+    let vault = dir.path().join("vault");
+    server.state.lock().unwrap().height = 101;
+    let since = pay(3, 9, 101).await;
+    drop(manager);
+    let manager = crate::manager::tests::support::manager(&vault).await;
+    let first = manager.sync_wallet(&behind).await.unwrap();
+    assert_eq!(first.new_txs.len(), 3, "all three are in the wallet");
+    let told = manager.claim_announcements(&first).await.unwrap();
+    let told: Vec<&str> = told.iter().map(|tx| tx.txid.as_str()).collect();
+    assert_eq!(told, [since.as_str()]);
+
+    // Read once: from then on an old payment is one a server kept back.
+    let state = manager.state.lock().await;
+    assert_eq!(
+        find_record(&state.payload, &behind).unwrap().caught_up_at,
+        None
+    );
+}
+
 #[tokio::test]
 async fn backup_needs_its_password_and_scans_as_a_qr() {
     let source_dir = tempfile::tempdir().unwrap();

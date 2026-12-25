@@ -707,6 +707,19 @@ pub(crate) fn moves(wallet: &bdk_wallet::Wallet, known: &Known) -> Moves {
     moves
 }
 
+/// Whether the wallet holds `txid` in a block no higher than `height`.
+pub(crate) fn confirmed_by(wallet: &bdk_wallet::Wallet, txid: &str, height: u32) -> bool {
+    txid.parse()
+        .ok()
+        .and_then(|txid| wallet.get_tx(txid))
+        .is_some_and(|tx| {
+            matches!(
+                status_of(&tx.chain_position),
+                TxStatus::Confirmed { height: at, .. } if at <= height
+            )
+        })
+}
+
 /// A transaction of a watched address as a sync sees it.
 fn address_seen(tx: &AddressTx) -> Seen {
     Seen {

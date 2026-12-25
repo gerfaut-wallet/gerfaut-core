@@ -323,6 +323,9 @@ impl WalletManager {
                         Some(aggregate) => aggregate.merge(staged),
                         None => record.changeset = Some(staged),
                     }
+                    if let (None, Some(stamp)) = (record.caught_up_at, &record.meta.last_sync) {
+                        record.caught_up_at = Some(stamp.tip_height);
+                    }
                 }
                 if settings_applied {
                     let settings = &mut next.settings;

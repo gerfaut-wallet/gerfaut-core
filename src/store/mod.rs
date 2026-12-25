@@ -56,6 +56,13 @@ pub struct WalletRecord {
     /// absent while nothing was, and from vaults written before.
     #[serde(default, skip_serializing_if = "TimelockMarks::is_empty")]
     pub(crate) timelocks: TimelockMarks,
+    /// The tip of the last sync before a restore brought in receive
+    /// addresses another device handed out: what those received by then
+    /// is history, not news. Absent once a sync read them all, and from
+    /// vaults written before; an earlier build that drops it announces
+    /// those payments, nothing worse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caught_up_at: Option<u32>,
 }
 
 /// A watched address as the vault keeps it: with two totals that vaults
@@ -865,6 +872,7 @@ mod tests {
             changeset: None,
             address_state: None,
             timelocks: Default::default(),
+            caught_up_at: None,
         });
         payload.settings.active_network = Network::Signet;
         vault.save(&payload).unwrap();
@@ -954,6 +962,7 @@ mod tests {
                 ..AddressWatchState::default()
             }),
             timelocks: Default::default(),
+            caught_up_at: None,
         });
         vault.save(&payload).unwrap();
 
@@ -1696,6 +1705,7 @@ mod tests {
             changeset: None,
             address_state: None,
             timelocks: Default::default(),
+            caught_up_at: None,
         });
         vault.save(&payload).unwrap();
 
