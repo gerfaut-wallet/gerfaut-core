@@ -125,9 +125,11 @@ fn a_replaced_transaction_is_not_resurrected() {
 }
 
 /// A round that ends in the middle of a block leaves the rest of it
-/// unread: what was held past the cursor stays, in its place, and one
-/// held before it that the round no longer lists is gone. A cursor that
-/// moved to another block since says nothing of that block.
+/// unread: what was held past the cursor stays, in its place, when the
+/// round lists the block as it was held. When it does not, one held
+/// before the cursor missing, the cursor of another block until now or a
+/// transaction of the block never held, nothing says which ones were not
+/// reached: the list stops at the round's cursor, to be read on.
 #[test]
 fn the_block_a_round_stops_in_keeps_what_the_round_did_not_reach() {
     let tx = |txid: &str, height: u32| AddressTx {
@@ -149,34 +151,33 @@ fn the_block_a_round_stops_in_keeps_what_the_round_did_not_reach() {
             ..Default::default()
         };
         let mut fresh = AddressWatchState {
-            txs: vec![tx("aa", 900), tx("bb", 500)],
-            history_cursor: Some("bb".to_owned()),
+            txs: vec![tx("aa", 900), tx("b1", 500), tx("b2", 500)],
+            history_cursor: Some("b2".to_owned()),
             truncated: true,
             ..Default::default()
         };
         keep_older_history(&mut fresh, &previous);
-        assert_eq!(fresh.history_cursor.as_deref(), Some("dd"));
-        fresh.txs.into_iter().map(|tx| tx.txid).collect::<Vec<_>>()
+        assert!(fresh.truncated);
+        let ids: Vec<String> = fresh.txs.into_iter().map(|tx| tx.txid).collect();
+        (ids.join(" "), fresh.history_cursor.unwrap())
     };
-    assert_eq!(
-        held_after(vec![
-            tx("aa", 900),
-            tx("gone", 500),
-            tx("bb", 500),
-            tx("cc", 500),
-            tx("dd", 100),
-        ]),
-        ["aa", "bb", "cc", "dd"]
-    );
-    assert_eq!(
-        held_after(vec![
-            tx("aa", 900),
-            tx("gone", 500),
-            tx("bb", 499),
-            tx("dd", 100),
-        ]),
-        ["aa", "bb", "dd"]
-    );
+    let whole = ("aa b1 b2 cc dd".to_owned(), "dd".to_owned());
+    let stopped = ("aa b1 b2".to_owned(), "b2".to_owned());
+    let (above, below) = (tx("aa", 900), tx("dd", 100));
+    for (block, expected) in [
+        (vec![tx("b1", 500), tx("b2", 500), tx("cc", 500)], &whole),
+        // The same block in two orders that agree up to the cursor.
+        (vec![tx("b2", 500), tx("b1", 500), tx("cc", 500)], &stopped),
+        (
+            vec![tx("b1", 500), tx("xx", 500), tx("b2", 500), tx("cc", 500)],
+            &stopped,
+        ),
+        (vec![tx("b1", 500), tx("b2", 499)], &stopped),
+        (vec![tx("b2", 500), tx("cc", 500)], &stopped),
+    ] {
+        let held = [vec![above.clone()], block, vec![below.clone()]].concat();
+        assert_eq!(held_after(held.clone()), *expected, "{held:?}");
+    }
 }
 
 /// Two transactions held unconfirmed went into the block the round stops
@@ -484,6 +485,102 @@ async fn more_new_payments_than_a_round_reads_leave_no_hole() {
     let listed: Vec<String> = snapshot.txs.into_iter().map(|tx| tx.txid).collect();
     let newest_first: Vec<String> = paid.iter().rev().map(Txid::to_string).collect();
     assert_eq!(listed, newest_first);
+}
+
+/// Two servers list a block in two orders, and a round stops in the middle
+/// of it: whichever of the two is asked next, for the older transactions
+/// or for a sync, none of the block leaves the list while it reads as
+/// complete, and "load older" brings back every one.
+#[tokio::test]
+async fn a_block_two_servers_list_in_two_orders_loses_nothing() {
+    use crate::chain::electrum::address::state_in_rounds_of;
+    use crate::testkit::{ADDRESS, ADDRESS_SCRIPT};
+    let server = crate::testkit::FakeElectrum::start().await;
+    // One, then three in the same block, then one.
+    let paid = paid_in_blocks(&server, 5);
+    let (first, block, last) = (paid[0], &paid[1..4], paid[4]);
+    let lists_block_as = |order: [usize; 3]| {
+        let mut history = vec![(first, 1)];
+        history.extend(order.map(|at| (block[at], 2)));
+        history.push((last, 3));
+        server.set_history(ADDRESS_SCRIPT, &history);
+        server.state.lock().unwrap().height = 3;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    manager
+        .set_backend(Network::Signet, server.backend())
+        .await
+        .unwrap();
+    let parsed = parse_input(ADDRESS).unwrap();
+    let wallet = manager
+        .add_wallet("Watch", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    // A sync, its rounds two transactions long: the last payment, and one
+    // of the block.
+    let sync = async || {
+        let mut state = manager.state.lock().await;
+        let record = find_record(&state.payload, &wallet.id).unwrap().clone();
+        let held = record.address_state.unwrap_or_default().txs;
+        let (config, certs) = state.chain_setup(Network::Signet);
+        let endpoint = chain::endpoints(&config, Network::Signet, &certs)
+            .unwrap()
+            .remove(0);
+        let Endpoint::Electrum(target) = &endpoint else {
+            panic!("an Electrum server");
+        };
+        let watch = state_in_rounds_of(
+            target,
+            ADDRESS,
+            Network::Signet,
+            None,
+            2,
+            &held,
+            None,
+            &Spare::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        apply_address_state(
+            &mut state,
+            &record.meta,
+            watch,
+            &endpoint,
+            Instant::now(),
+            true,
+        )
+        .unwrap();
+    };
+    let shown = async || {
+        let snapshot = manager.wallet_snapshot(&wallet.id).await.unwrap();
+        let mut ids: Vec<String> = snapshot.txs.into_iter().map(|tx| tx.txid).collect();
+        ids.sort();
+        (ids, snapshot.truncated)
+    };
+    let mut all: Vec<String> = paid.iter().map(Txid::to_string).collect();
+    all.sort();
+
+    // The round stops at the first of the block one server lists; the other
+    // lists that one last.
+    lists_block_as([0, 1, 2]);
+    sync().await;
+    assert_eq!(shown().await.0.len(), 2);
+    lists_block_as([2, 1, 0]);
+    assert_eq!(manager.load_more_history(&wallet.id).await.unwrap(), 3);
+    assert_eq!(shown().await, (all.clone(), false));
+
+    // The whole list held, a sync over the first server stops at one the
+    // other listed last: what it did not reach is said to remain.
+    for order in [[0, 1, 2], [1, 2, 0], [2, 1, 0]] {
+        lists_block_as(order);
+        sync().await;
+        let (ids, truncated) = shown().await;
+        assert!(truncated || ids == all, "{order:?}: {ids:?}");
+        while manager.load_more_history(&wallet.id).await.unwrap() > 0 {}
+        assert_eq!(shown().await, (all.clone(), false), "{order:?}");
+    }
 }
 
 /// A sync that ends while an older round is read may bring the list back
