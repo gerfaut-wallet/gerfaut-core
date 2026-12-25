@@ -69,25 +69,28 @@ static CHECKPOINTS: LazyLock<HashMap<BlockHash, u32>> = LazyLock::new(|| {
 
 /// What is known of the block `hash` at `height` with no request:
 /// [`Proof::Holds`] where its height needs no proof, or is proven;
-/// [`Proof::False`] where the block is known at another height; `None`
-/// where its coinbase is to be read.
+/// [`Proof::False`] where it is a checkpoint of another height; `None`
+/// where its coinbase is to be read. So is that of a block this session
+/// has at another height: that one may be deduced from a tip whose own
+/// coinbase said a wrong height, and would refuse every honest server
+/// until the app starts again.
 pub(crate) fn known(network: Network, height: u32, hash: BlockHash) -> Option<Proof> {
     if network != Network::Mainnet {
         return Some(Proof::Holds);
     }
-    let at = CHECKPOINTS.get(&hash).copied().or_else(|| {
-        PROVEN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(network, hash))
-            .copied()
-    });
-    match at {
-        Some(at) if at == height => Some(Proof::Holds),
-        Some(_) => Some(Proof::False),
-        None if chained_before(height) == Some(hash) => Some(Proof::Holds),
-        None => None,
+    if let Some(at) = CHECKPOINTS.get(&hash) {
+        return Some(if *at == height {
+            Proof::Holds
+        } else {
+            Proof::False
+        });
     }
+    let proven = PROVEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(network, hash))
+        .copied();
+    (proven == Some(height) || chained_before(height) == Some(hash)).then_some(Proof::Holds)
 }
 
 /// Keeps `blocks`, each a height and the hash of the block there, as
