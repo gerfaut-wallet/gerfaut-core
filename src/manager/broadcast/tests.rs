@@ -488,6 +488,50 @@ async fn a_watched_coin_spent_in_a_block_blocks_the_send() {
     }
 }
 
+/// An address watched beside the descriptor wallet it belongs to lists
+/// the same coin: the wallet has the transaction that pays it, and what a
+/// server listed for the address does not take its place.
+#[tokio::test]
+async fn a_listing_does_not_replace_a_coin_the_wallet_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, funding, spender) = wallet_coin_spent(dir.path(), true).await;
+    let address = bdk_wallet::bitcoin::Address::from_script(
+        &funding.output[0].script_pubkey,
+        bdk_wallet::bitcoin::Network::Signet,
+    )
+    .unwrap();
+    let watch = manager
+        .add_wallet(
+            "Beside",
+            &crate::input::parse_input(&address.to_string()).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    {
+        let mut state = manager.state.lock().await;
+        let record = crate::manager::find_record_mut(&mut state.payload, &watch.id).unwrap();
+        record.address_state = Some(crate::wallet::AddressWatchState {
+            utxos: vec![crate::wallet::AddressUtxo {
+                txid: funding.compute_txid().to_string(),
+                vout: 0,
+                value_sats: 40_000,
+                height: Some(10),
+                timestamp: None,
+            }],
+            ..Default::default()
+        });
+    }
+    let preview = manager
+        .preview_transaction(&witnessed(spender), Network::Signet)
+        .await
+        .unwrap();
+    assert_eq!(preview.inputs[0].value_sats, Some(50_000));
+    assert!(!preview.amounts_listed);
+    let wallet = preview.inputs[0].wallet.as_ref().unwrap();
+    assert_eq!(wallet.name, "Cold");
+}
+
 /// The same coin spent by a transaction still in the mempool. Pasting
 /// that very transaction again is harmless, and the preview says it is
 /// already waiting, in amber; one that would replace it is the node's

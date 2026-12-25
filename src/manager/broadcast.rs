@@ -97,12 +97,17 @@ impl WalletManager {
                                     Satisfaction::of_descriptor(engine.public_descriptor(keychain))
                                 });
                             input_facts[i].prevout = Some(txout);
+                            input_facts[i].listed = false;
                             input_facts[i].wallet = Some(wallet_ref.clone());
                             input_facts[i].spent = Some(spender.is_some());
                             input_facts[i].spent_by = spender;
                         }
                         for (i, output) in decoded.tx.output.iter().enumerate() {
-                            if engine.is_mine(output.script_pubkey.clone()) {
+                            // Change of one wallet stays its change, in
+                            // whatever order the wallets are read.
+                            if !output_facts[i].change
+                                && engine.is_mine(output.script_pubkey.clone())
+                            {
                                 output_facts[i].wallet = Some(wallet_ref.clone());
                                 output_facts[i].change = engine
                                     .derivation_of_spk(output.script_pubkey.clone())
@@ -125,6 +130,12 @@ impl WalletManager {
                             .clone()
                             .unwrap_or_default();
                         for (i, outpoint) in outpoints.iter().enumerate() {
+                            // Held by a descriptor wallet too, which has
+                            // the transaction that pays it: a server's
+                            // figure does not take its place.
+                            if input_facts[i].prevout.is_some() && !input_facts[i].listed {
+                                continue;
+                            }
                             if let Some(utxo) = watch.utxos.iter().find(|u| {
                                 u.txid == outpoint.txid.to_string() && u.vout == outpoint.vout
                             }) {
@@ -141,7 +152,7 @@ impl WalletManager {
                             }
                         }
                         for (i, output) in decoded.tx.output.iter().enumerate() {
-                            if output.script_pubkey == script {
+                            if output_facts[i].wallet.is_none() && output.script_pubkey == script {
                                 output_facts[i].wallet = Some(wallet_ref.clone());
                             }
                         }
