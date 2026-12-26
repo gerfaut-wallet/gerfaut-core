@@ -44,13 +44,8 @@ pub(crate) async fn seeded(dir: &std::path::Path) -> (WalletManager, WalletMeta,
 
 /// A loopback port nothing listens on: a system Tor that is not
 /// there, without depending on what runs on this machine.
-pub(crate) async fn closed_port() -> String {
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    drop(listener);
-    address
+pub(crate) fn closed_port() -> String {
+    crate::testkit::closed_port().to_string()
 }
 
 /// A system Tor on loopback that answers a probe, then holds what is

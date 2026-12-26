@@ -552,7 +552,7 @@ async fn the_automatic_backend_through_tor_never_falls_back_to_the_clear() {
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::System,
-            socks_proxy: Some(closed_port().await),
+            socks_proxy: Some(closed_port()),
         })
         .await
         .unwrap();
@@ -631,7 +631,7 @@ async fn an_onion_backend_without_tor_fails_before_any_connection() {
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::System,
-            socks_proxy: Some(closed_port().await),
+            socks_proxy: Some(closed_port()),
         })
         .await
         .unwrap();
@@ -689,7 +689,7 @@ async fn a_backend_is_tested_as_stored() {
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::System,
-            socks_proxy: Some(closed_port().await),
+            socks_proxy: Some(closed_port()),
         })
         .await
         .unwrap();
@@ -800,7 +800,7 @@ async fn a_reading_under_way_leaves_the_clear_when_tor_is_asked_for() {
         manager
             .set_tor_settings(TorSettings {
                 mode: TorMode::System,
-                socks_proxy: Some(closed_port().await),
+                socks_proxy: Some(closed_port()),
             })
             .await
             .unwrap();
@@ -892,7 +892,7 @@ async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
         manager
             .set_tor_settings(TorSettings {
                 mode: TorMode::System,
-                socks_proxy: Some(closed_port().await),
+                socks_proxy: Some(closed_port()),
             })
             .await
             .unwrap();

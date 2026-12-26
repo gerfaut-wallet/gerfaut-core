@@ -1527,13 +1527,8 @@ async fn rotating(
 }
 
 /// An address on loopback nothing listens on: a server that is down.
-async fn nobody_there() -> String {
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{address}/api")
+fn nobody_there() -> String {
+    format!("http://{}/api", crate::testkit::closed_port())
 }
 
 /// A node's refusal is the answer: the broadcast stops there, says it,
@@ -1549,13 +1544,7 @@ async fn a_refusal_ends_the_broadcast_and_only_a_dead_server_passes_it_on() {
     let (walled, walled_log) = esplora_taking(Takes::Walled).await;
     let (_stand_in, manager) = rotating(
         dir.path(),
-        &[
-            nobody_there().await,
-            failing,
-            walled,
-            refusing,
-            taking.clone(),
-        ],
+        &[nobody_there(), failing, walled, refusing, taking.clone()],
     )
     .await;
     let error = manager
@@ -1581,7 +1570,7 @@ async fn a_refusal_ends_the_broadcast_and_only_a_dead_server_passes_it_on() {
     // Nothing refuses it: the first server that answers takes it.
     let dir = tempfile::tempdir().unwrap();
     drop(_stand_in);
-    let (_stand_in, manager) = rotating(dir.path(), &[nobody_there().await, taking]).await;
+    let (_stand_in, manager) = rotating(dir.path(), &[nobody_there(), taking]).await;
     let report = manager
         .broadcast_transaction(Network::Regtest, &signed(1))
         .await
@@ -1817,7 +1806,7 @@ async fn the_preview_asks_the_next_operator_only_when_one_fails() {
     );
     let knowing = esplora_knowing(funding.clone(), Unknown::NotFound).await;
     let (walled, _) = esplora_taking(Takes::Walled).await;
-    for first in [walled, nobody_there().await] {
+    for first in [walled, nobody_there()] {
         let dir = tempfile::tempdir().unwrap();
         let (_stand_in, manager) = rotating(dir.path(), &[first, knowing.clone()]).await;
         let preview = manager
@@ -1968,7 +1957,7 @@ async fn an_electrum_preview_keeps_one_connection_and_reads_from_the_coin_on() {
 #[tokio::test]
 async fn a_server_down_for_a_send_is_relegated_and_a_wall_is_not() {
     let (taking, _) = esplora_taking(Takes::Yes).await;
-    let down = nobody_there().await;
+    let down = nobody_there();
     let (walled, _) = esplora_taking(Takes::Walled).await;
     for (first, relegated) in [(down, true), (walled, false)] {
         let dir = tempfile::tempdir().unwrap();
@@ -2065,8 +2054,7 @@ async fn a_transaction_no_server_got_is_said_not_sent() {
         let (walled, _) = esplora_taking(Takes::Walled).await;
         let (last, _) = esplora_taking(last).await;
         let dir = tempfile::tempdir().unwrap();
-        let (_stand_in, manager) =
-            rotating(dir.path(), &[nobody_there().await, walled, last]).await;
+        let (_stand_in, manager) = rotating(dir.path(), &[nobody_there(), walled, last]).await;
         let error = manager
             .broadcast_transaction(Network::Regtest, &signed(1))
             .await

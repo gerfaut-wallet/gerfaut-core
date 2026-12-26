@@ -276,7 +276,7 @@ async fn without_tor_no_use_goes_in_the_clear() {
     let site = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let in_reach = format!("http://{}", site.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    let (manager, wallets) = through(dir.path(), &closed_port().await).await;
+    let (manager, wallets) = through(dir.path(), &closed_port()).await;
     let hex = signed(1);
 
     let of_tor = |error: CoreError| assert!(matches!(error, CoreError::Tor(_)), "{error}");

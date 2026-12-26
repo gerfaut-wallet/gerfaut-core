@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::chain::electrum::Target;
-use crate::testkit::{FakeElectrum, FakeMempool};
+use crate::testkit::{FakeElectrum, FakeMempool, closed_port};
 
 fn electrum(url: String) -> Vec<Endpoint> {
     vec![Endpoint::Electrum(Target::new(url, None))]
@@ -20,12 +20,6 @@ async fn failed(endpoints: &[Endpoint], proxy: Option<&str>) -> (BackendProblem,
         } => (problem, server_network),
         reached => panic!("expected a failure, got {reached:?}"),
     }
-}
-
-/// A port nothing listens on any more.
-async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    listener.local_addr().unwrap()
 }
 
 /// A server that answers whatever it is sent with `reply`, then hangs up.
@@ -119,7 +113,7 @@ async fn an_impossible_tip_is_a_bad_chain() {
 /// Nothing listening on the port: refused, not silent.
 #[tokio::test]
 async fn a_port_nothing_listens_on_is_refused() {
-    let address = closed_port().await;
+    let address = closed_port();
     let endpoints = electrum(format!("tcp://{address}"));
     assert_eq!(failed(&endpoints, None).await.0, BackendProblem::Refused);
 }
@@ -209,7 +203,7 @@ async fn an_onion_is_told_by_the_proxys_reply() {
         BackendProblem::NoAnswer
     );
     // A proxy that is not there is Tor's failure, not the server's.
-    let gone = closed_port().await;
+    let gone = closed_port();
     assert_eq!(
         failed(&at(50001), Some(&gone.to_string())).await.0,
         BackendProblem::Tor
@@ -220,7 +214,7 @@ async fn an_onion_is_told_by_the_proxys_reply() {
 /// the one named.
 #[tokio::test]
 async fn the_first_server_that_answers_is_named() {
-    let down = closed_port().await;
+    let down = closed_port();
     let server = FakeElectrum::start().await;
     let endpoints = vec![
         Endpoint::Electrum(Target::new(format!("tcp://{down}"), None)),
@@ -269,7 +263,7 @@ async fn an_esplora_address_that_is_wrong_is_named() {
         (BackendProblem::AnotherNetwork, Some(Network::Testnet4))
     );
 
-    let down = closed_port().await;
+    let down = closed_port();
     let refused = vec![Endpoint::Esplora(format!("http://{down}/api"))];
     assert_eq!(failed(&refused, None).await.0, BackendProblem::Refused);
 }

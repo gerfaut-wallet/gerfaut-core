@@ -120,7 +120,7 @@ async fn without_an_onion_backend_the_price_goes_straight() {
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::System,
-            socks_proxy: Some(closed_port().await),
+            socks_proxy: Some(closed_port()),
         })
         .await
         .unwrap();
@@ -229,7 +229,7 @@ async fn mempool_is_asked_at_its_onion_through_tor_and_nowhere_else() {
 #[tokio::test]
 async fn without_the_tor_it_needs_no_price_goes() {
     let dir = tempfile::tempdir().unwrap();
-    let manager = onion_manager(dir.path(), closed_port().await).await;
+    let manager = onion_manager(dir.path(), closed_port()).await;
     price_by(&manager, PriceSource::Coingecko, FiatCurrency::Eur).await;
 
     let started = Instant::now();
@@ -485,7 +485,7 @@ async fn a_closed_port_is_unreachable() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     price_by(&manager, PriceSource::Coingecko, FiatCurrency::Eur).await;
-    cut_off(&manager).await;
+    cut_off(&manager);
     assert!(unreached(&manager.fetch_price().await.unwrap()));
 }
 
@@ -554,8 +554,8 @@ async fn a_price_asked_for_follows_the_way_as_it_changes() {
 // --- the price across a restart ----------------------------------------
 
 /// Points the price at a port nothing listens on: no network.
-async fn cut_off(manager: &crate::WalletManager) {
-    let closed = format!("http://{}/api/v3", closed_port().await);
+fn cut_off(manager: &crate::WalletManager) {
+    let closed = format!("http://{}/api/v3", closed_port());
     manager
         .prices
         .point(|endpoints| endpoints.coingecko = closed);
@@ -600,7 +600,7 @@ async fn a_restart_without_network_shows_the_last_price() {
     drop(manager);
 
     let reopened = crate::manager::tests::support::manager(dir.path()).await;
-    cut_off(&reopened).await;
+    cut_off(&reopened);
     let reading = reopened.fetch_price().await.unwrap();
     let PriceReading::Kept { quote, trouble } = &reading else {
         panic!("{reading:?}");
@@ -627,7 +627,7 @@ async fn a_stored_price_past_six_hours_is_not_shown() {
     drop(manager);
 
     let reopened = crate::manager::tests::support::manager(dir.path()).await;
-    cut_off(&reopened).await;
+    cut_off(&reopened);
     let reading = reopened.fetch_price().await.unwrap();
     assert!(
         matches!(reading, PriceReading::Missing { .. }),

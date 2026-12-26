@@ -197,7 +197,7 @@ async fn a_connection_that_waits_is_closed_as_the_way_changes() {
     let (manager, [_, watch, _]) = watching(dir.path(), &server).await;
     let no_tor = TorSettings {
         mode: TorMode::System,
-        socks_proxy: Some(closed_port().await),
+        socks_proxy: Some(closed_port()),
     };
     manager.set_tor_settings(no_tor).await.unwrap();
     let slot = {

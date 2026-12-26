@@ -24,6 +24,17 @@ use crate::chain::BackendConfig;
 pub(crate) const ADDRESS: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
 pub(crate) const ADDRESS_SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
 
+/// A loopback port nothing listens on. It stays bound until the process
+/// ends: let go, it would soon be the server of another test, which
+/// would then hear from this one.
+pub(crate) fn closed_port() -> SocketAddr {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let address = socket.local_addr().unwrap();
+    std::mem::forget(socket);
+    address
+}
+
 thread_local! {
     /// The txid of the last payment [`esplora_payment`] built under each
     /// label, on this thread: a test runs on a thread of its own.

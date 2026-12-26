@@ -530,7 +530,7 @@ async fn a_day_without_the_tor_it_needs_is_not_spent() {
     let releases = Releases::start("v0.2.0").await;
     let dir = tempfile::tempdir().unwrap();
     let manager = opened_yesterday(dir.path(), &releases).await;
-    through_tor(&manager, closed_port().await).await;
+    through_tor(&manager, closed_port()).await;
 
     let status = releases.session(&manager, "0.1.0", NOW).await;
     assert!(status.tor_unavailable);
@@ -606,7 +606,7 @@ async fn a_check_dropped_for_a_tor_that_is_not_there_gives_its_day_back() {
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::System,
-            socks_proxy: Some(closed_port().await),
+            socks_proxy: Some(closed_port()),
         })
         .await
         .unwrap();
@@ -636,7 +636,7 @@ async fn a_session_never_starts_the_built_in_tor() {
     let releases = Releases::start("v0.2.0").await;
     let dir = tempfile::tempdir().unwrap();
     let manager = opened_yesterday(dir.path(), &releases).await;
-    through_tor(&manager, closed_port().await).await;
+    through_tor(&manager, closed_port()).await;
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::Embedded,

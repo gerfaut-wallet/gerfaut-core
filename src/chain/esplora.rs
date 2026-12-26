@@ -1841,9 +1841,7 @@ mod error_tests {
 
     #[tokio::test]
     async fn a_closed_port_is_a_failure_to_connect() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        let address = crate::testkit::closed_port();
         let client = build(&format!("http://{address}"), None, PATIENT).unwrap();
         let error = client.height().await.unwrap_err();
         assert_eq!(error, "could not connect");

@@ -888,11 +888,8 @@ mod tests {
     use super::*;
 
     /// A loopback port nothing listens on.
-    async fn closed_port() -> String {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        address.to_string()
+    fn closed_port() -> String {
+        crate::testkit::closed_port().to_string()
     }
 
     /// A server that answers the SOCKS5 greeting the way Tor does.
@@ -1180,7 +1177,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_probe_says_no_quickly_on_a_closed_port() {
-        let address = closed_port().await;
+        let address = closed_port();
         let started = Instant::now();
         assert!(!probe(&address).await);
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1263,7 +1260,7 @@ mod tests {
                 "{method:?} {verdict:?}"
             );
         }
-        assert_eq!(takes_credentials(&closed_port().await).await, None);
+        assert_eq!(takes_credentials(&closed_port()).await, None);
         // It takes connections, and nobody ever reads them.
         let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = silent.local_addr().unwrap().to_string();
