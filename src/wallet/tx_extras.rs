@@ -30,7 +30,8 @@ pub struct TxExtras {
     pub is_coinbase: bool,
     /// Mining pool recognized from the coinbase signature script.
     pub coinbase_pool: Option<String>,
-    /// Block height committed in the coinbase input (BIP-34).
+    /// Block height committed in the coinbase input (BIP-34), as read:
+    /// see [`TxExtras::in_block`].
     pub coinbase_height: Option<u32>,
     /// Printable text left in the coinbase signature script.
     pub coinbase_tag: Option<String>,
@@ -83,6 +84,17 @@ const POOL_TAGS: &[(&str, &str)] = &[
     ("carbonnegative", "Carbon Negative"),
     ("ultimus", "ULTIMUSPOOL"),
 ];
+
+impl TxExtras {
+    /// The facts of a transaction confirmed at `height`. Before BIP-34 a
+    /// coinbase starts with whatever its miner wrote, often the
+    /// difficulty, which reads as a height all the same: only the height
+    /// of its own block is one.
+    pub(crate) fn in_block(mut self, height: Option<u32>) -> Self {
+        self.coinbase_height = self.coinbase_height.filter(|read| Some(*read) == height);
+        self
+    }
+}
 
 /// Derive every extra fact from a full transaction. `prevout` answers
 /// with the spent output when the wallet knows it.
