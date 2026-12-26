@@ -2396,8 +2396,7 @@ fn previews() -> Vec<(&'static str, TxPreview)> {
                     spent: Some(true),
                     spent_by: Some(broadcast::SpentBy {
                         txid: Txid::from_str(&txid("earlier")).expect("a txid"),
-                        confirmed: true,
-                        verified: true,
+                        place: broadcast::SpentIn::Block,
                     }),
                     ..mine.clone()
                 },
@@ -2411,8 +2410,7 @@ fn previews() -> Vec<(&'static str, TxPreview)> {
                     spent: Some(true),
                     spent_by: Some(broadcast::SpentBy {
                         txid: spend(true).tx.compute_txid(),
-                        confirmed: false,
-                        verified: true,
+                        place: broadcast::SpentIn::Mempool,
                     }),
                     ..mine.clone()
                 },

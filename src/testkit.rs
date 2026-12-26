@@ -1068,6 +1068,9 @@ pub(crate) struct MempoolState {
     /// The block time a history lists a transaction with, by txid, in
     /// place of the time of its block's header.
     pub listed_times: HashMap<String, u64>,
+    /// The transaction that spends a coin, as `/outspend` tells it: its
+    /// txid and status, by `txid/outspend/vout`.
+    pub outspends: HashMap<String, Value>,
 }
 
 /// The headers of the chain the fake mempool serves, by height: see
@@ -1492,6 +1495,19 @@ impl FakeMempool {
                         "Transaction not found or is unconfirmed".to_owned(),
                     ),
                 }
+            } else if let Some(spender) = path
+                .rsplit_once("/tx/")
+                .and_then(|(_, coin)| state.outspends.get(coin))
+            {
+                let spender = state.as_listed(&chain, spender);
+                (
+                    "200 OK",
+                    json!({
+                        "spent": true, "txid": spender["txid"], "vin": 0,
+                        "status": spender["status"],
+                    })
+                    .to_string(),
+                )
             } else if path.ends_with("/blocks/tip/hash") {
                 state.tips_asked.push(std::time::Instant::now());
                 ("200 OK", state.block_id(&chain, state.tip))

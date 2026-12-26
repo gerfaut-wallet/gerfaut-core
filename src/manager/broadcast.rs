@@ -11,7 +11,7 @@ use bdk_wallet::chain::CanonicalizationParams;
 
 use crate::broadcast::{
     self, BroadcastReport, BroadcastStatus, InputFacts, OutputFacts, RecentBroadcast, Satisfaction,
-    SpentBy, TxPreview, WalletRef,
+    SpentBy, SpentIn, TxPreview, WalletRef,
 };
 use crate::chain::tor::TorUse;
 use crate::chain::{self, Failure, Purpose};
@@ -242,7 +242,7 @@ impl WalletManager {
                 }
                 let coins: Vec<OutPoint> = asked.iter().map(|&i| outpoints[i]).collect();
                 let (answers, failed) =
-                    chain::fetch_prevouts(endpoint, &coins, proxy.as_deref()).await;
+                    chain::fetch_prevouts(endpoint, network, &coins, proxy.as_deref()).await;
                 if !answers.is_empty() {
                     self.note_send(endpoint, &failures);
                 }
@@ -630,8 +630,11 @@ fn wallet_coins(
             let spender = spenders.iter().find_map(|txid| {
                 canonical.get(txid).map(|&(_, confirmed)| SpentBy {
                     txid: *txid,
-                    confirmed,
-                    verified: true,
+                    place: if confirmed {
+                        SpentIn::Block
+                    } else {
+                        SpentIn::Mempool
+                    },
                 })
             });
             Some((txout.clone(), spender))

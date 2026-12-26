@@ -1525,6 +1525,16 @@ pub(crate) struct PrevoutFacts {
     pub spent_by: Option<crate::broadcast::SpentBy>,
 }
 
+/// What a server proved, while it was asked about the coins of one
+/// transaction, of the blocks it says they are spent in: its tip, and
+/// whether each spender is in its block. Coins that one transaction
+/// spent together cost one proof.
+#[derive(Default)]
+pub(crate) struct SpendProofs {
+    pub tip: Option<u32>,
+    pub spenders: HashMap<Txid, bool>,
+}
+
 /// What one endpoint knows about the coins at `outpoints`, asked in turn
 /// over one connection (one HTTP client, one Electrum session): the facts
 /// of the coins it answered about, in order, and the failure that stopped
@@ -1532,6 +1542,7 @@ pub(crate) struct PrevoutFacts {
 /// here: those coins go to the next endpoint.
 pub(crate) async fn fetch_prevouts(
     endpoint: &Endpoint,
+    network: Network,
     outpoints: &[OutPoint],
     proxy: Option<&str>,
 ) -> (Vec<PrevoutFacts>, Option<Failure>) {
@@ -1542,8 +1553,9 @@ pub(crate) async fn fetch_prevouts(
                 Err(text) => return (Vec::new(), Some(Failure::Transport(text))),
             };
             let mut facts = Vec::with_capacity(outpoints.len());
+            let mut proofs = SpendProofs::default();
             for outpoint in outpoints {
-                match esplora::fetch_prevout(&client, *outpoint).await {
+                match esplora::fetch_prevout(&client, network, *outpoint, &mut proofs).await {
                     Ok(fact) => facts.push(PrevoutFacts {
                         txout: fact.txout,
                         spent: fact.spent,
@@ -1555,7 +1567,7 @@ pub(crate) async fn fetch_prevouts(
             (facts, None)
         }
         Endpoint::Electrum(target) => {
-            electrum::fetch_prevouts(target, outpoints.to_vec(), proxy).await
+            electrum::fetch_prevouts(target, network, outpoints.to_vec(), proxy).await
         }
     }
 }

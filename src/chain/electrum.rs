@@ -20,7 +20,8 @@ use self::reads::Entry;
 use self::rpc::{CallError, Connection};
 use self::spare::Spare;
 use super::tls::{self, Verdict};
-use super::{Failure, Fault, Plan, within};
+use super::{Failure, Fault, Plan, SpendProofs, within};
+use crate::broadcast::{SpentBy, SpentIn};
 use crate::network::Network;
 
 pub(crate) mod address;
@@ -390,7 +391,9 @@ const SPENDER_LOOKUPS: usize = 32;
 /// is still there, and when it is not, the script's history holds the
 /// transaction that spends it, which is read, its txid checked, to see
 /// it does. The same server, about a script it already knows from the
-/// transaction it just served: nobody new learns anything.
+/// transaction it just served: nobody new learns anything. A spend it
+/// lists in a block is held to the proof of a confirmation
+/// ([`proven_on`]).
 ///
 /// Every coin of a preview goes over one connection, in turn: a
 /// consolidation of dozens of inputs costs one handshake, not one each.
@@ -398,6 +401,7 @@ const SPENDER_LOOKUPS: usize = 32;
 /// stopped the rest, if one did: those go to the next endpoint.
 pub(crate) async fn fetch_prevouts(
     target: &Target,
+    network: Network,
     outpoints: Vec<OutPoint>,
     proxy: Option<&str>,
 ) -> (Vec<crate::chain::PrevoutFacts>, Option<Failure>) {
@@ -407,8 +411,9 @@ pub(crate) async fn fetch_prevouts(
     let mut facts = Vec::with_capacity(outpoints.len());
     let read = within(deadline, async {
         let mut connection = Connection::open(target, proxy).await?;
+        let mut proofs = SpendProofs::default();
         for outpoint in outpoints {
-            facts.push(prevout_on(&mut connection, outpoint).await?);
+            facts.push(prevout_on(&mut connection, network, outpoint, &mut proofs).await?);
         }
         Ok(())
     })
@@ -421,14 +426,18 @@ pub(crate) async fn fetch_prevouts(
 /// unknown; anything else that fails is the way there failing.
 async fn prevout_on(
     connection: &mut Connection,
+    network: Network,
     outpoint: OutPoint,
+    proofs: &mut SpendProofs,
 ) -> Result<crate::chain::PrevoutFacts, Fault> {
     let txout = match tx_on(connection, outpoint.txid).await? {
         Some(tx) => crate::chain::output_at(&tx, outpoint)?,
         None => None,
     };
     let (spent, spent_by) = match &txout {
-        Some(txout) => spent_status(connection, outpoint, &txout.script_pubkey).await,
+        Some(txout) => {
+            spent_status(connection, network, outpoint, &txout.script_pubkey, proofs).await
+        }
         None => (None, None),
     };
     Ok(crate::chain::PrevoutFacts {
@@ -444,9 +453,11 @@ async fn prevout_on(
 /// broadcast back.
 async fn spent_status(
     connection: &mut Connection,
+    network: Network,
     outpoint: OutPoint,
     script: &bdk_wallet::bitcoin::Script,
-) -> (Option<bool>, Option<crate::broadcast::SpentBy>) {
+    proofs: &mut SpendProofs,
+) -> (Option<bool>, Option<SpentBy>) {
     #[derive(Deserialize)]
     struct Coin {
         tx_hash: Txid,
@@ -498,16 +509,19 @@ async fn spent_status(
     };
     for (tx, (txid, height)) in txs.iter().zip(&candidates) {
         if crate::chain::spends(tx, *txid, outpoint) {
-            return (
-                Some(true),
-                Some(crate::broadcast::SpentBy {
-                    txid: *txid,
-                    // 0 and -1 are the mempool, the latter with a parent
-                    // there too.
-                    confirmed: *height > 0,
-                    verified: true,
-                }),
-            );
+            // 0 and -1 are the mempool, the latter with a parent there
+            // too.
+            let place = match u32::try_from(*height) {
+                Ok(height) if height > 0 => {
+                    if spend_proven(connection, network, *txid, height, proofs).await {
+                        SpentIn::Block
+                    } else {
+                        SpentIn::BlockUnproven
+                    }
+                }
+                _ => SpentIn::Mempool,
+            };
+            return (Some(true), Some(SpentBy { txid: *txid, place }));
         }
     }
     if read < candidates.len() {
@@ -518,6 +532,36 @@ async fn spent_status(
     // Not among its coins, and nothing in its history spends it: the two
     // answers disagree, and neither is taken.
     (None, None)
+}
+
+/// Whether the server proves that `txid`, which spends a coin, is in the
+/// block at `height`, as [`tx_standing`] has it prove a confirmation. One
+/// that fails, refuses or proves something else has only its word: the
+/// coin is said spent all the same, and holds nothing back.
+async fn spend_proven(
+    connection: &mut Connection,
+    network: Network,
+    txid: Txid,
+    height: u32,
+    proofs: &mut SpendProofs,
+) -> bool {
+    if let Some(proven) = proofs.spenders.get(&txid) {
+        return *proven;
+    }
+    let proof = async {
+        let tip = match proofs.tip {
+            Some(tip) => tip,
+            None => {
+                let announced = reads::announced_tip(connection).await?;
+                let tip = reads::proven_tip(connection, network, announced).await?;
+                *proofs.tip.insert(tip)
+            }
+        };
+        proven_on(connection, network, txid, height, tip).await
+    };
+    let proven = proof.await.unwrap_or(false);
+    proofs.spenders.insert(txid, proven);
+    proven
 }
 
 /// The height of the server's tip, proven as a sync's is
@@ -1549,7 +1593,13 @@ mod tests {
         let pizza: Txid = "a1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d"
             .parse()
             .unwrap();
-        let (facts, failed) = fetch_prevouts(&accepted, vec![OutPoint::new(pizza, 0)], None).await;
+        let (facts, failed) = fetch_prevouts(
+            &accepted,
+            Network::Mainnet,
+            vec![OutPoint::new(pizza, 0)],
+            None,
+        )
+        .await;
         assert_eq!(
             failed, None,
             "an accepted certificate carries Electrum traffic"

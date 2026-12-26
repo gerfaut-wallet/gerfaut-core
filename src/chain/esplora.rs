@@ -13,7 +13,8 @@ pub(crate) mod sync;
 
 use page::PageTx;
 
-use crate::chain::{Failure, Fault, IoOutage};
+use crate::broadcast::{SpentBy, SpentIn};
+use crate::chain::{Failure, Fault, IoOutage, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
 use crate::wallet::{AddressTx, AddressUtxo, AddressWatchState, tx_extras};
@@ -1472,7 +1473,9 @@ pub(crate) struct PrevoutFacts {
 /// not know the transaction at all.
 pub(crate) async fn fetch_prevout(
     client: &Client,
+    network: Network,
     outpoint: OutPoint,
+    proofs: &mut SpendProofs,
 ) -> Result<PrevoutFacts, Failure> {
     // Nothing a lookup gets back is the node's verdict on a transaction:
     // whatever fails is the way there failing.
@@ -1499,17 +1502,25 @@ pub(crate) async fn fetch_prevout(
     // in a block.
     let spent_by =
         match status.and_then(|status| match (status.spent, status.txid, status.status) {
-            (true, Some(txid), Some(standing)) => Some((txid, standing.confirmed)),
+            (true, Some(txid), Some(standing)) => Some((txid, standing)),
             _ => None,
         }) {
             // A spend in a block holds the broadcast back: the server shows
-            // the transaction that makes it, and it has to spend this coin.
-            // One in the mempool holds nothing back, and costs no request.
-            Some((txid, confirmed)) => Some(crate::broadcast::SpentBy {
-                txid,
-                confirmed,
-                verified: confirmed && shows_spend(client, txid, outpoint).await,
-            }),
+            // the transaction that makes it, which has to spend this coin,
+            // and proves its block. One in the mempool holds nothing back,
+            // and costs no request.
+            Some((txid, standing)) => {
+                let place = if !standing.confirmed {
+                    SpentIn::Mempool
+                } else if !shows_spend(client, txid, outpoint).await {
+                    SpentIn::BlockUnseen
+                } else if spend_proven(client, network, txid, &standing, proofs).await {
+                    SpentIn::Block
+                } else {
+                    SpentIn::BlockUnproven
+                };
+                Some(SpentBy { txid, place })
+            }
             None => None,
         };
     Ok(PrevoutFacts {
@@ -1527,6 +1538,38 @@ async fn shows_spend(client: &Client, txid: Txid, outpoint: OutPoint) -> bool {
         Ok(Some(tx)) => crate::chain::spends(&tx, txid, outpoint),
         _ => false,
     }
+}
+
+/// Whether the server proves that `txid`, which spends a coin, is in the
+/// block `standing` names, as [`tx_standing`] has it prove a confirmation.
+/// One that fails, refuses or proves something else has only its word:
+/// the coin is said spent all the same, and holds nothing back.
+async fn spend_proven(
+    client: &Client,
+    network: Network,
+    txid: Txid,
+    standing: &api::TxStatus,
+    proofs: &mut SpendProofs,
+) -> bool {
+    if let Some(proven) = proofs.spenders.get(&txid) {
+        return *proven;
+    }
+    let (Some(height), Some(hash)) = (standing.block_height, standing.block_hash) else {
+        return false;
+    };
+    let block = bdk_wallet::chain::BlockId { height, hash };
+    let proof = async {
+        let tip = match proofs.tip {
+            Some(tip) => tip,
+            None => *proofs.tip.insert(sync::proven_tip(client, network).await?),
+        };
+        sync::prove_confirmations(client, network, tip, &[(txid, block)]).await
+    };
+    let proven = proof
+        .await
+        .is_ok_and(|times| times.first().is_some_and(Option::is_some));
+    proofs.spenders.insert(txid, proven);
+    proven
 }
 
 /// Where a transaction stands: unknown, in the mempool, or at a height.
