@@ -1418,18 +1418,17 @@ async fn live_leaves_a_server_that_stopped_seeing_blocks() {
     assert!(rotation.state.lock().unwrap().paths.is_empty());
 }
 
-/// No block anywhere, a long wait the chain does have once in a while:
-/// the other server's tip is the same, and the session stays where it
-/// is, asking again after the same wait. A block the server announces
-/// puts the next look that much later.
+/// A block the server announces puts the look at another one that much
+/// later.
 #[tokio::test]
-async fn live_stays_through_a_long_wait_for_a_block() {
+async fn live_asks_nowhere_else_while_blocks_come() {
     let rotation = FakeMempool::start(false, 0).await;
     let (listened, other) = (FakeElectrum::start().await, FakeElectrum::start().await);
     let _stand_in = automatic(&rotation, &[&listened, &other]);
-    // Room for a loaded machine: a block comes a quarter of the wait
-    // after the one before.
-    let stale = Duration::from_secs(1);
+    // Two blocks come within the first wait, which ends halfway to the
+    // third: on a loaded machine too, that leaves the time to ask, were
+    // the blocks not to count.
+    let stale = Duration::from_secs(4);
     let (watch, mut events) = LiveWatch::start_with(
         config(BackendConfig::default()),
         vec![wallet("a", &[1], &[], false)],
@@ -1439,9 +1438,8 @@ async fn live_stays_through_a_long_wait_for_a_block() {
         s.state == WatchState::Connected && s.pushed_scripts == 1
     })
     .await;
-    // Blocks well within the wait: nothing is asked elsewhere.
-    for height in 101..=104 {
-        tokio::time::sleep(stale / 4).await;
+    for height in 101..=103 {
+        tokio::time::sleep(stale * 2 / 5).await;
         block(&listened, height);
         other.state.lock().unwrap().height = height;
         assert_eq!(
@@ -1450,8 +1448,43 @@ async fn live_stays_through_a_long_wait_for_a_block() {
         );
     }
     assert!(other.subscriptions().is_empty(), "asked while blocks came");
-    // Then none: the tip is read there, twice, and found level.
+}
+
+/// No block anywhere, a long wait the chain does have once in a while:
+/// the other server's tip is the same, and the session stays where it
+/// is, asking again after the same wait, and so again after a block.
+#[tokio::test]
+async fn live_stays_through_a_long_wait_for_a_block() {
+    let rotation = FakeMempool::start(false, 0).await;
+    let (listened, other) = (FakeElectrum::start().await, FakeElectrum::start().await);
+    let _stand_in = automatic(&rotation, &[&listened, &other]);
+    let (watch, mut events) = LiveWatch::start_with(
+        config(BackendConfig::default()),
+        vec![wallet("a", &[1], &[], false)],
+        Some(Timings {
+            stale: Duration::from_millis(300),
+            ..timings()
+        }),
+    );
+    until(&watch, "connected", |s| {
+        s.state == WatchState::Connected && s.pushed_scripts == 1
+    })
+    .await;
+    // The tip is read there, twice, and found level.
     within("two looks", WAIT, || other.subscriptions().len() >= 2).await;
+    // A block, then none again: the first look since may have begun
+    // before it, the second has not.
+    other.state.lock().unwrap().height = 101;
+    block(&listened, 101);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 101 }
+    );
+    let asked = other.subscriptions().len();
+    within("two looks after a block", WAIT, || {
+        other.subscriptions().len() >= asked + 2
+    })
+    .await;
     assert!(other.subscriptions().iter().all(Vec::is_empty));
     assert_eq!(listened.subscriptions().len(), 1, "the session moved");
     assert_eq!(

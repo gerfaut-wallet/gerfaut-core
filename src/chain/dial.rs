@@ -598,10 +598,12 @@ mod tests {
         let peers: Vec<_> = (1..=9).map(|n| (v4(n), Peer::Silent)).collect();
         let (connected, _, log) = dial(&peers, Duration::from_millis(1900));
         assert_eq!(connected.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        // Seven would start in that time without the bound. A busy machine
-        // starts fewer than five, never more.
+        // Eight would start in that time without the bound. A busy machine
+        // starts fewer than five, never more, and their threads note it in
+        // any order.
         assert!(log.most.load(SeqCst) <= AT_ONCE);
-        assert!([v4(1), v4(2), v4(3), v4(4), v4(5)].starts_with(&log.order()));
+        let first = [v4(1), v4(2), v4(3), v4(4), v4(5)];
+        assert!(log.order().iter().all(|started| first.contains(started)));
     }
 
     /// However many addresses ignore it, no more than [`AT_ONCE`]
