@@ -157,14 +157,22 @@ impl WalletManager {
                 .into_iter()
                 .map(|(index, fate)| {
                     let wallet = &payload.wallets[index];
+                    let name = restored_name(index, &wallet.name);
+                    let restored = matches!(fate, Fate::Restored(_));
                     BackupWalletPreview {
                         index: index as u32,
-                        name: restored_name(index, &wallet.name),
+                        name_taken: restored
+                            && state.payload.wallets.iter().any(|record| {
+                                record.meta.network == wallet.network
+                                    && record.meta.name.to_lowercase() == name.to_lowercase()
+                            }),
+                        live_pinned: restored && wallet.live_pinned,
+                        name,
                         network: wallet.network,
                         kind: wallet.kind.clone(),
                         already_watched: matches!(fate, Fate::Watched),
                         timelock_alerts: Some(wallet.timelock_alerts)
-                            .filter(|own| matches!(fate, Fate::Restored(_)) && !own.is_default()),
+                            .filter(|own| restored && !own.is_default()),
                         last_receive_index: match &fate {
                             Fate::Watched => moves_up_to(index),
                             Fate::Restored(Some(engine)) => {
