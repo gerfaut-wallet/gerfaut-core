@@ -872,6 +872,10 @@ pub(crate) fn tx_detail(
     let vsize = tx.vsize() as u64;
     let extras = tx_extras::analyze(&tx, |outpoint| {
         wallet.tx_graph().get_txout(*outpoint).cloned()
+    })
+    .in_block(match status {
+        TxStatus::Confirmed { height, .. } => Some(height),
+        TxStatus::Pending => None,
     });
     Ok(TxDetail {
         summary: summary(
@@ -1311,7 +1315,7 @@ pub(crate) fn address_tx_detail(state: &AddressWatchState, txid: &str) -> CoreRe
             .fee_sats
             .filter(|_| tx.vsize > 0)
             .map(|fee| fee as f64 / tx.vsize as f64),
-        extras: tx.extras.clone(),
+        extras: tx.extras.clone().map(|extras| extras.in_block(tx.height)),
         reused_addresses: Vec::new(),
     })
 }
@@ -1373,6 +1377,85 @@ pub(crate) fn address_utxos(state: &AddressWatchState, address: &str) -> Vec<Utx
 mod tests {
     use super::*;
     use crate::wallet::snapshot::NewTx;
+
+    /// Before BIP-34 the script of a coinbase starts with whatever the
+    /// miner wrote, often the difficulty: only the height of the block
+    /// the transaction is in is a height. A wallet synced by an earlier
+    /// version holds such a number: it is not shown either.
+    #[test]
+    fn a_coinbase_gives_no_height_but_its_block_s() {
+        let shown = |written: u32, height: Option<u32>| {
+            let state = AddressWatchState {
+                txs: vec![AddressTx {
+                    extras: Some(tx_extras::TxExtras {
+                        is_coinbase: true,
+                        coinbase_height: Some(written),
+                        ..Default::default()
+                    }),
+                    ..address_tx("reward", 5_000_000_000, height)
+                }],
+                tip_height: 300_000,
+                ..Default::default()
+            };
+            let detail = address_tx_detail(&state, "reward").unwrap();
+            detail.extras.unwrap().coinbase_height
+        };
+        assert_eq!(shown(0x1d00_ffff, Some(1_000)), None);
+        assert_eq!(shown(0x1d00_ffff, None), None);
+        assert_eq!(shown(230_000, Some(230_000)), Some(230_000));
+    }
+
+    /// The same for a wallet with descriptors, which reads the coinbase
+    /// itself.
+    #[test]
+    fn a_coinbase_paid_to_a_descriptor_gives_no_height_but_its_block_s() {
+        use bdk_wallet::bitcoin::hashes::Hash;
+        use bdk_wallet::bitcoin::{
+            Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, absolute, transaction,
+        };
+        use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+        let shown = |mined_at: u32| {
+            let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
+                .network(bdk_wallet::bitcoin::Network::Signet)
+                .create_wallet_no_persist()
+                .unwrap();
+            let paid = wallet.peek_address(KeychainKind::External, 0).address;
+            let reward = Transaction {
+                version: transaction::Version::ONE,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    // The height 230,000 as BIP-34 writes it.
+                    script_sig: ScriptBuf::from_bytes(vec![0x03, 0x70, 0x82, 0x03]),
+                    ..TxIn::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(5_000_000_000),
+                    script_pubkey: paid.script_pubkey(),
+                }],
+            };
+            let txid = reward.compute_txid();
+            let block_id = BlockId {
+                height: mined_at,
+                hash: BlockHash::from_byte_array([1; 32]),
+            };
+            let mut update = bdk_wallet::Update {
+                chain: Some(wallet.latest_checkpoint().push(block_id).unwrap()),
+                ..Default::default()
+            };
+            let anchor = ConfirmationBlockTime {
+                block_id,
+                confirmation_time: 1_700_000_000,
+            };
+            update.tx_update.anchors.insert((anchor, txid));
+            update.tx_update.txs.push(reward.into());
+            wallet.apply_update(update).unwrap();
+            let detail = tx_detail(&wallet, Network::Signet, &txid.to_string()).unwrap();
+            detail.extras.unwrap().coinbase_height
+        };
+        assert_eq!(shown(230_000), Some(230_000));
+        assert_eq!(shown(1_000), None);
+    }
 
     /// A coinbase input carries the null outpoint the consensus rules
     /// require. It must never reach a screen as an identifier: the

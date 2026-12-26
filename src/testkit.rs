@@ -1071,6 +1071,9 @@ pub(crate) struct MempoolState {
     /// The transaction that spends a coin, as `/outspend` tells it: its
     /// txid and status, by `txid/outspend/vout`.
     pub outspends: HashMap<String, Value>,
+    /// How long the server takes to answer a list of scripts to track,
+    /// reading nothing else meanwhile, and a lookup of a script.
+    pub slow: std::time::Duration,
 }
 
 /// The headers of the chain the fake mempool serves, by height: see
@@ -1404,6 +1407,10 @@ impl FakeMempool {
                             None
                         }
                     };
+                    let slow = state.lock().unwrap().slow;
+                    if request.get("track-scriptpubkeys").is_some() {
+                        tokio::time::sleep(slow).await;
+                    }
                     if let Some(answer) = answer
                         && socket.send(Message::text(answer.to_string())).await.is_err()
                     {
@@ -1629,6 +1636,10 @@ impl FakeMempool {
                 ("404 Not Found", "Not Found".to_owned())
             }
         };
+        let slow = state.lock().unwrap().slow;
+        if path.contains("/scripthash/") {
+            tokio::time::sleep(slow).await;
+        }
         let body = raw.unwrap_or_else(|| body.into_bytes());
         let mut answer = format!(
             "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",

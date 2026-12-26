@@ -44,6 +44,33 @@ const TRACK_MAX: usize = 45_000;
 
 type Socket = WebSocketStream<BoxStream>;
 
+/// The scripts asked for on one connection.
+#[derive(Default)]
+struct Tracking {
+    /// The last list sent.
+    scripts: Vec<String>,
+    /// How long each list sent was, oldest first, but those a refusal has
+    /// settled: the server refuses a list in the order it reads them, and
+    /// says nothing of one it takes.
+    sent: Vec<usize>,
+}
+
+impl Tracking {
+    /// How many scripts the server takes, once it has refused a list
+    /// naming `named`. The refusal is of the oldest list longer than that:
+    /// a second one, for a list sent before the first came back, says
+    /// nothing new. A server that names no number, or one its lists kept
+    /// to, is asked for none.
+    fn limit(&mut self, named: Option<usize>, known: Option<usize>) -> usize {
+        let refused = named.and_then(|limit| {
+            let at = self.sent.iter().position(|len| *len > limit)?;
+            self.sent.drain(..=at);
+            Some(limit)
+        });
+        refused.unwrap_or(0).min(known.unwrap_or(usize::MAX))
+    }
+}
+
 /// The WebSocket address of an Esplora base address, the host and port
 /// to connect to, and what to lay over the socket.
 fn address(base: &str) -> Result<(Url, String, u16, bool), String> {
@@ -148,7 +175,7 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
         status.pushed_scripts = 0;
         status.server_software = None;
     });
-    let mut tracked: Vec<String> = Vec::new();
+    let mut tracked = Tracking::default();
     let want = json!({ "action": "want", "data": ["blocks"] });
     if let Err(detail) = say(&mut socket, &want).await {
         return Exit::Lost(detail);
@@ -173,8 +200,8 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
                     hub.alive();
                     pong_by = None;
                     match read(hub, text.as_str()) {
-                        Some(limit) => {
-                            hub.track_limit = Some(limit);
+                        Some(Refusal(named)) => {
+                            hub.track_limit = Some(tracked.limit(named, hub.track_limit));
                             track(hub, &mut socket, &mut tracked).await
                         }
                         None => Ok(()),
@@ -220,7 +247,7 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
             }
             () = tokio::time::sleep_until(next_round) => {
                 // The scripts the server does not push, and only those.
-                let plan = poller.plan(&hub.watched, &mut hub.turns, tracked.len(), 0);
+                let plan = poller.plan(&hub.watched, &mut hub.turns, tracked.scripts.len(), 0);
                 match hub.during(plan.check()).await {
                     Ok(Ok(found)) => poll::apply(hub, found),
                     // The REST side failing does not end a push
@@ -233,7 +260,8 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
                 }
                 let every = hub.timings.poll;
                 next_round = Instant::now() + hub.pace(endpoint).wait(every, Instant::now());
-                Ok(())
+                // The list may have changed during the round.
+                track(hub, &mut socket, &mut tracked).await
             }
             () = super::sleep_until(pong_by), if pong_by.is_some() => {
                 Err("the server stopped answering".to_owned())
@@ -247,18 +275,15 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
 
 /// Asks the server to track the head of the list, as long as its limit
 /// allows, when that differs from what it tracks already.
-async fn track(
-    hub: &mut Hub,
-    socket: &mut Socket,
-    tracked: &mut Vec<String>,
-) -> Result<(), String> {
+async fn track(hub: &mut Hub, socket: &mut Socket, tracked: &mut Tracking) -> Result<(), String> {
     let wanted = head(&hub.watched, hub.track_limit.unwrap_or(FIRST_ASK));
-    if wanted == *tracked {
+    if wanted == tracked.scripts {
         return Ok(());
     }
     say(socket, &json!({ "track-scriptpubkeys": wanted })).await?;
-    *tracked = wanted;
-    let pushed = tracked.len() as u32;
+    tracked.sent.push(wanted.len());
+    tracked.scripts = wanted;
+    let pushed = tracked.scripts.len() as u32;
     hub.set_status(|status| status.pushed_scripts = pushed);
     Ok(())
 }
@@ -303,9 +328,11 @@ struct Height {
     height: Option<u32>,
 }
 
-/// Reads one message. Returns the tracking limit when the server just
-/// named one by refusing the list.
-fn read(hub: &mut Hub, text: &str) -> Option<usize> {
+/// A list the server refused to track, and the limit it named.
+struct Refusal(Option<usize>);
+
+/// Reads one message. Returns the refusal when it is one.
+fn read(hub: &mut Hub, text: &str) -> Option<Refusal> {
     let frame: Frame = serde_json::from_str(text).ok()?;
     for script in frame.scripts.iter().flat_map(|scripts| scripts.keys()) {
         hub.mark_entry(&script.to_ascii_lowercase(), ChangeReason::Activity);
@@ -325,11 +352,7 @@ fn read(hub: &mut Hub, text: &str) -> Option<usize> {
         .split(|c: char| !c.is_ascii_digit())
         .filter_map(|digits| digits.parse::<usize>().ok())
         .next_back();
-    let current = hub.track_limit.unwrap_or(FIRST_ASK);
-    Some(match named {
-        Some(limit) if limit < current => limit,
-        _ => 0,
-    })
+    Some(Refusal(named))
 }
 
 async fn say(socket: &mut Socket, message: &Value) -> Result<(), String> {
