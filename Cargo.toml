@@ -129,6 +129,30 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+[profile.dev.package.ur]
+opt-level = 3
+
+[profile.dev.package.minicbor]
+opt-level = 3
+
+[profile.dev.package.rand_xoshiro]
+opt-level = 3
+
+[profile.dev.package.bitcoin_hashes]
+opt-level = 3
+
+[profile.dev.package.hex-conservative]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.secp256k1-sys]
+opt-level = 3
+
 # A lint silenced without a reason hides why, and the next reader keeps
 # it out of habit: every #[allow] says why in its `reason`.
 [lints.clippy]
