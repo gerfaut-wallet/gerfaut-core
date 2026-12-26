@@ -532,6 +532,84 @@ async fn a_listing_does_not_replace_a_coin_the_wallet_has() {
     assert_eq!(wallet.name, "Cold");
 }
 
+/// A coin two watched wallets hold, only one of which saw it spent,
+/// first or second in the list. A spend in a block stands whatever the
+/// other says; one in the mempool stands unless the other synced since
+/// and has the coin back.
+#[tokio::test]
+async fn a_coin_two_wallets_hold_goes_by_the_one_that_knows_more() {
+    use crate::broadcast::TxWarningKind;
+    use crate::testkit::script;
+    use bdk_wallet::bitcoin::OutPoint;
+
+    // The receive addresses of the wallet of the other tests, alone.
+    const RECEIVING: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
+    // Whether the spend is in a block, when each wallet last synced, and
+    // whether the spend is said, and blocks.
+    let cases = [
+        (true, 2, 3, Some(true)),
+        (false, 3, 2, Some(false)),
+        (false, 2, 3, None),
+    ];
+    for ((mined, saw_it_at, other_at, spent), first) in cases
+        .into_iter()
+        .flat_map(|case| [(case, true), (case, false)])
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, funding, _) = wallet_coin_spent(dir.path(), mined).await;
+        let saw_it = manager.list_wallets(None).await[0].id.clone();
+        let other = manager
+            .add_wallet(
+                "Beside",
+                &crate::input::parse_input(RECEIVING).unwrap(),
+                Network::Signet,
+            )
+            .await
+            .unwrap()
+            .id;
+        if !first {
+            manager
+                .reorder_wallets(&[other.clone(), saw_it.clone()])
+                .await
+                .unwrap();
+        }
+        {
+            let mut state = manager.state.lock().await;
+            let engine = ensure_engine(&mut state, &other).unwrap();
+            engine.reveal_next_address(bdk_wallet::KeychainKind::External);
+            engine.apply_unconfirmed_txs([(funding.clone(), 100)]);
+            for (id, at) in [(&saw_it, saw_it_at), (&other, other_at)] {
+                let record = crate::manager::find_record_mut(&mut state.payload, id).unwrap();
+                record.meta.last_sync = Some(crate::wallet::meta::SyncStamp {
+                    at,
+                    tip_height: 10,
+                    backend: "example.org".to_owned(),
+                    server: None,
+                });
+            }
+        }
+        let rival = crate::testkit::transaction(
+            &[OutPoint::new(funding.compute_txid(), 0)],
+            &[(script(8).as_str(), 48_000)],
+        );
+        let preview = manager
+            .preview_transaction(&witnessed(rival), Network::Signet)
+            .await
+            .unwrap();
+        assert_eq!(preview.inputs[0].value_sats, Some(50_000));
+        assert_eq!(
+            preview
+                .warnings
+                .iter()
+                .find(|w| w.kind == TxWarningKind::InputSpent)
+                .map(|w| w.blocking),
+            spent,
+            "mined {mined}, synced at {saw_it_at} and {other_at}, first {first}: {:?}",
+            preview.warnings
+        );
+    }
+}
+
 /// The same coin spent by a transaction still in the mempool. Pasting
 /// that very transaction again is harmless, and the preview says it is
 /// already waiting, in amber; one that would replace it is the node's
