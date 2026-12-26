@@ -64,6 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A watched address keeps the value of a coin it has read before, when the server refuses the transaction that funded it.
 - `transaction_status` never answers a tip lower than the height it has just proven for the transaction.
 - The `dust_output` caution of a preview goes by the limit of each output's script, as nodes do: 294 sats for P2WPKH, 330 for P2WSH and P2TR, 546 for P2PKH. Every output under 546 sats was said to be refused by most nodes. The message gives the figure when the outputs share one.
+- A Bitcoin address or an extended public key typed as a server with colons of its own, `ssl://[<address>:50002]:50002` as the settings forms send it, is refused as one. The refusal quoted it back as a wrong host name.
 - `coinbase_height` is only given when it is the height of the block the transaction is in. Before BIP-34, a coinbase starts with whatever its miner wrote, and a transaction of 2012 could show block 486,604,799. What a watched address already holds is read the same way.
 - Live watch on a mempool instance: when the list of scripts changed while the server was refusing the one before, both refusals named the same limit and nothing was pushed anymore. A list that changed while other scripts were polled is now tracked right after, instead of at the next change.
 

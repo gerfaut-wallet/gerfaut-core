@@ -322,8 +322,9 @@ fn percent_decoded(text: &str) -> String {
 }
 
 /// The host of a server address as it was typed: after the scheme and
-/// any userinfo, up to the port or the path. An IPv6 literal comes back
-/// as its opening bracket and first group, which is no wallet material.
+/// any userinfo, up to the port or the path. The settings form brackets
+/// a host with colons in it, so an opening bracket is dropped; an IPv6
+/// literal comes back as its first group, which is no wallet material.
 /// Spaces are kept, so a seed phrase comes back as its words.
 fn typed_host(text: &str) -> &str {
     let text = text.trim();
@@ -332,6 +333,7 @@ fn typed_host(text: &str) -> &str {
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
+    let host = host.trim_start_matches('[');
     host.split(':').next().unwrap_or_default()
 }
 
@@ -854,6 +856,14 @@ mod tests {
             );
             assert!(stored_form(kind, &text).is_err(), "{text}");
             assert!(refuse_wallet_material(&text).is_err(), "{text}");
+        }
+        // As the settings form sends a host typed with colons of its own.
+        for typed in [format!("{segwit}:50002"), format!("{tpub}:50002:s")] {
+            let error = refuse_wallet_material(&format!("ssl://[{typed}]:50002")).unwrap_err();
+            assert!(
+                error.to_string().contains("not the name of a server"),
+                "{typed}: {error}"
+            );
         }
         // A private key is refused as one, and never quoted back.
         let tprv = "tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L";
