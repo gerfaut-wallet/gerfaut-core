@@ -1942,6 +1942,68 @@ async fn a_mempool_websocket_pushes_what_it_tracks_and_polls_the_rest() {
     .await;
 }
 
+/// The list changes before the server has refused the first one: it
+/// refuses both, naming the same limit twice, and the head of the list
+/// is pushed all the same.
+#[tokio::test]
+async fn two_lists_refused_in_a_row_leave_the_head_pushed() {
+    let server = FakeMempool::start(true, 2).await;
+    let slow = Duration::from_millis(300);
+    server.state.lock().unwrap().slow = slow;
+    let (watch, _events) = LiveWatch::start_with(
+        config(server.backend()),
+        vec![wallet("a", &[1, 2, 3], &[], false)],
+        Some(timings()),
+    );
+    until(&watch, "asked", |s| s.pushed_scripts == 3).await;
+    watch.set_wallets(vec![wallet("a", &[5, 1, 2, 3], &[], false)]);
+    within("tracked", WAIT, || {
+        !server.state.lock().unwrap().tracked.is_empty()
+    })
+    .await;
+    // Past the second refusal.
+    tokio::time::sleep(slow * 4).await;
+    assert_eq!(
+        server.state.lock().unwrap().tracked,
+        vec![vec![script(5), script(1)]]
+    );
+    assert_eq!(watch.status().pushed_scripts, 2);
+}
+
+/// The list changes while the scripts past the limit are looked up: its
+/// new head is pushed once they are.
+#[tokio::test]
+async fn a_list_changed_during_a_round_is_tracked_after_it() {
+    let server = FakeMempool::start(true, 2).await;
+    let (watch, _events) = LiveWatch::start_with(
+        config(server.backend()),
+        vec![wallet("a", &[1, 2, 3], &[], false)],
+        Some(timings()),
+    );
+    within("tracked", WAIT, || {
+        !server.state.lock().unwrap().tracked.is_empty()
+    })
+    .await;
+    {
+        let mut state = server.state.lock().unwrap();
+        // Shorter than a ping may wait: the connection stays.
+        state.slow = Duration::from_millis(200);
+        state.looked_up.clear();
+    }
+    within("looked up", WAIT, || {
+        !server.state.lock().unwrap().looked_up.is_empty()
+    })
+    .await;
+    watch.set_wallets(vec![wallet("a", &[5, 1, 2, 3], &[], false)]);
+    server.state.lock().unwrap().slow = Duration::ZERO;
+    within("tracked again", WAIT, || {
+        server.state.lock().unwrap().tracked.last() == Some(&vec![script(5), script(1)])
+    })
+    .await;
+    // On the same connection: a new one tracks the list from scratch.
+    assert_eq!(server.state.lock().unwrap().sockets.len(), 1);
+}
+
 #[tokio::test]
 async fn an_esplora_without_a_websocket_is_polled() {
     let server = FakeMempool::start(false, 0).await;
