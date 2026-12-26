@@ -10,6 +10,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 
 use gerfaut_core::error::VaultError;
 use gerfaut_core::store::VaultKey;
@@ -19,6 +20,18 @@ use gerfaut_core::{CoreError, WalletManager};
 const ROLE: &str = "GERFAUT_VAULT_LOCK_ROLE";
 /// The data directory the child opens.
 const DIR: &str = "GERFAUT_VAULT_LOCK_DIR";
+
+/// A process that starts holds a copy of every file its parent has open
+/// until it runs its own program, the lock of a vault among them: a vault
+/// closed meanwhile stays locked a moment. The tests that start one go
+/// one at a time.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn key() -> VaultKey {
     VaultKey::Raw([7u8; 32])
@@ -103,6 +116,7 @@ fn run_child(dir: &Path) -> String {
 
 #[test]
 fn a_second_process_is_refused_and_the_first_vault_is_intact() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path().join("gerfaut.vault");
     let rt = runtime();
@@ -130,6 +144,7 @@ fn a_second_process_is_refused_and_the_first_vault_is_intact() {
 
 #[test]
 fn a_killed_holder_leaves_no_stale_lock() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     drop(WalletManager::open(dir.path(), key()).unwrap());
 
