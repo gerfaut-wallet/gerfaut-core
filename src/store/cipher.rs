@@ -378,12 +378,17 @@ mod tests {
         ));
     }
 
+    /// Each on its own: a key the platform holds leaves the salt aside,
+    /// and the nonce alone keeps two vaults from being sealed alike.
     #[test]
     fn nonce_and_salt_are_fresh_per_seal() {
         let key = raw_key(7);
         let a = seal(b"payload", &key).unwrap();
         let b = seal(b"payload", &key).unwrap();
-        assert_ne!(a, b);
+        let salt = 10..10 + SALT_LEN;
+        let nonce = salt.end..HEADER_LEN;
+        assert_ne!(a[salt.clone()], b[salt]);
+        assert_ne!(a[nonce.clone()], b[nonce]);
     }
 
     #[test]
