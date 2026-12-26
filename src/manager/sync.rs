@@ -12,6 +12,7 @@ use crate::chain::{self, Endpoint, Spare};
 use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::network::Network;
 use crate::now_secs;
+use crate::store::WholeRead;
 use crate::wallet::meta::{CachedTotals, StoredMeta, SyncStamp, WalletKind};
 use crate::wallet::snapshot::SyncReport;
 use crate::wallet::views;
@@ -116,6 +117,18 @@ impl Reach {
             Reach::Complete => 2,
             Reach::Full => 3,
         }
+    }
+
+    /// Whether a sync this far finds again, on `endpoint`, all that the
+    /// wallet has there. An Esplora server is asked only for the scripts
+    /// whose counters moved, and a replacement that pays the same leaves
+    /// them as they were: there, only a complete sync does.
+    fn reads_whole(&self, endpoint: &Endpoint) -> bool {
+        let least = match endpoint {
+            Endpoint::Electrum(_) => Reach::Checked,
+            Endpoint::Esplora(_) => Reach::Complete,
+        };
+        self.rank() >= least.rank()
     }
 
     /// Whether a sync that read this far read everything `asked` would
@@ -911,6 +924,9 @@ fn apply_synced(
     if whole && reach.rank() >= Reach::Checked.rank() {
         record.caught_up_at = None;
     }
+    if whole && reach.reads_whole(endpoint) {
+        record.whole_read = Some(whole_read(started, tip_height));
+    }
     let scanned = (*reach == Reach::Full && whole).then_some(gap_limit);
     let complete = matches!(reach, Reach::Full | Reach::Complete) && whole;
     finish_sync(
@@ -923,6 +939,19 @@ fn apply_synced(
         complete,
     )?;
     Ok((report, complete))
+}
+
+/// A sync that began at `started` and just ended, its last block at
+/// `tip_height`.
+fn whole_read(started: Instant, tip_height: u32) -> WholeRead {
+    let to = now_secs();
+    // A second begun counts whole: earlier than it was, never later.
+    let took = started.elapsed().as_secs() + 1;
+    WholeRead {
+        from: to.saturating_sub(took),
+        to,
+        tip_height,
+    }
 }
 
 /// Takes the state of a watched address read from `endpoint`: what
@@ -979,7 +1008,10 @@ fn apply_address_state(
         took_ms: started.elapsed().as_millis() as u64,
         backend: endpoint.label(),
     };
-    find_record_mut(&mut state.payload, &meta.id)?.address_state = Some(watch);
+    let record = find_record_mut(&mut state.payload, &meta.id)?;
+    record.address_state = Some(watch);
+    // An address is one script, read whole each time.
+    record.whole_read = Some(whole_read(started, report.tip_height));
     finish_sync(
         state,
         &meta.id,

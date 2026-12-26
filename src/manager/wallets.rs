@@ -12,7 +12,7 @@ use crate::export::{ExportOptions, ExportResult};
 use crate::input::{ParsedInput, ParsedPayload};
 use crate::network::Network;
 use crate::now_secs;
-use crate::store::WalletRecord;
+use crate::store::{WalletRecord, WholeRead};
 use crate::wallet::meta::{WalletIcon, WalletKind, WalletMeta};
 use crate::wallet::policy::{self, Moment, PolicySnapshot};
 use crate::wallet::snapshot::{
@@ -252,46 +252,64 @@ impl WalletManager {
     /// (see [`TotalBalance`]).
     pub async fn total_balance(&self, network: Network) -> CoreResult<TotalBalance> {
         let mut state = self.state.lock().await;
-        let mut tally = Tally::default();
         let mut wallets = 0u32;
         let mut unsynced = 0u32;
-        let mut engines = Vec::new();
+        let mut synced = Vec::new();
         for record in &state.payload.wallets {
             if record.meta.network != network {
                 continue;
             }
             wallets += 1;
-            if record.meta.last_sync.is_none() {
-                unsynced += 1;
-                continue;
+            match &record.meta.last_sync {
+                // One no sync has read whole yet says what it holds, and
+                // nothing of what it does not find.
+                Some(stamp) => synced.push((
+                    record.meta.id.clone(),
+                    record.whole_read.unwrap_or(WholeRead {
+                        to: stamp.at,
+                        ..WholeRead::default()
+                    }),
+                )),
+                None => unsynced += 1,
             }
-            match record.meta.kind {
-                WalletKind::Descriptors { .. } => engines.push(record.meta.id.clone()),
-                WalletKind::SingleAddress { .. } => {
+        }
+        for (id, _) in &synced {
+            let descriptors = matches!(
+                find_record(&state.payload, id)?.meta.kind,
+                WalletKind::Descriptors { .. }
+            );
+            // One wallet that no longer loads hides neither the others
+            // nor itself: it adds nothing, and is counted among those the
+            // total is missing.
+            if descriptors && let Err(error) = ensure_engine(&mut state, id) {
+                log::warn!("a wallet is left out of the total: {}", error.code());
+                unsynced += 1;
+            }
+        }
+        let state = &*state;
+        let mut tally = Tally::default();
+        for (id, read) in synced {
+            let record = find_record(&state.payload, &id)?;
+            match &record.meta.kind {
+                WalletKind::Descriptors { .. } => {
+                    if let Some(engine) = state.engines.get(&id) {
+                        tally.add_engine(engine, read);
+                    }
+                }
+                WalletKind::SingleAddress { address } => {
                     if let Some(watch) = &record.address_state {
-                        tally.add_address(watch);
+                        tally.add_address(address, watch, read);
                     }
                 }
             }
         }
-        for id in &engines {
-            match ensure_engine(&mut state, id) {
-                Ok(engine) => tally.add_engine(engine),
-                // One wallet that no longer loads hides neither the
-                // others nor itself: it adds nothing, and is counted
-                // among those the total is missing.
-                Err(error) => {
-                    log::warn!("a wallet is left out of the total: {}", error.code());
-                    unsynced += 1;
-                }
-            }
-        }
+        let held = tally.held();
         Ok(TotalBalance {
             network,
-            total_sats: tally.total_sats(),
+            total_sats: held.total_sats,
             wallets,
             unsynced,
-            pending: tally.pending(),
+            pending: held.pending,
         })
     }
 

@@ -483,6 +483,7 @@ fn record_with(
             address_state: None,
             timelocks: TimelockMarks::default(),
             caught_up_at: None,
+            whole_read: None,
         },
         engine,
     ))

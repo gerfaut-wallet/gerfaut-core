@@ -51,9 +51,10 @@ pub struct TotalBalance {
     /// Every unspent coin of these wallets, confirmed or not, each
     /// counted once: two wallets that watch the same coin (an address
     /// also watched on its own, an account imported twice) hold it once.
-    /// Without such a coin, the sum of the wallets' totals. A wallet that
-    /// synced before another one spent a coin they share still holds it,
-    /// and so does the total, until its next sync.
+    /// Once all of them have read the same chain, that is the sum of the
+    /// wallets' totals, but for such coins. Until then a transaction one
+    /// of them has read counts for all: a payment from one wallet to
+    /// another takes the coin out of the first even before that one syncs.
     pub total_sats: u64,
     /// How many wallets the network has.
     pub wallets: u32,

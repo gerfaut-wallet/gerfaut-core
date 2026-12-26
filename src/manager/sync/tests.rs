@@ -1305,3 +1305,23 @@ fn a_servers_words_cannot_read_as_another_servers_failure() {
     );
     assert_eq!(detail.split("; ").count(), 2);
 }
+
+/// What a sync did not find is only gone when it asked again for all the
+/// wallet has: an Esplora server is not asked for the scripts whose
+/// counters are what they were.
+#[test]
+fn only_a_sync_that_asks_for_everything_reads_a_wallet_whole() {
+    let esplora = Endpoint::Esplora("https://example.invalid".into());
+    let target = crate::chain::electrum::Target::new("tcp://example.invalid:50001", None);
+    let electrum = Endpoint::Electrum(target);
+    for (reach, on_electrum, on_esplora) in [
+        (Reach::Scripts(Vec::new()), false, false),
+        (Reach::Pending, false, false),
+        (Reach::Checked, true, false),
+        (Reach::Complete, true, true),
+        (Reach::Full, true, true),
+    ] {
+        assert_eq!(reach.reads_whole(&electrum), on_electrum, "{reach:?}");
+        assert_eq!(reach.reads_whole(&esplora), on_esplora, "{reach:?}");
+    }
+}
