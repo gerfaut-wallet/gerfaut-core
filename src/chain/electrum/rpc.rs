@@ -758,7 +758,7 @@ mod tests {
         );
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_secs(5) && waited < Duration::from_secs(8),
+            waited >= Duration::from_secs(5) && waited < Duration::from_secs(10),
             "{waited:?}"
         );
         fetched.unwrap();

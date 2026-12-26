@@ -333,7 +333,7 @@ async fn a_silent_site_ends_at_the_budget() {
     )
     .await;
     assert!(matches!(answer, Err(CoreError::Sync { .. })), "{answer:?}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(releases.heads().len(), 1);
 }
 

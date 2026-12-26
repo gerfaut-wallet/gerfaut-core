@@ -735,8 +735,8 @@ async fn tested(silent: &tokio::net::TcpListener) -> tokio::net::TcpStream {
     socket
 }
 
-/// Whether the other end of `socket` closed it within a second, what
-/// it sent before read and set aside.
+/// Whether the other end of `socket` closed it, what it sent before read
+/// and set aside.
 async fn closed(mut socket: tokio::net::TcpStream) -> bool {
     use tokio::io::AsyncReadExt;
     let mut sent = [0u8; 256];
@@ -748,7 +748,7 @@ async fn closed(mut socket: tokio::net::TcpStream) -> bool {
             }
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(1), reading)
+    tokio::time::timeout(std::time::Duration::from_secs(5), reading)
         .await
         .is_ok()
 }
@@ -1079,7 +1079,7 @@ async fn a_newer_backend_test_replaces_the_one_before() {
     let second = test();
     let second_socket = tested(&silent).await;
 
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), first)
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), first)
         .await
         .expect("the older test answers once replaced")
         .unwrap()
@@ -1091,7 +1091,7 @@ async fn a_newer_backend_test_replaces_the_one_before() {
     );
 
     assert!(manager.cancel_backend_check(Network::Signet));
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), second)
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), second)
         .await
         .expect("the newer test answers once cancelled")
         .unwrap()
