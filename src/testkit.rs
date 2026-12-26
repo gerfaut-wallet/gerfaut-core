@@ -298,11 +298,11 @@ pub(crate) struct ElectrumState {
     /// has passed since the last write; the first kilobyte goes out at
     /// once, for the handshake.
     pub hold: Option<(usize, std::time::Duration)>,
-    /// With `hold`: how many subscriptions a connection is to hold at
-    /// once, and how many it is to be sent in all. Until as many as that,
-    /// or the last of them, have come, the answers wait up to a minute,
-    /// however slow the machine; then as long as `hold` says after the
-    /// last one that comes, for any other that follows it.
+    /// With `hold`: how many scripts a connection is to be asked at once,
+    /// subscribed or read, and how many in all. Once one is held, until as
+    /// many as that, or the last of them, have come, the answers wait up
+    /// to a minute, however slow the machine; then as long as `hold` says
+    /// after the last one that comes, for any other that follows it.
     pub hold_full: Option<(usize, usize)>,
     /// The most answers held back at once on a connection: what the
     /// client had sent and was waiting on.
@@ -514,7 +514,8 @@ impl FakeElectrum {
         let mut held: Vec<u8> = Vec::new();
         let mut held_answers = 0usize;
         let hold_full = state.lock().unwrap().hold_full;
-        let mut subscriptions = 0usize;
+        let mut scripts = 0usize;
+        let mut held_scripts = false;
         let mut last_held = tokio::time::Instant::now();
         let mut last_write = tokio::time::Instant::now();
         // What was written, the first kilobyte of which goes out at once
@@ -539,7 +540,7 @@ impl FakeElectrum {
             let flush_at = hold
                 .filter(|_| !held.is_empty())
                 .map(|(_, wait)| match hold_full {
-                    Some((most, all)) if held_answers < most && subscriptions < all => {
+                    Some((most, all)) if held_scripts && held_answers < most && scripts < all => {
                         last_held + std::time::Duration::from_secs(60)
                     }
                     Some(_) => last_held + wait,
@@ -562,6 +563,7 @@ impl FakeElectrum {
                     }
                     let bytes = std::mem::take(&mut held);
                     held_answers = 0;
+                    held_scripts = false;
                     state.lock().unwrap().timed_flushes += 1;
                     if writer.write_all(&bytes).await.is_err() {
                         return;
@@ -583,9 +585,11 @@ impl FakeElectrum {
                         return;
                     };
                     spoke = true;
-                    if method == "blockchain.scripthash.subscribe" {
-                        subscriptions += 1;
-                    }
+                    let of_a_script = matches!(
+                        method.as_str(),
+                        "blockchain.scripthash.subscribe" | "blockchain.scripthash.get_history"
+                    );
+                    scripts += usize::from(of_a_script);
                     let (answer, gate) = {
                         let mut state = state.lock().unwrap();
                         state.asked.push(method.clone());
@@ -655,12 +659,14 @@ impl FakeElectrum {
                     };
                     let Some(bytes) = hold_back(hold, &mut held, written, bytes) else {
                         held_answers += 1;
+                        held_scripts |= of_a_script;
                         last_held = tokio::time::Instant::now();
                         let mut state = state.lock().unwrap();
                         state.held_most = state.held_most.max(held_answers);
                         continue;
                     };
                     held_answers = 0;
+                    held_scripts = false;
                     if writer.write_all(&bytes).await.is_err() {
                         return;
                     }
@@ -675,6 +681,7 @@ impl FakeElectrum {
                             continue;
                         };
                         held_answers = 0;
+                        held_scripts = false;
                         if writer.write_all(&bytes).await.is_err() {
                             return;
                         }
