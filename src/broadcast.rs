@@ -1349,11 +1349,24 @@ pub fn build_preview(
             },
         ));
     }
-    let dust = outputs
+    // The least a node relays by default, which depends on the script an
+    // output pays: nothing for an OP_RETURN, 294 sats for P2WPKH, 330 for
+    // P2WSH and P2TR, 546 for P2PKH.
+    let limits: Vec<u64> = tx
+        .output
         .iter()
-        .filter(|o| o.op_return.is_none() && o.value_sats < 546)
-        .count();
-    if dust > 0 {
+        .map(|output| (output.value, output.script_pubkey.minimal_non_dust()))
+        .filter(|(value, limit)| value < limit)
+        .map(|(_, limit)| limit.to_sat())
+        .collect();
+    let dust = limits.len();
+    if let Some(first) = limits.first() {
+        // One figure only when it is the limit of every output counted.
+        let named = if limits.iter().all(|limit| limit == first) {
+            format!("{first} sats")
+        } else {
+            "the dust limit".to_owned()
+        };
         let below = |limit: &str| {
             format!(
                 "{dust} output{} below {limit}: most nodes refuse dust.",
@@ -1362,7 +1375,7 @@ pub fn build_preview(
         };
         warnings.push(TxWarning {
             masked_message: Some(below("the dust limit")),
-            ..TxWarning::new(TxWarningKind::DustOutput, below("546 sats"))
+            ..TxWarning::new(TxWarningKind::DustOutput, below(&named))
         });
     }
     let burned = outputs
@@ -2800,6 +2813,54 @@ mod tests {
         assert_eq!(preview.readiness, TxReadiness::Ready);
     }
 
+    /// What a node relays depends on the kind of output: the thresholds
+    /// of Bitcoin Core at its default `-dustrelayfee`
+    /// (`GetDustThreshold`, policy.cpp).
+    #[test]
+    fn the_dust_limit_is_the_one_of_each_output() {
+        let taproot = || ScriptBuf::from_bytes([vec![0x51, 0x20], vec![7; 32]].concat());
+        let script_hash = || ScriptBuf::from_bytes([vec![0x00, 0x20], vec![7; 32]].concat());
+        let legacy = || {
+            ScriptBuf::from_bytes([vec![0x76, 0xa9, 0x14], vec![7; 20], vec![0x88, 0xac]].concat())
+        };
+        let nested = || ScriptBuf::from_bytes([vec![0xa9, 0x14], vec![7; 20], vec![0x87]].concat());
+        let said = |outputs: Vec<(ScriptBuf, u64)>| {
+            let mut tx = signed_tx();
+            for (script_pubkey, sats) in outputs {
+                tx.output.push(TxOut {
+                    value: Amount::from_sat(sats),
+                    script_pubkey,
+                });
+            }
+            let decoded = decode_transaction(&encode::serialize_hex(&tx)).unwrap();
+            build_preview(&decoded, Network::Signet, &[], &[], None, 0)
+                .warnings
+                .into_iter()
+                .find(|warning| warning.kind == TxWarningKind::DustOutput)
+                .map(|warning| warning.message)
+        };
+        for (script, limit) in [
+            (p2wpkh(7), 294),
+            (script_hash(), 330),
+            (taproot(), 330),
+            (nested(), 540),
+            (legacy(), 546),
+        ] {
+            assert_eq!(said(vec![(script.clone(), limit)]), None, "{limit}");
+            assert_eq!(
+                said(vec![(script, limit - 1)]),
+                Some(format!(
+                    "1 output below {limit} sats: most nodes refuse dust."
+                ))
+            );
+        }
+        // Two limits in one transaction: neither speaks for both.
+        assert_eq!(
+            said(vec![(taproot(), 100), (legacy(), 400)]).as_deref(),
+            Some("2 outputs below the dust limit: most nodes refuse dust.")
+        );
+    }
+
     /// Red is not a refusal. A fee that hurts, a time lock read against
     /// a tip that may lag the signer's (wallets set the lock time to the
     /// tip they saw, against fee sniping), dust some nodes relay, a coin
@@ -2809,7 +2870,7 @@ mod tests {
     fn a_caution_that_is_not_a_sure_refusal_never_blocks() {
         let mut tx = signed_tx();
         tx.lock_time = absolute::LockTime::from_height(1_000).unwrap();
-        tx.output[1].value = Amount::from_sat(300);
+        tx.output[1].value = Amount::from_sat(293);
         let decoded = decode_transaction(&encode::serialize_hex(&tx)).unwrap();
         let facts = vec![InputFacts {
             prevout: Some(TxOut {
