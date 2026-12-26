@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use crate::chain::BackendConfig;
 use crate::chain::tor::{TorMode, TorSettings, TorUse, socks};
 use crate::error::CoreError;
-use crate::manager::tests::support::{closed_port, manager};
+use crate::manager::tests::support::{StallingTor, behind_tor, closed_port, manager, until};
 use crate::network::Network;
 use crate::now_secs;
 use crate::prefs::PreferencesChange;
@@ -504,6 +504,51 @@ async fn asks_that_come_together_share_one_request() {
     assert_eq!(a.unwrap(), b.unwrap());
     assert!(matches!(c.unwrap(), PriceReading::Fresh { .. }));
     assert_eq!(source.requests(), 1);
+}
+
+/// Tor turned on, reached another way, then turned off, each while a
+/// price is asked for: the request under way is given up each time, and
+/// goes again on the new way. Nothing ends on an old one.
+#[tokio::test]
+async fn a_price_asked_for_follows_the_way_as_it_changes() {
+    for history in [false, true] {
+        let source = fake_source(vec![Answer::Silence, EUR_PRICE]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = priced_by(dir.path(), &source).await;
+        let (first, second) = (StallingTor::start().await, StallingTor::start().await);
+        first.take(&manager).await;
+
+        let asking = async {
+            if history {
+                // The answer below is a price, not a history: what it is
+                // read as is not the point here.
+                let _ = manager.fetch_price_history(PriceRange::Week).await;
+            } else {
+                let reading = manager.fetch_price().await.unwrap();
+                assert!(
+                    matches!(&reading, PriceReading::Fresh { quote } if quote.rate == 84_000.5),
+                    "{reading:?}"
+                );
+            }
+        };
+        let changing = async {
+            until(|| source.requests() == 1, "asked in the clear").await;
+            behind_tor(&manager, true).await;
+            until(|| first.asked() == 1, "asked through Tor").await;
+            second.take(&manager).await;
+            until(|| second.asked() == 1, "asked through the other Tor").await;
+            until(|| first.left() == 1, "the first Tor left").await;
+            behind_tor(&manager, false).await;
+            until(|| second.left() == 1, "the second Tor left").await;
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(asking, changing)
+        })
+        .await
+        .expect("the price ends on the last way");
+        assert_eq!(source.requests(), 2, "history: {history}");
+        assert_eq!((first.asked(), second.asked()), (1, 1));
+    }
 }
 
 // --- the price across a restart ----------------------------------------

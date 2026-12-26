@@ -69,7 +69,8 @@ impl WalletManager {
     /// It takes the route the update check takes: through the Tor proxy
     /// a sync would resolve when [`Self::uses_tor`] says so; when that
     /// proxy cannot be had nothing is sent, and the reading says
-    /// [`TroubleKind::Tor`].
+    /// [`TroubleKind::Tor`]. A change of that route while a source is
+    /// asked drops the request, which goes again on the new one.
     pub async fn fetch_price(&self) -> CoreResult<PriceReading> {
         self.read_price(false).await
     }
@@ -104,15 +105,22 @@ impl WalletManager {
             }
             books.endpoints.clone()
         };
-        let asked = match self.beside_syncs_proxy(TorUse::Price).await {
-            Ok(proxy) => price::fetch_price(source, currency, proxy.as_deref(), &endpoints).await,
-            Err(CoreError::Tor(detail)) => Err(Failure {
-                kind: TroubleKind::Tor,
-                retry_after: None,
-                detail,
-            }),
-            Err(other) => return Err(other),
-        };
+        let endpoints = &endpoints;
+        let asked = self
+            .on_current_side_route(|| async move {
+                match self.beside_syncs_proxy(TorUse::Price).await {
+                    Ok(proxy) => {
+                        Ok(price::fetch_price(source, currency, proxy.as_deref(), endpoints).await)
+                    }
+                    Err(CoreError::Tor(detail)) => Ok(Err(Failure {
+                        kind: TroubleKind::Tor,
+                        retry_after: None,
+                        detail,
+                    })),
+                    Err(other) => Err(other),
+                }
+            })
+            .await?;
         match asked {
             Ok(quote) => {
                 let reading = self.prices.books().keeper.answered(quote.clone());
@@ -180,17 +188,24 @@ impl WalletManager {
                 books.keeper.latest(source, currency, now),
             )
         };
-        let proxy = self.beside_syncs_proxy(TorUse::Price).await?;
-        match price::fetch_price_history(
-            source,
-            currency,
-            range,
-            proxy.as_deref(),
-            &endpoints,
-            closing.as_ref(),
-        )
-        .await
-        {
+        let (endpoints, closing) = (&endpoints, closing.as_ref());
+        let asked = self
+            .on_current_side_route(|| async move {
+                let proxy = self.beside_syncs_proxy(TorUse::Price).await?;
+                Ok::<_, CoreError>(
+                    price::fetch_price_history(
+                        source,
+                        currency,
+                        range,
+                        proxy.as_deref(),
+                        endpoints,
+                        closing,
+                    )
+                    .await,
+                )
+            })
+            .await?;
+        match asked {
             Ok(history) => Ok(history),
             Err(failure) => {
                 if failure.kind == TroubleKind::RateLimited {

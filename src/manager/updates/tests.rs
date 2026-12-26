@@ -10,7 +10,9 @@ use tokio::net::{TcpListener, TcpStream};
 use super::*;
 use crate::chain::BackendConfig;
 use crate::chain::tor::{TorMode, TorSettings, socks};
-use crate::manager::tests::support::{closed_port, manager as open};
+use crate::manager::tests::support::{
+    StallingTor, behind_tor, closed_port, manager as open, until,
+};
 use crate::network::Network;
 
 const FEED: ReleaseFeed = ReleaseFeed::Desktop;
@@ -547,6 +549,80 @@ async fn a_day_without_the_tor_it_needs_is_not_spent() {
     assert_eq!(releases.visits(), 1);
     assert!(!status.tor_unavailable);
     assert_eq!(status.announce.as_deref(), Some("0.2.0"));
+}
+
+/// Tor turned on, then off, each while a check is under way, the one of
+/// a session or the button's: the request is given up each time and goes
+/// again on the new way. The day it was sent for is spent once.
+#[tokio::test]
+async fn a_check_under_way_follows_the_way_as_it_changes() {
+    for by_hand in [false, true] {
+        let releases = Releases::start("v0.2.0").await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = opened_yesterday(dir.path(), &releases).await;
+        releases.serve(Answer::Stall);
+        let tor = StallingTor::start().await;
+        tor.take(&manager).await;
+
+        let checking = async {
+            if by_hand {
+                releases.button(&manager, "0.1.0").await.unwrap()
+            } else {
+                releases.session(&manager, "0.1.0", NOW).await
+            }
+        };
+        let changing = async {
+            until(|| releases.visits() == 1, "asked in the clear").await;
+            behind_tor(&manager, true).await;
+            until(|| tor.asked() == 1, "asked through Tor").await;
+            releases.answer(Some("v0.2.0"));
+            behind_tor(&manager, false).await;
+            until(|| tor.left() == 1, "Tor left").await;
+        };
+        let (status, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(checking, changing)
+        })
+        .await
+        .expect("the check ends on the last way");
+        assert_eq!(releases.visits(), 2, "by hand: {by_hand}");
+        assert_eq!(status.available.as_deref(), Some("0.2.0"));
+        assert!(!status.tor_unavailable);
+        if !by_hand {
+            releases.session(&manager, "0.1.0", NOW + 60).await;
+            assert_eq!(releases.visits(), 2, "the day is spent");
+        }
+    }
+}
+
+/// Tor turned on while the check of a session is under way, and no Tor
+/// runs: the request is given up without an answer, and the day with it.
+/// The next session asks.
+#[tokio::test]
+async fn a_check_dropped_for_a_tor_that_is_not_there_gives_its_day_back() {
+    let releases = Releases::start("v0.2.0").await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = opened_yesterday(dir.path(), &releases).await;
+    releases.serve(Answer::Stall);
+    manager
+        .set_tor_settings(TorSettings {
+            mode: TorMode::System,
+            socks_proxy: Some(closed_port().await),
+        })
+        .await
+        .unwrap();
+    let changing = async {
+        until(|| releases.visits() == 1, "asked in the clear").await;
+        behind_tor(&manager, true).await;
+    };
+    let (status, ()) = tokio::join!(releases.session(&manager, "0.1.0", NOW), changing);
+    assert!(status.tor_unavailable);
+    assert_eq!(status.available, None);
+
+    releases.answer(Some("v0.2.0"));
+    behind_tor(&manager, false).await;
+    let status = releases.session(&manager, "0.1.0", NOW + 60).await;
+    assert_eq!(releases.visits(), 2, "the day was not spent");
+    assert_eq!(status.available.as_deref(), Some("0.2.0"));
 }
 
 /// The check a session makes waits for a Tor that already runs: with

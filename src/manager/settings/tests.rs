@@ -8,7 +8,7 @@ use crate::chain::tor::TorMode;
 use crate::input::parse_input;
 use crate::manager::ensure_engine;
 use crate::manager::tests::support::{
-    BACKUP_PASSWORD, MULTIPATH, closed_port, key, manager, seeded,
+    BACKUP_PASSWORD, MULTIPATH, StallingTor, closed_port, key, manager, seeded, until,
 };
 
 /// The refusal names both ends of the range, in the words a user reads.
@@ -1002,6 +1002,43 @@ async fn a_backend_test_is_cancelled_at_once() {
         Some(&backend)
     );
     assert!(!manager.cancel_backend_check(Network::Signet));
+}
+
+/// The way to a server changed while it is tested, to Tor then back:
+/// the connection under way is closed each time, and the test goes on
+/// with the server and the way of the settings, the one place it ends.
+#[tokio::test]
+async fn a_backend_test_follows_the_way_as_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let tor = StallingTor::start().await;
+    tor.take(&manager).await;
+    let (silent, backend) = silent_backend().await;
+    manager.set_backend(Network::Signet, backend).await.unwrap();
+    let testing = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.check_backend(Network::Signet).await }
+    });
+    let in_the_clear = tested(&silent).await;
+    let through_tor = BackendConfig::Public {
+        server: None,
+        tor: true,
+    };
+    manager
+        .set_backend(Network::Signet, through_tor)
+        .await
+        .unwrap();
+    assert!(closed(in_the_clear).await, "still tested in the clear");
+    until(|| tor.asked() == 1, "tested through Tor").await;
+    let again = tokio::time::timeout(std::time::Duration::from_millis(200), silent.accept());
+    assert!(again.await.is_err(), "asked the server again in the clear");
+
+    let (other, backend) = silent_backend().await;
+    manager.set_backend(Network::Signet, backend).await.unwrap();
+    let _held = tested(&other).await;
+    until(|| tor.left() == tor.asked(), "Tor left").await;
+    assert!(manager.cancel_backend_check(Network::Signet));
+    assert_eq!(testing.await.unwrap().unwrap(), BackendCheck::Cancelled);
 }
 
 /// A test is in its place once asked for, before anything awaits it:
