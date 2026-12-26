@@ -39,16 +39,78 @@ const WAIT: Duration = Duration::from_secs(60);
 // --- the containers -------------------------------------------------------------
 
 fn docker(args: &[&str]) -> String {
+    try_docker(args).unwrap_or_else(|error| panic!("docker {args:?}: {error}"))
+}
+
+/// What docker answers, or what it says went wrong.
+fn try_docker(args: &[&str]) -> Result<String, String> {
     let output = Command::new("docker")
         .args(args)
         .output()
         .expect("docker runs");
-    assert!(
-        output.status.success(),
-        "docker {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+/// Starts a container that publishes ports of docker's choosing, by its
+/// `name`. Docker picks one that is free, and another program may take it
+/// before docker does: the container is then started again, on others,
+/// three times at most. One that dies stays, with what it wrote, until it
+/// is removed by name.
+fn docker_run(name: &str, args: &[&str]) {
+    let args = [&["run", "-d", "--name", name][..], args].concat();
+    let started = started_on_a_free_port(
+        || try_docker(&args),
+        // Created before its port was refused, it keeps its name.
+        || drop(try_docker(&["rm", "-f", name])),
     );
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    if let Err(error) = started {
+        panic!("docker {args:?}: {error}");
+    }
+}
+
+/// Runs `start` until a port it asks for is free, three times at most,
+/// `clean` before each other try. Any other failure is final.
+fn started_on_a_free_port(
+    mut start: impl FnMut() -> Result<String, String>,
+    mut clean: impl FnMut(),
+) -> Result<String, String> {
+    let mut tries = 1;
+    loop {
+        match start() {
+            Err(error) if tries < 3 && error.contains("address already in use") => {
+                eprintln!("try {tries}: {error}");
+                clean();
+                tries += 1;
+            }
+            ended => return ended,
+        }
+    }
+}
+
+/// A port taken in between is asked for again, three times at most, and
+/// nothing else is.
+#[test]
+fn a_container_starts_again_only_when_its_port_was_taken() {
+    let taken = "driver failed: listen tcp4 127.0.0.1:32801: bind: address already in use";
+    let run = |answers: &[Result<&str, &str>]| {
+        let (mut tries, mut cleaned) = (0, 0);
+        let ended = started_on_a_free_port(
+            || {
+                tries += 1;
+                answers[tries - 1].map(str::to_owned).map_err(str::to_owned)
+            },
+            || cleaned += 1,
+        );
+        (ended.is_ok(), tries, cleaned)
+    };
+    assert_eq!(run(&[Ok("id")]), (true, 1, 0));
+    assert_eq!(run(&[Err(taken), Err(taken), Ok("id")]), (true, 3, 2));
+    assert_eq!(run(&[Err(taken), Err(taken), Err(taken)]), (false, 3, 2));
+    assert_eq!(run(&[Err("no such image")]), (false, 1, 0));
 }
 
 /// A regtest node and an electrs on a network of their own, removed
@@ -127,33 +189,31 @@ impl Chain {
         chain.miner = chain.cli(&["getnewaddress"]);
         chain.cli(&["generatetoaddress", "101", &chain.miner.clone()]);
         let daemon = format!("{}:18443", chain.node);
-        docker(&[
-            "run",
-            "-d",
-            "--rm",
-            "--name",
+        docker_run(
             &chain.electrs,
-            "--network",
-            &chain.network,
-            "-p",
-            "127.0.0.1::50001",
-            "-p",
-            "127.0.0.1::3002",
-            ELECTRS,
-            "--network",
-            "regtest",
-            "--daemon-rpc-addr",
-            &daemon,
-            "--cookie",
-            "rt:rt",
-            "--jsonrpc-import",
-            "--electrum-rpc-addr",
-            "0.0.0.0:50001",
-            "--http-addr",
-            "0.0.0.0:3002",
-            "--db-dir",
-            "/tmp/db",
-        ]);
+            &[
+                "--network",
+                &chain.network,
+                "-p",
+                "127.0.0.1::50001",
+                "-p",
+                "127.0.0.1::3002",
+                ELECTRS,
+                "--network",
+                "regtest",
+                "--daemon-rpc-addr",
+                &daemon,
+                "--cookie",
+                "rt:rt",
+                "--jsonrpc-import",
+                "--electrum-rpc-addr",
+                "0.0.0.0:50001",
+                "--http-addr",
+                "0.0.0.0:3002",
+                "--db-dir",
+                "/tmp/db",
+            ],
+        );
         let port = |inner: &str| -> SocketAddr {
             docker(&["port", &chain.electrs, inner])
                 .lines()
@@ -188,9 +248,10 @@ impl Chain {
 
     /// Runs `reorganise`, which replaces blocks of the chain, while
     /// electrs, done with the chain before it, is stopped: it then finds
-    /// the new chain whole. One that reads a chain as it shrinks panics,
-    /// which a node never shows it: a real reorganisation comes with its
-    /// new blocks. The wallets see no difference, between two syncs.
+    /// the new chain whole. One that reads a chain as it shrinks panics
+    /// and is gone for good, which a node never shows it: a real
+    /// reorganisation comes with its new blocks. Every test that takes a
+    /// block out goes through here. The wallets see no difference, between two syncs.
     async fn reorganised<T>(&self, reorganise: impl FnOnce(&Self) -> T) -> T {
         self.indexed().await;
         docker(&["pause", &self.electrs]);
@@ -243,9 +304,22 @@ impl Chain {
             {
                 return text;
             }
-            assert!(started.elapsed() < WAIT, "electrs never served {path}");
+            assert!(
+                started.elapsed() < WAIT,
+                "electrs never served {path}: {}",
+                self.last_words()
+            );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    /// The end of what electrs wrote: why it is gone, when it is.
+    fn last_words(&self) -> String {
+        Command::new("docker")
+            .args(["logs", "--tail", "5", &self.electrs])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stderr).into_owned())
+            .unwrap_or_else(|error| error.to_string())
     }
 
     /// Waits until electrs has indexed the node's tip: its hash, so that
@@ -725,8 +799,12 @@ async fn a_sync_reads_only_what_the_wallet_lacks() {
     chain.indexed().await;
     let confirmed = esplora_manager.sync_wallet(&esplora_wallet).await.unwrap();
     assert_eq!(confirmed.confirmed_txs.len(), 1);
-    chain.drop_tip();
-    chain.mine();
+    chain
+        .reorganised(|chain| {
+            chain.drop_tip();
+            chain.mine();
+        })
+        .await;
     chain.indexed().await;
     let mark = esplora_wire.mark();
     esplora_manager.sync_wallet(&esplora_wallet).await.unwrap();
@@ -740,7 +818,7 @@ async fn a_sync_reads_only_what_the_wallet_lacks() {
     // A reorganisation takes the block that confirmed the payment away,
     // and the chain that replaces it leaves it in the mempool: a sync
     // sees the confirmation gone without fetching the transaction again.
-    chain.unconfirm(&paid);
+    chain.reorganised(|chain| chain.unconfirm(&paid)).await;
     chain.indexed().await;
     let mark = wire.mark();
     manager.sync_wallet(&wallet).await.unwrap();
@@ -997,9 +1075,13 @@ async fn a_live_wallet_stays_true_to_the_chain() {
     // payment: the status of its address does not move. A sync of
     // another address then carries the new block: the payment must stay
     // confirmed.
-    chain.drop_tip();
-    let other = chain.cli(&["getnewaddress"]);
-    chain.cli(&["generatetoaddress", "1", &other]);
+    chain
+        .reorganised(|chain| {
+            chain.drop_tip();
+            let other = chain.cli(&["getnewaddress"]);
+            chain.cli(&["generatetoaddress", "1", &other]);
+        })
+        .await;
     chain.indexed().await;
     assert_eq!(chain.confirmations(&paid_first), 1);
     let mut events = manager.live_start().await.unwrap();
@@ -1098,9 +1180,13 @@ async fn a_live_wallet_stays_true_to_the_chain() {
     let tx: serde_json::Value =
         serde_json::from_str(&chain.cli(&["gettransaction", &moved])).unwrap();
     let block = tx["blockhash"].as_str().unwrap().to_owned();
-    chain.cli(&["invalidateblock", &block]);
-    chain.mine_empty();
-    chain.mine_empty();
+    chain
+        .reorganised(|chain| {
+            chain.cli(&["invalidateblock", &block]);
+            chain.mine_empty();
+            chain.mine_empty();
+        })
+        .await;
     chain.indexed().await;
     agrees(
         &chain,
