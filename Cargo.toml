@@ -133,3 +133,13 @@ opt-level = 3
 # it out of habit: every #[allow] says why in its `reason`.
 [lints.clippy]
 allow_attributes_without_reason = "warn"
+
+# Debug builds keep what a backtrace needs, the file and the line, for
+# this crate only. Full debug information, for the whole tree, is most
+# of what the build writes and links, and only a debugger reads it: set
+# `CARGO_PROFILE_DEV_DEBUG=full` for a session with one.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
