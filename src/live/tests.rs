@@ -380,10 +380,19 @@ async fn an_opening_sync_racing_the_catch_up_announces_once() {
         };
         let watch = async {
             let mut events = manager.live_start_with(Some(timings())).await.unwrap();
-            settled(&mut events).await
+            (settled(&mut events).await, events)
         };
-        let (by_app, by_watch) = tokio::join!(app, watch);
-        let all: Vec<LiveTx> = by_app.into_iter().chain(by_watch).collect();
+        let (by_app, (by_watch, mut events)) = tokio::join!(app, watch);
+        let mut all: Vec<LiveTx> = by_app.into_iter().chain(by_watch).collect();
+        // A quiet second is no proof on a busy machine: told by nobody
+        // yet, the payment is waited for.
+        while all.is_empty() {
+            match tokio::time::timeout(WAIT, events.next()).await {
+                Ok(Some(LiveEvent::Transaction(tx))) => all.push(tx),
+                Ok(Some(_)) => {}
+                _ => panic!("round {round}: never announced"),
+            }
+        }
         assert_eq!(
             staged(&all),
             [(payment.compute_txid().to_string(), TxStage::Mempool)],
