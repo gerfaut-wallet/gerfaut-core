@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Every Monday on main, for the cache of the Windows job (below).
+  schedule:
+    - cron: '41 5 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -99,8 +102,10 @@ jobs:
   # desktop ships it. ring and secp256k1-sys compile C for
   # the target, so a check from Linux would need a MinGW toolchain;
   # this runs on Windows itself, for the MSVC target the desktop builds.
-  # On the pull request and on demand: the push to main that merges it
-  # would only check the same code again.
+  # On the pull request, on demand and once a week: the push to main that
+  # merges it would only check the same code again. GitHub gives a pull
+  # request the caches of main and its own, never those of another pull
+  # request, so the weekly run on main is the one that saves this job's.
   windows:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -115,6 +120,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lint for Windows
         run: cargo clippy --all-targets -- -D warnings
       # The one test of that code that asks Windows itself: who listens
