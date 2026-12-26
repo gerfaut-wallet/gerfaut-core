@@ -63,6 +63,25 @@ pub struct WalletRecord {
     /// those payments, nothing worse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) caught_up_at: Option<u32>,
+    /// The last sync that read every script of the wallet, which the
+    /// stamp of its last sync does not tell: the live watch reads only
+    /// the scripts that moved. Absent until one did, and from vaults
+    /// written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) whole_read: Option<WholeRead>,
+}
+
+/// When a sync read a wallet from end to end. What it did not find was
+/// not there when it began; what the server learned while it ran may be
+/// missing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WholeRead {
+    /// When it began, unix seconds.
+    pub from: u64,
+    /// When it ended.
+    pub to: u64,
+    /// The height of the last block it read.
+    pub tip_height: u32,
 }
 
 /// A watched address as the vault keeps it: with two totals that vaults
@@ -873,6 +892,7 @@ mod tests {
             address_state: None,
             timelocks: Default::default(),
             caught_up_at: None,
+            whole_read: None,
         });
         payload.settings.active_network = Network::Signet;
         vault.save(&payload).unwrap();
@@ -963,6 +983,7 @@ mod tests {
             }),
             timelocks: Default::default(),
             caught_up_at: None,
+            whole_read: None,
         });
         vault.save(&payload).unwrap();
 
@@ -1706,6 +1727,7 @@ mod tests {
             address_state: None,
             timelocks: Default::default(),
             caught_up_at: None,
+            whole_read: None,
         });
         vault.save(&payload).unwrap();
 

@@ -2082,6 +2082,8 @@ fn files() -> Vec<Fixture> {
                 enabled: false,
                 ..WalletTimelockAlerts::default()
             }),
+            name_taken: true,
+            live_pinned: true,
         },
         BackupWalletPreview {
             index: 1,
@@ -2094,6 +2096,8 @@ fn files() -> Vec<Fixture> {
             refused: None,
             last_receive_index: None,
             timelock_alerts: None,
+            name_taken: false,
+            live_pinned: false,
         },
         BackupWalletPreview {
             index: 2,
@@ -2104,6 +2108,8 @@ fn files() -> Vec<Fixture> {
             refused: Some(handed_over_refusal.clone()),
             last_receive_index: None,
             timelock_alerts: None,
+            name_taken: false,
+            live_pinned: false,
         },
         BackupWalletPreview {
             index: 3,
@@ -2114,6 +2120,8 @@ fn files() -> Vec<Fixture> {
             refused: None,
             last_receive_index: Some(9),
             timelock_alerts: None,
+            name_taken: false,
+            live_pinned: false,
         },
     ];
     let backend = BackupBackendPreview {
@@ -2396,8 +2404,7 @@ fn previews() -> Vec<(&'static str, TxPreview)> {
                     spent: Some(true),
                     spent_by: Some(broadcast::SpentBy {
                         txid: Txid::from_str(&txid("earlier")).expect("a txid"),
-                        confirmed: true,
-                        verified: true,
+                        place: broadcast::SpentIn::Block,
                     }),
                     ..mine.clone()
                 },
@@ -2411,8 +2418,7 @@ fn previews() -> Vec<(&'static str, TxPreview)> {
                     spent: Some(true),
                     spent_by: Some(broadcast::SpentBy {
                         txid: spend(true).tx.compute_txid(),
-                        confirmed: false,
-                        verified: true,
+                        place: broadcast::SpentIn::Mempool,
                     }),
                     ..mine.clone()
                 },
@@ -2635,6 +2641,7 @@ fn closing_alert() -> TimelockAlert {
         on_top: true,
         muted: None,
         as_of: NOW - 120,
+        stale: false,
     }
 }
 
@@ -2652,6 +2659,11 @@ fn timelocks() -> Vec<Fixture> {
         badge: false,
         on_top: false,
         muted: Some(MutedUntil::Reminder { days: 7 }),
+        ..closing_alert()
+    };
+    let stale = TimelockAlert {
+        as_of: NOW - 3 * 86_400,
+        stale: true,
         ..closing_alert()
     };
     let thresholds = vec![
@@ -2742,6 +2754,7 @@ fn timelocks() -> Vec<Fixture> {
                 ("closing", closing_alert()),
                 ("open", open_alert()),
                 ("muted", muted),
+                ("stale", stale),
             ],
         ),
     ]

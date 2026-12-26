@@ -509,9 +509,14 @@ async fn read(
             .into_iter()
             .zip(picked)
         {
-            let (Some((tx, prevouts)), Some(held)) = (tx, &mut read[*at]) else {
+            let (Some((tx, mut prevouts)), Some(held)) = (tx, &mut read[*at]) else {
                 continue;
             };
+            // A coin the server refuses to show now, and that the wallet
+            // read before, keeps its value: its txid has not moved.
+            for (coin, output) in held.inputs.iter().filter_map(|io| known_coin(io, network)) {
+                prevouts.entry(coin).or_insert(output);
+            }
             let better = to_address_tx(&tx, held.height, &prevouts, ours, network);
             if !misread(&better, listed) {
                 // Its block has not moved: the time proven with it holds.
@@ -524,6 +529,27 @@ async fn read(
         }
     }
     Ok(read.into_iter().flatten().collect())
+}
+
+/// The coin an input of a transaction the wallet holds spends, when the
+/// wallet read its value. One paid to a script without an address, a bare
+/// key for instance, has an empty script here: it stays without one.
+fn known_coin(input: &TxIo, network: Network) -> Option<(OutPoint, TxOut)> {
+    let coin = OutPoint::new(input.prev_txid.as_ref()?.parse().ok()?, input.prev_vout?);
+    let address = input.address.as_ref().and_then(|address| {
+        address
+            .parse::<bdk_wallet::bitcoin::Address<_>>()
+            .ok()?
+            .require_network(network.to_bitcoin())
+            .ok()
+    });
+    let output = TxOut {
+        value: bdk_wallet::bitcoin::Amount::from_sat(input.value_sats?),
+        script_pubkey: address
+            .map(|address| address.script_pubkey())
+            .unwrap_or_default(),
+    };
+    Some((coin, output))
 }
 
 /// Transactions the wallet holds, read again with the outputs they
@@ -1373,6 +1399,58 @@ mod tests {
         sync(1, held.clone()).await;
         assert_eq!(sync(10, held.clone()).await, held);
         assert_eq!(gets(), before);
+    }
+
+    /// A spend read again for the value of its own coin, on a server that
+    /// will not send what funded another of its coins: that one keeps the
+    /// value the wallet read before. Each input goes by what is known of
+    /// it, and the fee is whole.
+    #[tokio::test]
+    async fn a_coin_read_before_keeps_its_value_when_another_is_read_again() {
+        let server = FakeElectrum::start().await;
+        let (_, payment, _) = story();
+        // The second pays a bare key, which has no address.
+        let bare_key = format!("21{}ac", "02".repeat(33));
+        let theirs = transaction(&[nowhere(5, 0)], &[(&script(9), 6_000), (&bare_key, 4_000)]);
+        let coins = [
+            OutPoint::new(payment.compute_txid(), 0),
+            OutPoint::new(theirs.compute_txid(), 0),
+            OutPoint::new(theirs.compute_txid(), 1),
+        ];
+        let spend = transaction(&coins, &[(&script(8), 40_000), (OURS, 19_500)]);
+        server.add_tx(&payment);
+        server.add_tx(&spend);
+        let listed = [(payment.compute_txid(), 90), (spend.compute_txid(), 95)];
+        server.set_history(OURS, &listed);
+        server.set_unspent(OURS, &[]);
+        let prevouts = HashMap::from([
+            (coins[0], payment.output[0].clone()),
+            (coins[1], theirs.output[0].clone()),
+            (coins[2], theirs.output[1].clone()),
+        ]);
+        let ours = ScriptBuf::from_hex(OURS).unwrap();
+        let mut right = to_address_tx(&spend, Some(95), &prevouts, &ours, Network::Signet);
+        right.timestamp = Some(1_700_000_000);
+        assert_eq!(right.fee_sats, Some(500));
+        let mut wrong = right.clone();
+        wrong.inputs[0].value_sats = None;
+        wrong.inputs[0].is_mine = false;
+        wrong.net_sats = 19_500;
+        wrong.fee_sats = None;
+        let state = state_in_rounds_of(
+            &target(&server),
+            ADDRESS,
+            Network::Signet,
+            None,
+            1,
+            &[wrong],
+            None,
+            &Spare::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(state.txs[0], right);
     }
 
     /// The payment that funded a spend of the address, listed in its

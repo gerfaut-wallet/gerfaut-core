@@ -895,17 +895,26 @@ pub struct InputFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpentBy {
     pub txid: Txid,
-    /// Whether it is in a block. One in a block settles the coin, and
-    /// every node refuses another spend of it; one still waiting in the
-    /// mempool can be replaced, and the transaction previewed may be
-    /// the replacement.
-    pub confirmed: bool,
-    /// Whether that transaction was seen spending the coin: held by the
-    /// watched wallet, or handed over by the backend, its txid checked,
-    /// with this coin among its inputs. A backend's word alone, one that
-    /// names a transaction it then cannot show, or one that spends
-    /// something else, is not enough to hold a broadcast back on.
-    pub verified: bool,
+    pub place: SpentIn,
+}
+
+/// Where the transaction that spends a coin stands, and how much of it
+/// is more than the backend's word. Only [`SpentIn::Block`] settles the
+/// coin and holds a broadcast back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpentIn {
+    /// In the mempool, whoever says so: it can be replaced, and the
+    /// transaction previewed may be the replacement.
+    Mempool,
+    /// In a block, on the backend's word alone: it named a transaction
+    /// it could not show, or one that spends something else.
+    BlockUnseen,
+    /// The backend showed the transaction, its txid checked and this coin
+    /// among its inputs, but not that it is in the block it names.
+    BlockUnproven,
+    /// Seen spending the coin, and in a block: proven by the backend, or
+    /// held so by a watched wallet, whose syncs proved it.
+    Block,
 }
 
 /// What the manager learned about an output beyond the script.
@@ -1211,7 +1220,7 @@ pub fn build_preview(
             ));
         } else if facts
             .spent_by
-            .is_some_and(|by| by.txid == txid && !by.confirmed)
+            .is_some_and(|by| by.txid == txid && by.place == SpentIn::Mempool)
         {
             // This very transaction, waiting: said once for the whole of
             // it below, not coin by coin.
@@ -1475,16 +1484,26 @@ fn unsigned_count(unsigned: usize, total: usize) -> String {
 }
 
 /// The caution for input `index`, already spent. It blocks only once
-/// the spend is in a block, by a transaction seen spending the coin:
-/// every node then refuses another spend of it. A backend that only says
-/// so, naming a transaction it cannot show or one that spends something
-/// else, gets a caution and no say on the send. A spend still waiting in
+/// the spend is proven in a block, by a transaction seen spending the
+/// coin: every node then refuses another spend of it. A backend that only
+/// says so, naming a transaction it cannot show or a block it cannot
+/// prove, gets a caution and no say on the send. A spend still waiting in
 /// the mempool may be one this transaction replaces with a higher fee;
 /// the node decides. This very transaction waiting there is said apart.
 fn spent_caution(index: usize, txid: Txid, spent_by: Option<SpentBy>) -> TxWarning {
     let kind = TxWarningKind::InputSpent;
-    match spent_by {
-        Some(by) if by.confirmed && !by.verified => TxWarning::new(
+    let Some(by) = spent_by else {
+        return TxWarning::new(
+            kind,
+            format!(
+                "Input {index} is already spent. Either this transaction was broadcast \
+                 before, or another one took the coin."
+            ),
+        );
+    };
+    let itself = by.txid == txid;
+    match by.place {
+        SpentIn::BlockUnseen => TxWarning::new(
             kind,
             format!(
                 "The backend says input {index} is already spent in a block, but it could not \
@@ -1492,33 +1511,42 @@ fn spent_caution(index: usize, txid: Txid, spent_by: Option<SpentBy>) -> TxWarni
                  is right, the network will refuse this one."
             ),
         ),
-        Some(by) if by.confirmed && by.txid == txid => TxWarning::refused(
+        SpentIn::BlockUnproven if itself => TxWarning::new(
+            kind,
+            format!(
+                "The backend says input {index} is already spent by this same transaction, in \
+                 a block it could not prove. Broadcast stays available: if the backend is \
+                 right, there is nothing left to broadcast."
+            ),
+        ),
+        SpentIn::BlockUnproven => TxWarning::new(
+            kind,
+            format!(
+                "The backend says input {index} is already spent by another transaction, in a \
+                 block it could not prove. Broadcast stays available: if the backend is \
+                 right, the network will refuse this one."
+            ),
+        ),
+        SpentIn::Block if itself => TxWarning::refused(
             kind,
             format!(
                 "Input {index} is already spent by this same transaction, which is already \
                  in a block. There is nothing left to broadcast."
             ),
         ),
-        Some(by) if by.confirmed => TxWarning::refused(
+        SpentIn::Block => TxWarning::refused(
             kind,
             format!(
                 "Input {index} is already spent by another transaction, which is in a \
                  block. The network will refuse this one."
             ),
         ),
-        Some(_) => TxWarning::new(
+        SpentIn::Mempool => TxWarning::new(
             kind,
             format!(
                 "Input {index} is already spent by another transaction waiting in the \
                  mempool. The network takes this one only as a replacement paying a higher \
                  fee."
-            ),
-        ),
-        None => TxWarning::new(
-            kind,
-            format!(
-                "Input {index} is already spent. Either this transaction was broadcast \
-                 before, or another one took the coin."
             ),
         ),
     }
@@ -2099,8 +2127,7 @@ mod tests {
         ] {
             let facts = spent_coin(Some(SpentBy {
                 txid: spender,
-                confirmed: true,
-                verified: true,
+                place: SpentIn::Block,
             }));
             let preview = build_preview(&decoded, Network::Signet, &facts, &[], Some(100), 0);
             assert!(!preview.ready(), "{says}");
@@ -2129,8 +2156,7 @@ mod tests {
             (
                 Some(SpentBy {
                     txid: Txid::from_byte_array([0x77; 32]),
-                    confirmed: false,
-                    verified: true,
+                    place: SpentIn::Mempool,
                 }),
                 "only as a replacement paying a higher fee",
             ),
@@ -2166,61 +2192,71 @@ mod tests {
     fn a_transaction_already_in_the_mempool_says_so_without_red() {
         let tx = signed_tx();
         let decoded = decode_transaction(&encode::serialize_hex(&tx)).unwrap();
-        // Whoever named it, the wallet or a backend's word alone: being
-        // told it is out already holds nothing back.
-        for verified in [true, false] {
-            let preview = build_preview(
-                &decoded,
-                Network::Signet,
-                &spent_coin(Some(SpentBy {
-                    txid: tx.compute_txid(),
-                    confirmed: false,
-                    verified,
-                })),
-                &[],
-                Some(100),
-                0,
-            );
-            assert_eq!(preview.readiness, TxReadiness::InMempool);
-            assert!(preview.ready());
-            assert!(preview.hex.is_some());
-            assert!(
-                preview
-                    .warnings
-                    .iter()
-                    .all(|w| w.severity == TxSeverity::Info && !w.blocking),
-                "{:?}",
-                preview.warnings
-            );
-            let waiting: Vec<&TxWarning> = preview
+        let preview = build_preview(
+            &decoded,
+            Network::Signet,
+            &spent_coin(Some(SpentBy {
+                txid: tx.compute_txid(),
+                place: SpentIn::Mempool,
+            })),
+            &[],
+            Some(100),
+            0,
+        );
+        assert_eq!(preview.readiness, TxReadiness::InMempool);
+        assert!(preview.ready());
+        assert!(preview.hex.is_some());
+        assert!(
+            preview
                 .warnings
                 .iter()
-                .filter(|w| w.kind == TxWarningKind::InMempool)
-                .collect();
-            assert_eq!(waiting.len(), 1, "said once for the whole transaction");
-            assert!(
-                waiting[0].message.contains("does no harm"),
-                "{}",
-                waiting[0].message
-            );
-        }
+                .all(|w| w.severity == TxSeverity::Info && !w.blocking),
+            "{:?}",
+            preview.warnings
+        );
+        let waiting: Vec<&TxWarning> = preview
+            .warnings
+            .iter()
+            .filter(|w| w.kind == TxWarningKind::InMempool)
+            .collect();
+        assert_eq!(waiting.len(), 1, "said once for the whole transaction");
+        assert!(
+            waiting[0].message.contains("does no harm"),
+            "{}",
+            waiting[0].message
+        );
     }
 
     /// A backend that says a coin is spent in a block but cannot show the
-    /// transaction that spends it has only its word: a caution, and the
-    /// send stays the user's. One that shows it holds the send back.
+    /// transaction that spends it, or not the block it is in, has only
+    /// its word: a caution that says so, and the send stays the user's.
+    /// One that proves both holds the send back.
     #[test]
-    fn a_spend_in_a_block_blocks_only_once_seen() {
+    fn a_spend_in_a_block_blocks_only_once_proven() {
         let tx = signed_tx();
         let decoded = decode_transaction(&encode::serialize_hex(&tx)).unwrap();
-        for verified in [false, true] {
+        let other = Txid::from_byte_array([0x77; 32]);
+        for (spender, place, says) in [
+            (other, SpentIn::BlockUnseen, "could not show a transaction"),
+            (
+                other,
+                SpentIn::BlockUnproven,
+                "by another transaction, in a block it could not prove",
+            ),
+            (
+                tx.compute_txid(),
+                SpentIn::BlockUnproven,
+                "by this same transaction, in a block it could not prove",
+            ),
+            (other, SpentIn::Block, "by another transaction, which is in"),
+        ] {
+            let verified = place == SpentIn::Block;
             let preview = build_preview(
                 &decoded,
                 Network::Signet,
                 &spent_coin(Some(SpentBy {
-                    txid: Txid::from_byte_array([0x77; 32]),
-                    confirmed: true,
-                    verified,
+                    txid: spender,
+                    place,
                 })),
                 &[],
                 Some(100),
@@ -2231,6 +2267,7 @@ mod tests {
                 .iter()
                 .find(|w| w.kind == TxWarningKind::InputSpent)
                 .expect("the backend's word is said either way");
+            assert!(spent.message.contains(says), "{}", spent.message);
             assert_eq!(spent.blocking, verified, "{}", spent.message);
             assert_eq!(preview.ready(), !verified);
             if verified {
@@ -2238,7 +2275,7 @@ mod tests {
             } else {
                 assert_eq!(preview.readiness, TxReadiness::Ready);
                 assert!(
-                    spent.message.contains("could not show"),
+                    spent.message.contains("Broadcast stays available"),
                     "{}",
                     spent.message
                 );
@@ -2711,8 +2748,7 @@ mod tests {
     fn a_refusal_a_signature_does_not_fix_comes_first() {
         let spent_in_a_block = Some(SpentBy {
             txid: Txid::from_byte_array([0x77; 32]),
-            confirmed: true,
-            verified: true,
+            place: SpentIn::Block,
         });
         let unsigned = decode_transaction(&encode::serialize_hex(&unsigned_tx())).unwrap();
         let both = build_preview(
@@ -3844,8 +3880,7 @@ mod tests {
             Network::Signet,
             &spent_coin(Some(SpentBy {
                 txid: unsigned_tx().compute_txid(),
-                confirmed: false,
-                verified: true,
+                place: SpentIn::Mempool,
             })),
             &[],
             Some(100),

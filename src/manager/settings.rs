@@ -84,7 +84,9 @@ impl WalletManager {
     /// as it stops, and the backend stays saved, untested. The test
     /// takes its place when it is asked for, not when it is first
     /// awaited: tests stop in the order they were asked, and a cancel
-    /// sent right after reaches it.
+    /// sent right after reaches it. Settings that change the way to the
+    /// backend meanwhile, or the backend, start it again on the new one
+    /// ([`Self::on_current_route`]).
     pub fn check_backend(
         &self,
         network: Network,
@@ -94,7 +96,9 @@ impl WalletManager {
             let outcome = tokio::select! {
                 biased;
                 _ = stopped => Ok(BackendCheck::Cancelled),
-                checked = self.run_backend_check(network) => checked,
+                checked = self.on_current_route(network, || self.run_backend_check(network)) => {
+                    checked
+                }
             };
             drop(slot);
             outcome
@@ -404,11 +408,6 @@ impl WalletManager {
     /// onion, nothing otherwise. A clearnet-only list never probes for
     /// Tor, let alone starts it. The lock is released before resolving: a
     /// first bootstrap takes a while, and reads must not wait on it.
-    ///
-    /// Resolved on a task of its own: a test that is cancelled, or a sync
-    /// whose route changes, while the built-in Tor starts lets it finish
-    /// starting, instead of leaving it half started. That Tor is the
-    /// app's, and the next sync takes it.
     pub(super) async fn tor_proxy_for(
         &self,
         endpoints: &[Endpoint],
@@ -417,11 +416,18 @@ impl WalletManager {
         if !chain::needs_tor(endpoints) {
             return Ok(None);
         }
+        Ok(Some(self.resolved_tor().await?.proxy(asked)))
+    }
+
+    /// Tor, the way the settings say, on a task of its own: a test that
+    /// is cancelled, or a sync or a price whose route changes, while the
+    /// built-in Tor starts lets it finish starting, instead of leaving it
+    /// half started. That Tor is the app's, and the next sync takes it.
+    async fn resolved_tor(&self) -> CoreResult<TorRoute> {
         let (settings, data_dir) = self.tor_setup().await;
         tokio::spawn(async move { tor::resolve(&settings, &data_dir).await })
             .await
             .map_err(|_| CoreError::Tor("Tor stopped before it started".to_owned()))?
-            .map(|route| Some(route.proxy(asked)))
     }
 
     /// What resolving a route needs from the state, copied out.
@@ -437,15 +443,7 @@ impl WalletManager {
     /// backend anywhere is not someone whose address the site should see.
     /// For the apps, the reason a check is paused while Tor is down.
     pub async fn uses_tor(&self) -> bool {
-        if self.backend_needs_tor().await {
-            return true;
-        }
-        let state = self.state.lock().await;
-        let settings = &state.payload.settings;
-        settings
-            .backends
-            .iter()
-            .any(|(network, config)| meant_through_tor(config, *network))
+        uses_tor(&self.state.lock().await.payload.settings)
     }
 
     /// The proxy for a request that is not a sync, the update check and
@@ -457,9 +455,7 @@ impl WalletManager {
         if !self.uses_tor().await {
             return Ok(None);
         }
-        let (settings, data_dir) = self.tor_setup().await;
-        let route = tor::resolve(&settings, &data_dir).await?;
-        Ok(Some(route.proxy(asked)))
+        Ok(Some(self.resolved_tor().await?.proxy(asked)))
     }
 
     /// [`Self::beside_syncs_proxy`] without starting Tor: a Tor that
@@ -480,18 +476,30 @@ impl WalletManager {
         Ok(Some(route.proxy(asked)))
     }
 
-    /// Whether the backend of the active network is reached through
-    /// Tor: the same question a sync asks, over the same endpoints.
     async fn backend_needs_tor(&self) -> bool {
-        let (config, certs, network) = {
-            let state = self.state.lock().await;
-            let network = state.payload.settings.active_network;
-            let (config, certs) = state.chain_setup(network);
-            (config, certs, network)
-        };
-        chain::endpoints(&config, network, &certs)
-            .is_ok_and(|endpoints| chain::needs_tor(&endpoints))
+        backend_needs_tor(&self.state.lock().await.payload.settings)
     }
+}
+
+/// Whether the backend of the active network is reached through Tor:
+/// the same question a sync asks, over the same endpoints.
+fn backend_needs_tor(settings: &Settings) -> bool {
+    let network = settings.active_network;
+    chain::endpoints(
+        &settings.backend_for(network),
+        network,
+        &settings.electrum_certs,
+    )
+    .is_ok_and(|endpoints| chain::needs_tor(&endpoints))
+}
+
+/// [`WalletManager::uses_tor`], read off the settings.
+pub(super) fn uses_tor(settings: &Settings) -> bool {
+    backend_needs_tor(settings)
+        || settings
+            .backends
+            .iter()
+            .any(|(network, config)| meant_through_tor(config, *network))
 }
 
 #[cfg(test)]

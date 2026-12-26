@@ -11,7 +11,7 @@ use bdk_wallet::chain::CanonicalizationParams;
 
 use crate::broadcast::{
     self, BroadcastReport, BroadcastStatus, InputFacts, OutputFacts, RecentBroadcast, Satisfaction,
-    SpentBy, TxPreview, WalletRef,
+    SpentBy, SpentIn, TxPreview, WalletRef,
 };
 use crate::chain::tor::TorUse;
 use crate::chain::{self, Failure, Purpose};
@@ -51,7 +51,7 @@ impl WalletManager {
         let (config, certs, mut input_facts, output_facts, mut tip_height) = {
             let mut state = self.state.lock().await;
             let (config, certs) = state.chain_setup(network);
-            let ids: Vec<(String, String, WalletKind)> = state
+            let ids: Vec<(String, String, WalletKind, u64)> = state
                 .payload
                 .wallets
                 .iter()
@@ -61,6 +61,7 @@ impl WalletManager {
                         record.meta.id.clone(),
                         record.meta.name.clone(),
                         record.meta.kind.clone(),
+                        record.meta.last_sync.as_ref().map_or(0, |stamp| stamp.at),
                     )
                 })
                 .collect();
@@ -73,7 +74,10 @@ impl WalletManager {
                 .map(|_| OutputFacts::default())
                 .collect();
             let mut tip_height: Option<u32> = None;
-            for (id, name, kind) in ids {
+            // How sure the wallet whose word stands for each coin is: one
+            // that holds its spend in a block, then the latest to sync.
+            let mut sure: Vec<Option<(bool, u64)>> = vec![None; outpoints.len()];
+            for (id, name, kind, synced_at) in ids {
                 let wallet_ref = WalletRef {
                     id: id.clone(),
                     name,
@@ -89,6 +93,13 @@ impl WalletManager {
                             let Some((txout, spender)) = coin else {
                                 continue;
                             };
+                            // Another wallet holds it too: each input goes
+                            // by the one that knows more of its coin.
+                            let settled = spender.is_some_and(|by| by.place == SpentIn::Block);
+                            if sure[i] >= Some((settled, synced_at)) {
+                                continue;
+                            }
+                            sure[i] = Some((settled, synced_at));
                             // The most its policy can take to sign, whatever
                             // the PSBT says.
                             input_facts[i].satisfaction = engine
@@ -242,7 +253,7 @@ impl WalletManager {
                 }
                 let coins: Vec<OutPoint> = asked.iter().map(|&i| outpoints[i]).collect();
                 let (answers, failed) =
-                    chain::fetch_prevouts(endpoint, &coins, proxy.as_deref()).await;
+                    chain::fetch_prevouts(endpoint, network, &coins, proxy.as_deref()).await;
                 if !answers.is_empty() {
                     self.note_send(endpoint, &failures);
                 }
@@ -630,8 +641,11 @@ fn wallet_coins(
             let spender = spenders.iter().find_map(|txid| {
                 canonical.get(txid).map(|&(_, confirmed)| SpentBy {
                     txid: *txid,
-                    confirmed,
-                    verified: true,
+                    place: if confirmed {
+                        SpentIn::Block
+                    } else {
+                        SpentIn::Mempool
+                    },
                 })
             });
             Some((txout.clone(), spender))

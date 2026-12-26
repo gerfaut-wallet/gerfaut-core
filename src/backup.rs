@@ -244,6 +244,17 @@ pub struct BackupWalletPreview {
     /// leaves alone.
     #[serde(default)]
     pub timelock_alerts: Option<WalletTimelockAlerts>,
+    /// Whether a wallet this vault watches on the same network already
+    /// has this name: the two would sit side by side and read as one.
+    /// Always `false` for a wallet a restore leaves alone.
+    #[serde(default)]
+    pub name_taken: bool,
+    /// Whether the wallet comes back pinned in the live watch, heard
+    /// before the others there: a choice of the backup's device, that
+    /// nothing here made. Always `false` for a wallet a restore leaves
+    /// alone.
+    #[serde(default)]
+    pub live_pinned: bool,
 }
 
 /// What to restore out of a backup.

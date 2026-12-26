@@ -681,13 +681,26 @@ fn histories_since(server: &FakeElectrum, from: usize) -> usize {
 
 /// A sync of the scripts that moved, a day after the last one that read
 /// every script, reads every script: the syncs the watch asks for are
-/// the only ones a phone may run for days.
+/// the only ones a phone may run for days. The narrow one is no reading
+/// of the whole wallet, which the total of several wallets goes by.
 #[tokio::test]
 async fn a_narrow_sync_a_day_after_a_complete_one_reads_it_all() {
     let server = FakeElectrum::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (manager, wallet) = cold_wallet(dir.path(), &server).await;
     let moved = Reach::Scripts(vec![ScriptBuf::from_hex(&receive_script(0)).unwrap()]);
+    let aged = crate::store::WholeRead {
+        from: 1,
+        to: 2,
+        tip_height: 3,
+    };
+    let whole_read = async || {
+        let mut state = manager.state.lock().await;
+        let mut records = state.payload.wallets.iter_mut();
+        let record = records.find(|record| record.meta.id == wallet).unwrap();
+        record.whole_read.replace(aged)
+    };
+    assert!(whole_read().await.unwrap().tip_height > 3);
 
     let before = server.state.lock().unwrap().asked.len();
     manager
@@ -695,6 +708,7 @@ async fn a_narrow_sync_a_day_after_a_complete_one_reads_it_all() {
         .await
         .unwrap();
     assert_eq!(histories_since(&server, before), 1, "recent: that script");
+    assert_eq!(whole_read().await, Some(aged));
 
     let old = age(&manager, &wallet).await;
     let before = server.state.lock().unwrap().asked.len();
@@ -705,6 +719,7 @@ async fn a_narrow_sync_a_day_after_a_complete_one_reads_it_all() {
     // The one address shown, and the 20 past it.
     assert_eq!(histories_since(&server, before), 1 + 20);
     assert!(complete_at(&manager, &wallet).await.unwrap() > old);
+    assert!(whole_read().await.unwrap().from > old);
 }
 
 async fn scan_gap(manager: &WalletManager, wallet: &str) -> u32 {

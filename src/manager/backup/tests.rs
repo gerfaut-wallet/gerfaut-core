@@ -191,6 +191,71 @@ async fn the_preview_says_a_server_is_in_the_clear_and_the_gap_limit_applied() {
     );
 }
 
+/// What a restore would bring back is said before it does: a wallet
+/// under the name of one already watched on that network, however it is
+/// capitalised, and one pinned in Live. Neither is said of a wallet the
+/// restore skips.
+#[tokio::test]
+async fn the_preview_says_a_name_is_taken_and_a_wallet_comes_back_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let watched = parse_input(&format!("wpkh({TPUB}/0/*)")).unwrap();
+    manager
+        .add_wallet("Savings", &watched, Network::Signet)
+        .await
+        .unwrap();
+    let in_backup = |name: &str, branch: u32, live_pinned: bool, network| BackupWallet {
+        name: name.to_owned(),
+        network,
+        kind: WalletKind::Descriptors {
+            external: format!("wpkh({TPUB}/{branch}/*)"),
+            internal: None,
+            script: crate::input::ScriptKind::Segwit,
+        },
+        gap_limit: 20,
+        labels: Default::default(),
+        created_at: 1_755_000_000,
+        live_pinned,
+        icon: Default::default(),
+        timelock_alerts: Default::default(),
+        last_receive_index: None,
+    };
+    let payload = BackupPayload {
+        wallets: vec![
+            in_backup("savings", 1, true, Network::Signet),
+            in_backup("Travel", 2, false, Network::Signet),
+            in_backup("Savings", 3, false, Network::Testnet4),
+            in_backup("Savings", 0, true, Network::Signet),
+        ],
+        ..settings_only(Vec::new(), Vec::new())
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let said: Vec<(bool, bool, bool)> = preview
+        .wallets
+        .iter()
+        .map(|wallet| {
+            (
+                wallet.already_watched,
+                wallet.name_taken,
+                wallet.live_pinned,
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (false, true, true),
+            (false, false, false),
+            (false, false, false),
+            (true, false, false),
+        ]
+    );
+}
+
 /// Address 5 handed out on the device that wrote the backup is not
 /// offered as new on the device that restores it: the restored wallet
 /// has every receive address up to it revealed, and the first one past

@@ -532,6 +532,84 @@ async fn a_listing_does_not_replace_a_coin_the_wallet_has() {
     assert_eq!(wallet.name, "Cold");
 }
 
+/// A coin two watched wallets hold, only one of which saw it spent,
+/// first or second in the list. A spend in a block stands whatever the
+/// other says; one in the mempool stands unless the other synced since
+/// and has the coin back.
+#[tokio::test]
+async fn a_coin_two_wallets_hold_goes_by_the_one_that_knows_more() {
+    use crate::broadcast::TxWarningKind;
+    use crate::testkit::script;
+    use bdk_wallet::bitcoin::OutPoint;
+
+    // The receive addresses of the wallet of the other tests, alone.
+    const RECEIVING: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
+    // Whether the spend is in a block, when each wallet last synced, and
+    // whether the spend is said, and blocks.
+    let cases = [
+        (true, 2, 3, Some(true)),
+        (false, 3, 2, Some(false)),
+        (false, 2, 3, None),
+    ];
+    for ((mined, saw_it_at, other_at, spent), first) in cases
+        .into_iter()
+        .flat_map(|case| [(case, true), (case, false)])
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, funding, _) = wallet_coin_spent(dir.path(), mined).await;
+        let saw_it = manager.list_wallets(None).await[0].id.clone();
+        let other = manager
+            .add_wallet(
+                "Beside",
+                &crate::input::parse_input(RECEIVING).unwrap(),
+                Network::Signet,
+            )
+            .await
+            .unwrap()
+            .id;
+        if !first {
+            manager
+                .reorder_wallets(&[other.clone(), saw_it.clone()])
+                .await
+                .unwrap();
+        }
+        {
+            let mut state = manager.state.lock().await;
+            let engine = ensure_engine(&mut state, &other).unwrap();
+            engine.reveal_next_address(bdk_wallet::KeychainKind::External);
+            engine.apply_unconfirmed_txs([(funding.clone(), 100)]);
+            for (id, at) in [(&saw_it, saw_it_at), (&other, other_at)] {
+                let record = crate::manager::find_record_mut(&mut state.payload, id).unwrap();
+                record.meta.last_sync = Some(crate::wallet::meta::SyncStamp {
+                    at,
+                    tip_height: 10,
+                    backend: "example.org".to_owned(),
+                    server: None,
+                });
+            }
+        }
+        let rival = crate::testkit::transaction(
+            &[OutPoint::new(funding.compute_txid(), 0)],
+            &[(script(8).as_str(), 48_000)],
+        );
+        let preview = manager
+            .preview_transaction(&witnessed(rival), Network::Signet)
+            .await
+            .unwrap();
+        assert_eq!(preview.inputs[0].value_sats, Some(50_000));
+        assert_eq!(
+            preview
+                .warnings
+                .iter()
+                .find(|w| w.kind == TxWarningKind::InputSpent)
+                .map(|w| w.blocking),
+            spent,
+            "mined {mined}, synced at {saw_it_at} and {other_at}, first {first}: {:?}",
+            preview.warnings
+        );
+    }
+}
+
 /// The same coin spent by a transaction still in the mempool. Pasting
 /// that very transaction again is harmless, and the preview says it is
 /// already waiting, in amber; one that would replace it is the node's
@@ -590,10 +668,10 @@ async fn a_watched_coin_spent_in_the_mempool_leaves_the_send_to_the_node() {
 }
 
 /// A coin no watched wallet holds: the backend's `outspend` says who
-/// spent it and whether that is in a block. A spend in a block holds the
-/// send back once the backend shows the transaction that makes it, and
-/// it spends this coin; its word alone is a caution. One in the mempool
-/// never holds it back.
+/// spent it and whether that is in a block. A spend in a block it proves
+/// nothing of is its word alone, a caution, whether or not it shows the
+/// transaction that makes it. One in the mempool never holds the send
+/// back either.
 #[tokio::test]
 async fn the_backend_places_a_spend_the_vault_does_not_know() {
     use crate::broadcast::TxWarningKind;
@@ -607,11 +685,11 @@ async fn the_backend_places_a_spend_the_vault_does_not_know() {
     // A transaction that spends something else, which a lying backend
     // could name in its place.
     let unrelated = transaction(&[nowhere(2, 0)], &[(script(8).as_str(), 48_000)]);
-    for (spender, served, confirmed, blocks) in [
-        (&rival, true, true, true),
-        (&rival, false, true, false),
-        (&unrelated, true, true, false),
-        (&rival, true, false, false),
+    for (spender, served, confirmed, says) in [
+        (&rival, true, true, "in a block it could not prove"),
+        (&rival, false, true, "could not show"),
+        (&unrelated, true, true, "could not show"),
+        (&rival, true, false, "waiting in the mempool"),
     ] {
         let outspend = format!(
             r#"{{"spent":true,"txid":"{}","vin":0,"status":{{"confirmed":{confirmed}}}}}"#,
@@ -649,9 +727,80 @@ async fn the_backend_places_a_spend_the_vault_does_not_know() {
             .find(|w| w.kind == TxWarningKind::InputSpent)
             .expect("the backend's answer is named");
         let case = format!("served {served}, confirmed {confirmed}: {}", spent.message);
-        assert_eq!(spent.blocking, blocks, "{case}");
-        assert_eq!(preview.ready(), !blocks, "{case}");
+        assert!(spent.message.contains(says), "{case}");
+        assert!(!spent.blocking, "{case}");
+        assert!(preview.ready(), "{case}");
         assert_eq!(preview.inputs[0].value_sats, Some(50_000));
+    }
+}
+
+/// The same spend from a backend that proves its block: the branch of
+/// the transaction, under the header of that block. Only then is it held
+/// for spent, and the send back with it. A branch that leads elsewhere
+/// leaves the backend's word, and the send.
+#[tokio::test]
+async fn a_spend_the_backend_proves_in_a_block_holds_the_send_back() {
+    use crate::broadcast::TxWarningKind;
+    use crate::testkit::{FakeMempool, nowhere, script, transaction};
+    use bdk_wallet::bitcoin::OutPoint;
+    use bdk_wallet::bitcoin::consensus::serialize;
+
+    let funding = transaction(&[nowhere(1, 0)], &[(script(3).as_str(), 50_000)]);
+    let coin = OutPoint::new(funding.compute_txid(), 0);
+    let pasted = transaction(&[coin], &[(script(9).as_str(), 49_000)]);
+    let rival = transaction(&[coin], &[(script(8).as_str(), 48_000)]);
+    for proven in [true, false] {
+        let server = FakeMempool::start(false, 0).await;
+        {
+            let mut state = server.state.lock().unwrap();
+            state.genesis = Some(bdk_wallet::bitcoin::Network::Regtest);
+            state.tip = 600;
+            for tx in [&funding, &rival] {
+                state
+                    .raw
+                    .insert(tx.compute_txid().to_string(), serialize(tx));
+            }
+            let spend = serde_json::json!({
+                "txid": rival.compute_txid().to_string(),
+                "status": {
+                    "confirmed": true, "block_height": 500, "block_hash": "33".repeat(32),
+                    "block_time": 1_700_000_000,
+                },
+            });
+            state.address_txs = vec![spend.clone()];
+            state
+                .outspends
+                .insert(format!("{}/outspend/0", coin.txid), spend);
+            if !proven {
+                state
+                    .branches
+                    .insert(rival.compute_txid().to_string(), (vec!["ab".repeat(32)], 0));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        manager
+            .set_backend(Network::Regtest, server.backend())
+            .await
+            .unwrap();
+        let preview = manager
+            .preview_transaction(&witnessed(pasted.clone()), Network::Regtest)
+            .await
+            .unwrap();
+        let spent = preview
+            .warnings
+            .iter()
+            .find(|w| w.kind == TxWarningKind::InputSpent)
+            .expect("the spent coin is named");
+        assert_eq!(spent.blocking, proven, "{}", spent.message);
+        assert_eq!(
+            spent.message.contains("could not prove"),
+            !proven,
+            "{}",
+            spent.message
+        );
+        assert_eq!(preview.ready(), !proven);
+        assert_eq!(preview.hex.is_none(), proven);
     }
 }
 
@@ -861,14 +1010,20 @@ async fn a_contradicted_listing_sends_the_coin_to_the_backend() {
         mismatch.message
     );
     // The backend was asked, and its answer, not the listing's
-    // "unspent", is what the preview goes by.
+    // "unspent", is what the preview goes by. It names a block it does
+    // not prove, so the answer is said as its own and holds nothing back.
     let spent = preview
         .warnings
         .iter()
         .find(|w| w.kind == TxWarningKind::InputSpent)
         .expect("the backend's answer about the coin");
-    assert!(spent.blocking);
-    assert_eq!(preview.readiness, TxReadiness::Refused);
+    assert!(
+        spent.message.contains("in a block it could not prove"),
+        "{}",
+        spent.message
+    );
+    assert!(!spent.blocking);
+    assert_ne!(preview.readiness, TxReadiness::Refused);
 }
 
 /// A watched address lists a coin; the backend hands over the
@@ -928,7 +1083,7 @@ async fn the_backend_backs_a_listing_with_its_transaction() {
 /// A coin no watched wallet holds, behind an Electrum server: the coins
 /// of its script say whether it is still there, and its history holds
 /// the transaction that spends it, read and checked. Only a spend seen
-/// so, in a block, holds the send back.
+/// so, in a block the server proves, holds the send back.
 #[tokio::test]
 async fn electrum_says_whether_a_coin_is_spent() {
     use crate::broadcast::{TxReadiness, TxWarningKind};
@@ -947,6 +1102,8 @@ async fn electrum_says_whether_a_coin_is_spent() {
         name: &'static str,
         unspent: bool,
         history: Vec<(bdk_wallet::bitcoin::Transaction, i64)>,
+        /// Whether it gives the branch of the spend in its block.
+        proves: bool,
         readiness: TxReadiness,
         spent_blocks: Option<bool>,
     }
@@ -955,6 +1112,7 @@ async fn electrum_says_whether_a_coin_is_spent() {
             name: "still among the script's coins",
             unspent: true,
             history: vec![],
+            proves: true,
             readiness: TxReadiness::Ready,
             spent_blocks: None,
         },
@@ -962,13 +1120,23 @@ async fn electrum_says_whether_a_coin_is_spent() {
             name: "spent in a block by a transaction it shows",
             unspent: false,
             history: vec![(rival.clone(), 101)],
+            proves: true,
             readiness: TxReadiness::Refused,
             spent_blocks: Some(true),
+        },
+        Case {
+            name: "said spent in a block the server will not prove",
+            unspent: false,
+            history: vec![(rival.clone(), 101)],
+            proves: false,
+            readiness: TxReadiness::Ready,
+            spent_blocks: Some(false),
         },
         Case {
             name: "spent in the mempool by another",
             unspent: false,
             history: vec![(rival.clone(), 0)],
+            proves: true,
             readiness: TxReadiness::Ready,
             spent_blocks: Some(false),
         },
@@ -976,6 +1144,7 @@ async fn electrum_says_whether_a_coin_is_spent() {
             name: "this very transaction waiting in the mempool",
             unspent: false,
             history: vec![(pasted.clone(), 0)],
+            proves: true,
             readiness: TxReadiness::InMempool,
             spent_blocks: None,
         },
@@ -983,6 +1152,7 @@ async fn electrum_says_whether_a_coin_is_spent() {
             name: "gone from the coins, and nothing in the history spends it",
             unspent: false,
             history: vec![(unrelated.clone(), 101)],
+            proves: true,
             readiness: TxReadiness::Ready,
             spent_blocks: None,
         },
@@ -990,8 +1160,13 @@ async fn electrum_says_whether_a_coin_is_spent() {
     for case in cases {
         let server = FakeElectrum::start().await;
         server.add_tx(&funding);
+        server.state.lock().unwrap().height = 101;
         for (tx, _) in &case.history {
             server.add_tx(tx);
+            if !case.proves {
+                let mut state = server.state.lock().unwrap();
+                state.refused_branches.insert(tx.compute_txid());
+            }
         }
         let mut history = vec![(funded, 100)];
         history.extend(case.history.iter().map(|(tx, at)| (tx.compute_txid(), *at)));

@@ -12,7 +12,9 @@
     "already_watched": false,
     "refused": null,
     "last_receive_index": 4,
-    "timelock_alerts": {"enabled": false}
+    "timelock_alerts": {"enabled": false},
+    "name_taken": true,
+    "live_pinned": true
   },
   "already_watched": {
     "index": 1,
@@ -25,7 +27,9 @@
     "already_watched": true,
     "refused": null,
     "last_receive_index": null,
-    "timelock_alerts": null
+    "timelock_alerts": null,
+    "name_taken": false,
+    "live_pinned": false
   },
   "refused": {
     "index": 2,
@@ -40,7 +44,9 @@
     "already_watched": false,
     "refused": "descriptor error: the change descriptor does not spend under the receive descriptor's keys and conditions: change would go to another wallet",
     "last_receive_index": null,
-    "timelock_alerts": null
+    "timelock_alerts": null,
+    "name_taken": false,
+    "live_pinned": false
   },
   "catching_up": {
     "index": 3,
@@ -55,6 +61,8 @@
     "already_watched": true,
     "refused": null,
     "last_receive_index": 9,
-    "timelock_alerts": null
+    "timelock_alerts": null,
+    "name_taken": false,
+    "live_pinned": false
   }
 }

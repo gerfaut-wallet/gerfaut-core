@@ -6,10 +6,13 @@
 //!
 //! The request takes the route the syncs take (see `settings.rs`):
 //! through Tor when a backend is an onion address, and not at all when
-//! Tor cannot be had. The check a session makes never starts Tor for
-//! itself: it waits for a Tor that already runs. Whether a session is
-//! open is the app's word: it never says so behind its lock, nor while
-//! it is disguised.
+//! Tor cannot be had. A change of that route drops a request under way,
+//! which goes again on the new one. The check a session makes never
+//! starts Tor for itself: it waits for a Tor that already runs. Whether a
+//! session is open is the app's word: it never says so behind its lock,
+//! nor while it is disguised.
+
+use std::sync::OnceLock;
 
 use crate::chain::tor::TorUse;
 use crate::error::{CoreError, CoreResult};
@@ -74,11 +77,34 @@ impl WalletManager {
 
     /// The check a session found due.
     async fn check_on_its_own(&self, site: &str, feed: ReleaseFeed, now: u64) {
+        // The stamp before this one, once this check spent the day: sent
+        // again on another route, it is not due any more, and is still
+        // the check of that day.
+        let before = OnceLock::new();
+        let before = &before;
+        self.on_current_side_route(|| self.daily_check(site, feed, now, before))
+            .await;
+    }
+
+    async fn daily_check(
+        &self,
+        site: &str,
+        feed: ReleaseFeed,
+        now: u64,
+        before: &OnceLock<Option<u64>>,
+    ) {
         // Tor first, before the day is spent: the proxy is only ever
         // needed for Tor, and when none runs nothing goes out.
         let Ok(proxy) = self.running_beside_syncs_proxy(TorUse::UpdateCheck).await else {
-            self.note_update(|record| record.tor_unavailable = true)
-                .await;
+            self.note_update(|record| {
+                record.tor_unavailable = true;
+                // Dropped when Tor was turned on, before its answer: the
+                // day is given back.
+                if let Some(before) = before.get() {
+                    record.checked_at = *before;
+                }
+            })
+            .await;
             return;
         };
         // Stamped before the request, under the lock: two sessions that
@@ -87,9 +113,12 @@ impl WalletManager {
         // written sends nothing either, since it is what holds the day.
         {
             let mut state = self.state.lock().await;
-            if !state.payload.updates.due(now) {
+            let updates = &state.payload.updates;
+            let again = before.get().is_some() && updates.automatic;
+            if !(again || updates.due(now)) {
                 return;
             }
+            let held = updates.checked_at;
             let stamped = state.commit(|payload| {
                 payload.updates.checked_at = Some(now);
                 payload.updates.tor_unavailable = false;
@@ -99,6 +128,8 @@ impl WalletManager {
                 log::warn!("the update check was not stamped, and not sent: {error}");
                 return;
             }
+            // The first alone is kept: another route stamps it again.
+            let _ = before.set(held);
         }
         if let Ok(tag) = updates::latest_tag(site, feed, proxy.as_deref()).await {
             self.note_update(|record| record.answered(&tag)).await;
@@ -130,15 +161,20 @@ impl WalletManager {
         feed: ReleaseFeed,
         current_version: &str,
     ) -> CoreResult<UpdateStatus> {
-        let proxy = match self.beside_syncs_proxy(TorUse::UpdateCheck).await {
-            Ok(proxy) => proxy,
+        let asked = self
+            .on_current_side_route(|| async move {
+                let proxy = self.beside_syncs_proxy(TorUse::UpdateCheck).await?;
+                Ok::<_, CoreError>(updates::latest_tag(site, feed, proxy.as_deref()).await)
+            })
+            .await;
+        let answer = match asked {
+            Ok(answer) => answer,
             Err(error) => {
                 self.note_update(|record| record.tor_unavailable = true)
                     .await;
                 return Err(error);
             }
         };
-        let answer = updates::latest_tag(site, feed, proxy.as_deref()).await;
         self.note_update(|record| {
             record.tor_unavailable = false;
             if let Ok(tag) = &answer {

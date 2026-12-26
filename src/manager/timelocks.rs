@@ -69,6 +69,19 @@ impl WalletManager {
         ids_of(&state, |record| record.meta.network == network)
     }
 
+    /// Those of [`Self::wallets_with_timelocks`] that
+    /// [`timelock::AlertPaths::Recovery`] never says anything of: none of
+    /// their paths is the recovery one. For the settings to say so beside
+    /// a wallet that follows it. A wallet that does not load is left out:
+    /// it shows its own error elsewhere.
+    pub async fn wallets_without_recovery(&self, network: Network) -> Vec<String> {
+        let mut state = self.state.lock().await;
+        let ids = ids_of(&state, |record| record.meta.network == network);
+        ids.into_iter()
+            .filter(|id| has_recovery(&mut state, id) == Some(false))
+            .collect()
+    }
+
     /// The wallets of a network whose timelocks are near, the most
     /// pressing first: open, then by what is left. Empty while the
     /// badge, the raise to the top and the notifications are all off,
@@ -106,7 +119,7 @@ impl WalletManager {
             .filter_map(|id| {
                 let (reading, rules) = near(&mut state, id, now)?;
                 let record = find_record(&state.payload, id).ok()?;
-                reading.alert(id, &settings, &rules, &record.timelocks)
+                reading.alert(id, &settings, &rules, &record.timelocks, now)
             })
             .collect();
         // Stable: wallets equally pressing keep the order of the list.
@@ -293,6 +306,29 @@ fn may_wait(record: &WalletRecord) -> bool {
         }
         WalletKind::SingleAddress { .. } => false,
     }
+}
+
+/// Whether a wallet has a recovery path to follow; `None` for one that
+/// does not load, and for a watched address.
+fn has_recovery(state: &mut ManagerState, id: &str) -> Option<bool> {
+    let WalletKind::Descriptors {
+        external, script, ..
+    } = find_record(&state.payload, id).ok()?.meta.kind.clone()
+    else {
+        return None;
+    };
+    let now = now_secs();
+    let engine = ensure_engine(state, id).ok()?;
+    let snapshot = policy::analyze(PolicyInput {
+        external_descriptor: &external,
+        script,
+        coins: Vec::new(),
+        tip_height: Some(views::tip_height(engine)),
+        moment: crate::timelock::TimelockMarks::default().moment(now, now),
+        close_seconds: 0,
+    })
+    .ok()?;
+    Some(timelock::has_recovery(&snapshot))
 }
 
 /// What is near in one wallet, and the rules it was read by. `None` when

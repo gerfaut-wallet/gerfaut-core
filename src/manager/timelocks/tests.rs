@@ -425,6 +425,55 @@ async fn an_old_sync_announces_nothing() {
     assert_eq!(posted(&manager, true, now).await.len(), 1);
 }
 
+/// The screens keep showing it, and are told the reading is old: one the
+/// notices would leave out.
+#[tokio::test]
+async fn an_alert_read_from_an_old_sync_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let now = now_secs();
+    holding(&manager, "Old", RECOVERY, &[432], now - 3 * DAY).await;
+    holding(&manager, "Days", RECOVERY + 1, &[500], now - DAY).await;
+    show(&manager).await;
+    let alerts = manager.timelock_alerts_at(Network::Signet, now).await;
+    let read: Vec<(u64, bool)> = alerts.iter().map(|a| (a.as_of, a.stale)).collect();
+    assert_eq!(read, [(now - 3 * DAY, true), (now - DAY, false)]);
+}
+
+/// "Recovery only" follows nothing in a wallet no path of which bears
+/// that name: the settings are told which ones.
+#[tokio::test]
+async fn a_wallet_without_a_recovery_path_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, ..) = seeded(dir.path()).await;
+    let now = now_secs();
+    let recovers = holding(&manager, "Recovers", RECOVERY, &[432], now).await;
+    // One path, which waits: the only way to spend, not a recovery.
+    let waits = manager
+        .add_wallet(
+            "Waits",
+            &parse_input(&format!("wsh(and_v(v:pk({K1}/<0;1>/*),older(1000)))")).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(
+        manager.wallets_with_timelocks(Network::Signet).await,
+        [recovers, waits.clone()]
+    );
+    assert_eq!(
+        manager.wallets_without_recovery(Network::Signet).await,
+        [waits]
+    );
+    assert!(
+        manager
+            .wallets_without_recovery(Network::Mainnet)
+            .await
+            .is_empty()
+    );
+}
+
 /// Muting holds the mark, the raise and the notices, survives a restart,
 /// and is undone by hand.
 #[tokio::test]
