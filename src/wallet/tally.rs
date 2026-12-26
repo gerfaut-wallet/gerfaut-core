@@ -1159,17 +1159,22 @@ mod tests {
     }
 
     /// An address whose older history was never loaded: another wallet
-    /// lists an old payment to it, whose coin the address spent long ago.
+    /// paid it long ago, and the address has spent the coin since.
     #[test]
     fn an_old_coin_the_address_no_longer_holds_is_not_brought_back() {
         let mut paying = other_engine();
-        let payment = transaction(
+        let coin = transaction(
             &[nowhere(1, 0)],
+            &[(&script_of(&paying, External), 101_000)],
+        );
+        let payment = transaction(
+            &[OutPoint::new(coin.compute_txid(), 0)],
             &[
                 (&script_of(&engine(), External), 40_000),
                 (&script_of(&paying, Internal), 60_000),
             ],
         );
+        mine(&mut paying, &coin);
         mine(&mut paying, &payment);
         let watch = AddressWatchState {
             tip_height: 200,
