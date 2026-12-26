@@ -470,13 +470,13 @@ mod tests {
 
     /// Lines that answer nothing, sent each well within the time an
     /// answer has, do not keep a call waiting past that time.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lines_that_answer_nothing_take_from_the_time_of_an_answer() {
         let stray = (Duration::from_millis(300), r#"{"method":"x"}"#.to_owned());
         let mut lines = vec![stray; 10];
         lines.push((Duration::ZERO, r#"{"id":0,"result":5}"#.to_owned()));
         let mut connection = scripted(lines, Duration::from_secs(1));
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let answer = connection
             .call::<Value>("blockchain.transaction.get", json!(["00"]))
             .await;
@@ -484,7 +484,7 @@ mod tests {
             answer.unwrap_err(),
             CallError::Failed(Fault::outage("timed out after 1 s"))
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 
     /// A large transaction over a slow line takes the time it takes, as
@@ -697,7 +697,8 @@ mod tests {
     #[tokio::test]
     async fn a_batch_fills_what_a_padding_server_holds_back() {
         let server = FakeElectrum::start().await;
-        server.state.lock().unwrap().hold = Some((1024, std::time::Duration::from_millis(50)));
+        // Held long enough for a busy machine to ask for more meanwhile.
+        server.state.lock().unwrap().hold = Some((1024, Duration::from_millis(500)));
         let target = Target::new(format!("tcp://{}", server.address), None);
         let mut connection = Connection::open(&target, None).await.unwrap();
         let hashes = (0..100).map(|n| json!([format!("{n:064x}")])).collect();

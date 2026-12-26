@@ -1328,7 +1328,7 @@ mod tests {
         let dropped = Instant::now();
         drop(clients);
         let waited = dropped.elapsed();
-        assert!(waited < Duration::from_secs(2), "it waited {waited:?}");
+        assert!(waited < TIMEOUT / 2, "it waited {waited:?}");
         servers.block_on(until("the connection closed", || server.closed() == 1));
     }
 

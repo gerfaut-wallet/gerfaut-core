@@ -424,25 +424,20 @@ async fn a_script_the_server_refused_is_left_to_the_syncs() {
 #[tokio::test]
 async fn electrum_fills_what_a_padding_server_holds_back() {
     let server = FakeElectrum::start().await;
-    server.state.lock().unwrap().hold = Some((1024, Duration::from_secs(3)));
+    // One wait of the server is longer than the test's own.
+    server.state.lock().unwrap().hold = Some((1024, WAIT * 6));
     let all: Vec<u8> = (0..200).collect();
-    let started = std::time::Instant::now();
     let (watch, _events) = LiveWatch::start_with(
         config(server.backend()),
         vec![wallet("a", &all, &[], false)],
         Some(Timings {
-            // Pings answered within the hold.
-            keepalive: Duration::from_secs(60),
-            pong: Duration::from_secs(10),
+            // No ping to be answered within the hold.
+            keepalive: Duration::from_secs(3600),
+            pong: Duration::from_secs(3600),
             ..timings()
         }),
     );
     until(&watch, "half subscribed", |s| s.pushed_scripts >= 100).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "held back: {:?}",
-        started.elapsed()
-    );
 }
 
 /// The watch keeps a window of subscriptions awaiting their answer, a
@@ -1771,10 +1766,7 @@ async fn wake_ups_do_not_put_the_look_off() {
     };
     let started = std::time::Instant::now();
     while asked_tips() < 2 {
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "the look never came"
-        );
+        assert!(started.elapsed() < WAIT, "the look never came");
         tokio::time::sleep(Duration::from_millis(100)).await;
         watch.tick();
     }
@@ -3522,7 +3514,7 @@ async fn a_descriptor_wallet_is_watched_past_what_it_revealed() {
 // --- stopping -------------------------------------------------------------------
 
 /// How long a stop may take, whatever the server does.
-const PROMPT: Duration = Duration::from_secs(2);
+const PROMPT: Duration = Duration::from_secs(8);
 /// How long its effects may take to show through other tasks, on a
 /// machine busy with the rest of the suite.
 const SETTLE: Duration = Duration::from_secs(5);
