@@ -87,7 +87,13 @@ fn read_now(descriptor: &str, coins: Vec<Coin>, settings: &TimelockAlerts) -> Re
 }
 
 fn alert(reading: &Reading, settings: &TimelockAlerts) -> Option<TimelockAlert> {
-    reading.alert("w", settings, &rules(settings), &TimelockMarks::default())
+    reading.alert(
+        "w",
+        settings,
+        &rules(settings),
+        &TimelockMarks::default(),
+        NOW,
+    )
 }
 
 /// The path, the days left and the coins of an alert.
@@ -360,7 +366,7 @@ fn a_wallet_can_have_a_threshold_of_its_own_or_none() {
     let reading = read_aged(&two_paths(), coins(), &rules, 0);
     assert!(
         reading
-            .alert("w", &settings, &rules, &TimelockMarks::default())
+            .alert("w", &settings, &rules, &TimelockMarks::default(), NOW)
             .is_some()
     );
     let off = WalletTimelockAlerts {
@@ -840,7 +846,7 @@ fn a_muted_wallet_is_quiet_until_the_next_reminder() {
     let shown = |marks: &TimelockMarks, coins: Vec<Coin>| {
         let reading = read_now(&two_paths(), coins, &settings);
         let alert = reading
-            .alert("w", &settings, &rules(&settings), marks)
+            .alert("w", &settings, &rules(&settings), marks, NOW)
             .unwrap();
         assert_eq!(alert.badge, alert.muted.is_none());
         assert_eq!(alert.on_top, alert.muted.is_none());
@@ -892,7 +898,7 @@ fn a_mute_lasts_until_the_first_of_its_coins_moves_on() {
         &settings,
     );
     marks.mute(&reading);
-    let alert = reading.alert("w", &settings, &rules(&settings), marks);
+    let alert = reading.alert("w", &settings, &rules(&settings), marks, NOW);
     assert_eq!(alert.unwrap().muted, Some(MutedUntil::Opening));
 }
 

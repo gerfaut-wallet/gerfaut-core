@@ -338,6 +338,11 @@ pub struct TimelockAlert {
     pub muted: Option<MutedUntil>,
     /// The last sync, unix seconds: what the alert was read from.
     pub as_of: u64,
+    /// Whether that sync is too old for the alert to be announced: what
+    /// is left stopped running down since, and the coins may have moved.
+    /// A screen then says `as_of` beside it.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// The rules one wallet is read by.
@@ -527,6 +532,16 @@ pub(crate) fn read(
     reading
 }
 
+/// Whether [`AlertPaths::Recovery`] follows any path of this policy. One
+/// whose paths all wait names the nearest of them its primary path, and
+/// with no other has no recovery path at all.
+pub(crate) fn has_recovery(snapshot: &PolicySnapshot) -> bool {
+    names_move(snapshot)
+        || snapshot.branches.iter().any(|branch| {
+            branch.role == BranchRole::Recovery && branch.timelocks.iter().any(|lock| lock.required)
+        })
+}
+
 /// Whether the names of the paths can go from one to another as the
 /// chain moves: the policy ranks a lock counted from each coin by its
 /// whole wait, and one at a height or a date by what is left of it.
@@ -552,6 +567,7 @@ impl Reading {
         settings: &TimelockAlerts,
         rules: &Rules,
         marks: &TimelockMarks,
+        now: u64,
     ) -> Option<TimelockAlert> {
         let lead = self.near.iter().min_by_key(|near| near.left)?;
         let muted = self.muted_until(rules, marks);
@@ -559,6 +575,7 @@ impl Reading {
             badge: settings.badge && muted.is_none(),
             on_top: settings.on_top && muted.is_none(),
             muted,
+            stale: !is_fresh(self.as_of, now),
             ..self.about(wallet_id, lead)
         })
     }
@@ -578,6 +595,7 @@ impl Reading {
             on_top: false,
             muted: None,
             as_of: self.as_of,
+            stale: false,
         }
     }
 
