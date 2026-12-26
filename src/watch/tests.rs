@@ -46,6 +46,15 @@ fn timings() -> Timings {
     }
 }
 
+/// The same, with a server that may answer late: a test that counts what
+/// one connection was asked must not lose it on a busy machine.
+fn patient() -> Timings {
+    Timings {
+        pong: Duration::from_secs(30),
+        ..timings()
+    }
+}
+
 /// The same, but a server that refuses the watch for its cost is left
 /// alone longer than any test waits: a second session is then the
 /// ordinary backoff, however long the machine takes to open it.
@@ -1953,7 +1962,7 @@ async fn two_lists_refused_in_a_row_leave_the_head_pushed() {
     let (watch, _events) = LiveWatch::start_with(
         config(server.backend()),
         vec![wallet("a", &[1, 2, 3], &[], false)],
-        Some(timings()),
+        Some(patient()),
     );
     until(&watch, "asked", |s| s.pushed_scripts == 3).await;
     watch.set_wallets(vec![wallet("a", &[5, 1, 2, 3], &[], false)]);
@@ -1978,7 +1987,7 @@ async fn a_list_changed_during_a_round_is_tracked_after_it() {
     let (watch, _events) = LiveWatch::start_with(
         config(server.backend()),
         vec![wallet("a", &[1, 2, 3], &[], false)],
-        Some(timings()),
+        Some(patient()),
     );
     within("tracked", WAIT, || {
         !server.state.lock().unwrap().tracked.is_empty()
@@ -1986,7 +1995,6 @@ async fn a_list_changed_during_a_round_is_tracked_after_it() {
     .await;
     {
         let mut state = server.state.lock().unwrap();
-        // Shorter than a ping may wait: the connection stays.
         state.slow = Duration::from_millis(200);
         state.looked_up.clear();
     }
