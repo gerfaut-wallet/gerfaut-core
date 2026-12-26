@@ -385,12 +385,13 @@ async fn an_opening_sync_racing_the_catch_up_announces_once() {
         let (by_app, (by_watch, mut events)) = tokio::join!(app, watch);
         let mut all: Vec<LiveTx> = by_app.into_iter().chain(by_watch).collect();
         // A quiet second is no proof on a busy machine: told by nobody
-        // yet, the payment is waited for.
-        while all.is_empty() {
-            match tokio::time::timeout(WAIT, events.next()).await {
-                Ok(Some(LiveEvent::Transaction(tx))) => all.push(tx),
-                Ok(Some(_)) => {}
-                _ => panic!("round {round}: never announced"),
+        // yet, the payment is waited for, then a second telling of it.
+        if all.is_empty() {
+            all.push(next_announcement(&mut events).await);
+            while let Ok(Some(event)) = tokio::time::timeout(QUIET, events.next()).await {
+                if let LiveEvent::Transaction(tx) = event {
+                    all.push(tx);
+                }
             }
         }
         assert_eq!(
@@ -1396,6 +1397,13 @@ async fn an_arrival_and_its_confirmation_are_announced_within_seconds() {
     let (manager, wallet) = watching(dir.path(), server.backend()).await;
     manager.sync_wallet(&wallet).await.unwrap();
     let pace = crate::watch::Timings::of(&manager.watch_config().await);
+    // How long the watch may hold an announcement back is read from its
+    // timings: the clock of a busy machine cannot tell one second from
+    // three.
+    let held = pace.quiet + pace.gap;
+    assert!(held < Duration::from_secs(2), "held back {held:?}");
+    let burst = pace.burst;
+    assert!(burst <= Duration::from_secs(2), "a burst holds {burst:?}");
     let mut events = manager.live_start_with(Some(pace)).await.unwrap();
     quiet_start(&mut events).await;
 
