@@ -2307,6 +2307,55 @@ mod tests {
         assert_eq!(depths(&engine), vec![(80_000, 0), (50_000, 3)]);
     }
 
+    /// The reward of a block, paid to a descriptor wallet, is counted
+    /// apart until its hundredth confirmation, then as any coin.
+    #[test]
+    fn a_young_coinbase_coin_of_a_wallet_is_immature() {
+        use bdk_wallet::bitcoin::hashes::Hash;
+        use bdk_wallet::bitcoin::{BlockHash, OutPoint};
+        use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+
+        let mut engine = new_wallet();
+        let ours = engine
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey()
+            .to_hex_string();
+        let block = |height: u32| BlockId {
+            height,
+            hash: BlockHash::from_byte_array([height as u8; 32]),
+        };
+        let reward = crate::testkit::transaction(&[OutPoint::null()], &[(&ours, 50_000)]);
+        let mut update = bdk_wallet::Update {
+            chain: Some(engine.latest_checkpoint().push(block(10)).unwrap()),
+            ..Default::default()
+        };
+        let anchor = ConfirmationBlockTime {
+            block_id: block(10),
+            confirmation_time: 1_700_000_000,
+        };
+        update
+            .tx_update
+            .anchors
+            .insert((anchor, reward.compute_txid()));
+        update.tx_update.txs.push(std::sync::Arc::new(reward));
+        engine.apply_update(update).unwrap();
+
+        let mut at = |tip: u32| {
+            let chain = engine.latest_checkpoint().push(block(tip)).unwrap();
+            engine
+                .apply_update(bdk_wallet::Update {
+                    chain: Some(chain),
+                    ..Default::default()
+                })
+                .unwrap();
+            let read = balance(&engine);
+            (read.immature, read.confirmed, read.total)
+        };
+        // 99 confirmations, one block short, then 100.
+        assert_eq!(at(108), (50_000, 0, 50_000));
+        assert_eq!(at(109), (0, 50_000, 50_000));
+    }
+
     #[test]
     fn address_balance_splits_confirmed_and_pending() {
         let state = AddressWatchState {
