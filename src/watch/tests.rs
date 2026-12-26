@@ -1572,12 +1572,18 @@ async fn a_tip_set_too_high_is_forgotten_on_another_server() {
 async fn a_stale_tip_is_asked_again_before_it_is_compared() {
     let rotation = FakeMempool::start(false, 0).await;
     let (listened, other) = (FakeElectrum::start().await, FakeElectrum::start().await);
+    // It moves once its first tip is told, before any wait can run out.
+    listened.state.lock().unwrap().tip_later = Some(101);
+    other.state.lock().unwrap().height = 101;
     let _stand_in = automatic(&rotation, &[&listened, &other]);
     let (watch, mut events) = LiveWatch::start_with(
         config(BackendConfig::default()),
         vec![wallet("a", &[1], &[], false)],
         Some(Timings {
-            stale: Duration::from_millis(300),
+            // Room for a loaded machine: a late answer is compared on the
+            // old tip, and the next look comes one wait after the block.
+            stale: Duration::from_secs(1),
+            pong: Duration::from_secs(10),
             ..timings()
         }),
     );
@@ -1585,8 +1591,6 @@ async fn a_stale_tip_is_asked_again_before_it_is_compared() {
         s.state == WatchState::Connected && s.pushed_scripts == 1
     })
     .await;
-    listened.state.lock().unwrap().height = 101;
-    other.state.lock().unwrap().height = 101;
     assert_eq!(
         next_event(&mut events).await,
         WatchEvent::NewBlock { height: 101 }
