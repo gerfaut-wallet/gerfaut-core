@@ -1074,15 +1074,30 @@ pub(crate) struct MempoolState {
     /// How long the server takes to answer a list of scripts to track,
     /// reading nothing else meanwhile, and a lookup of a script.
     pub slow: std::time::Duration,
+    /// The chain built last, and what it was built from.
+    built: std::cell::RefCell<Option<(ChainOf, Arc<Headers>)>>,
 }
 
 /// The headers of the chain the fake mempool serves, by height: see
 /// [`MempoolState::chain`].
 type Headers = std::collections::BTreeMap<u32, bdk_wallet::bitcoin::block::Header>;
 
+/// The confirmed transactions by the height of their block, and the time
+/// their status gives it.
+type Blocks = HashMap<u32, (Vec<Txid>, u64)>;
+
+/// All a chain is built from: the network, its highest block, the
+/// confirmed transactions and the headers a test set.
+type ChainOf = (
+    bdk_wallet::bitcoin::Network,
+    u32,
+    Blocks,
+    HashMap<u32, bdk_wallet::bitcoin::block::Header>,
+);
+
 /// Heights past which the fake mempool makes a header up on the spot,
-/// above nothing: the chain it builds again for each request stays
-/// short, whatever tip a test makes it claim.
+/// above nothing: the chain it builds stays short, whatever tip a test
+/// makes it claim.
 const MEMPOOL_CHAINED_UP_TO: u32 = 10_000;
 
 impl MempoolState {
@@ -1106,8 +1121,8 @@ impl MempoolState {
     /// The blocks the confirmed transactions make: at each height, their
     /// txids in the order their block holds them, by txid, and the time
     /// their status gives the block.
-    fn blocks(&self) -> HashMap<u32, (Vec<Txid>, u64)> {
-        let mut blocks: HashMap<u32, (Vec<Txid>, u64)> = HashMap::new();
+    fn blocks(&self) -> Blocks {
+        let mut blocks = Blocks::new();
         for (txid, height, time) in self.confirmed() {
             let block = blocks.entry(height).or_default();
             block.0.push(txid);
@@ -1135,7 +1150,7 @@ impl MempoolState {
     /// root of the transactions confirmed there ([`merkle_of`]), its time
     /// the one their status gives, or 1 700 000 000 plus the height.
     fn made_up(
-        blocks: &HashMap<u32, (Vec<Txid>, u64)>,
+        blocks: &Blocks,
         height: u32,
         parent: bdk_wallet::bitcoin::BlockHash,
     ) -> bdk_wallet::bitcoin::block::Header {
@@ -1165,8 +1180,9 @@ impl MempoolState {
     /// above the one before ([`Self::made_up`]), up to the tip or the
     /// highest confirmation, whichever is higher, and no higher than
     /// [`MEMPOOL_CHAINED_UP_TO`]; a header [`Self::served`] stands in for
-    /// the one at its height.
-    fn chain(&self) -> Headers {
+    /// the one at its height. Built again only once a test changed what it
+    /// is made of: a sync asks for hundreds of blocks in between.
+    fn chain(&self) -> Arc<Headers> {
         let network = self.genesis.unwrap_or(bdk_wallet::bitcoin::Network::Signet);
         let blocks = self.blocks();
         let top = blocks
@@ -1176,18 +1192,31 @@ impl MempoolState {
             .max()
             .unwrap_or(0)
             .min(MEMPOOL_CHAINED_UP_TO);
+        let of = (network, top, blocks, self.served.clone());
+        let mut built = self.built.borrow_mut();
+        match &*built {
+            Some((from, chain)) if *from == of => Arc::clone(chain),
+            _ => {
+                let chain = Arc::new(Self::build(&of));
+                *built = Some((of, Arc::clone(&chain)));
+                chain
+            }
+        }
+    }
+
+    fn build((network, top, blocks, served): &ChainOf) -> Headers {
         let mut chain = Headers::new();
-        let mut below = bdk_wallet::bitcoin::constants::genesis_block(network).header;
+        let mut below = bdk_wallet::bitcoin::constants::genesis_block(*network).header;
         chain.insert(0, below);
-        for height in 1..=top {
-            let header = match self.served.get(&height) {
+        for height in 1..=*top {
+            let header = match served.get(&height) {
                 Some(served) => *served,
-                None => Self::made_up(&blocks, height, below.block_hash()),
+                None => Self::made_up(blocks, height, below.block_hash()),
             };
             chain.insert(height, header);
             below = header;
         }
-        for (height, header) in &self.served {
+        for (height, header) in served {
             chain.insert(*height, *header);
         }
         chain
