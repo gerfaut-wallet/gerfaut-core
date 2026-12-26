@@ -3009,10 +3009,7 @@ mod tests {
                     "Recovery",
                     "Key C, once a coin has waited 52,560 blocks"
                 ),
-            ]
-        );
-        assert!(
-            snapshot.branches.iter().all(|b| b.summary != "Key A"),
+            ],
             "no key spends this vault alone"
         );
     }

@@ -1267,18 +1267,12 @@ async fn a_payment_a_reorganisation_replaced_costs_nothing_after() {
         serde_json::from_str(&chain.cli(&["gettransaction", &replacement])).unwrap();
     assert_eq!(seen["confirmations"].as_i64(), Some(1));
 
-    // Each wallet sees it go, and still shows it waiting for a block.
+    // Each wallet syncs once, and sees it go.
     for (manager, wallet) in [
         (&esplora_manager, &esplora_wallet),
         (&electrum_manager, &electrum_wallet),
     ] {
         manager.sync_wallet(wallet).await.unwrap();
-        let snapshot = manager.wallet_snapshot(wallet).await.unwrap();
-        let shown = snapshot.txs.iter().find(|tx| tx.txid == paid);
-        println!(
-            "after the reorganisation, the wallet shows {:?}",
-            shown.map(|tx| tx.confirmations)
-        );
     }
 
     // Over Esplora, the next syncs read the counters of the address, and

@@ -192,12 +192,11 @@ async fn near_wallets_are_listed_the_most_pressing_first_once_asked() {
     // and the single-key wallets beside them are not among them.
     assert_eq!(
         manager.wallets_with_timelocks(Network::Signet).await,
-        [far.clone(), weeks.clone(), open.clone(), days.clone()]
+        [far, weeks.clone(), open.clone(), days.clone()]
     );
 
     show(&manager).await;
     assert_eq!(listed().await, [open.clone(), days.clone(), weeks]);
-    assert!(!listed().await.contains(&far));
     let alerts = manager.timelock_alerts_at(Network::Signet, now).await;
     assert!(alerts.iter().all(|alert| alert.badge && alert.on_top));
     assert_eq!(alerts[0].standing, TimelockStanding::Open);

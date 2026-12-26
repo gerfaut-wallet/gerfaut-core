@@ -980,16 +980,9 @@ mod tests {
 
     #[test]
     fn range_support_matches_keyless_capabilities() {
-        // Every range has a source.
-        for range in PriceRange::ALL {
-            assert!(
-                PriceSource::ALL
-                    .into_iter()
-                    .any(|source| source.supports(range))
-            );
-        }
         assert!(PriceSource::Coingecko.supports(PriceRange::Day));
         assert!(!PriceSource::Coingecko.supports(PriceRange::Max));
+        // Every range has a source.
         for range in PriceRange::ALL {
             assert!(PriceSource::MempoolSpace.supports(range), "{range:?}");
         }

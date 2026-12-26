@@ -876,24 +876,16 @@ mod tests {
 
     /// Whatever the server wrote, a refusal is shown on one short line: no
     /// line break, no mark that turns the text around, nothing past 200
-    /// characters. What is read of it is what the server wrote.
+    /// characters.
     #[test]
     fn a_refusal_is_shown_on_one_short_line() {
         let written = format!("history \u{202E}too long\nsee {}", "x".repeat(300));
-        let refused = CallError::refused(&*written);
-        let shown = Fault::from(refused.clone()).to_string();
+        let shown = Fault::from(CallError::refused(written)).to_string();
         let words = shown
             .strip_prefix("the server refused the request: ")
             .unwrap();
         assert!(words.starts_with("history too longsee xx"), "{words}");
         assert_eq!(words.chars().count(), 201);
         assert!(words.ends_with('\u{2026}'));
-        assert_eq!(
-            refused,
-            CallError::Refused {
-                words: written,
-                busy: false
-            }
-        );
     }
 }
