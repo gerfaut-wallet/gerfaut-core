@@ -1,32 +1,50 @@
 {
   "up_to_date": {
     "automatic": true,
+    "candidates": false,
     "announce": null,
     "available": null,
+    "is_candidate": false,
     "tor_unavailable": false
   },
   "announce": {
     "automatic": true,
+    "candidates": false,
     "announce": "0.2.0",
     "available": "0.2.0",
+    "is_candidate": false,
     "tor_unavailable": false
   },
   "closed": {
     "automatic": true,
+    "candidates": false,
     "announce": null,
     "available": "0.2.0",
+    "is_candidate": false,
+    "tor_unavailable": false
+  },
+  "candidate": {
+    "automatic": true,
+    "candidates": true,
+    "announce": "0.2.0-rc.1",
+    "available": "0.2.0-rc.1",
+    "is_candidate": true,
     "tor_unavailable": false
   },
   "tor_unavailable": {
     "automatic": true,
+    "candidates": false,
     "announce": null,
     "available": null,
+    "is_candidate": false,
     "tor_unavailable": true
   },
   "off": {
     "automatic": false,
+    "candidates": false,
     "announce": null,
     "available": null,
+    "is_candidate": false,
     "tor_unavailable": false
   }
 }

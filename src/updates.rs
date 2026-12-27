@@ -20,8 +20,13 @@
 //! announcing and what the user closed ([`UpdateRecord::status`]). The
 //! vault keeps the [`UpdateRecord`], and the apps show what the
 //! [`UpdateStatus`] says. The page an app opens is its own constant,
-//! never an address the answer names: the answer is read for its tag
+//! never an address the answer names: the answer is read for its tags
 //! alone.
+//!
+//! The file also names the release candidate being tested, when there is
+//! one. Every app reads it and asks for the same file at the same pace,
+//! so the site cannot tell who wants candidates: the setting only
+//! decides, here, whether one is offered.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -35,13 +40,21 @@ use crate::error::{CoreError, CoreResult};
 pub struct UpdateStatus {
     /// The app checks on its own, at most once a day.
     pub automatic: bool,
-    /// The release to announce in the desktop's strip or Android's
-    /// card: newer than the running version, never a pre-release, and
-    /// not closed. `None` when there is nothing to say.
+    /// Release candidates are offered too. Off unless the user turned
+    /// it on.
+    pub candidates: bool,
+    /// The version to announce in the desktop's strip or Android's
+    /// card: [`Self::available`], unless the user closed it. `None` when
+    /// there is nothing to say.
     pub announce: Option<String>,
-    /// The newer release known, closed or not: what Settings › About
-    /// offers to get.
+    /// The newer version known, closed or not: what Settings › About
+    /// offers to get. A release, or a release candidate when
+    /// [`Self::candidates`] is on, and never any other pre-release.
     pub available: Option<String>,
+    /// [`Self::available`] is a release candidate: the apps say so, and
+    /// open its own page rather than the download page, which only has
+    /// releases.
+    pub is_candidate: bool,
     /// The last check that was to go out did not, because Tor is needed
     /// and could not be had: for the check a session makes, because no
     /// Tor was running, since that one never starts it. The next check
@@ -57,6 +70,10 @@ pub struct UpdateRecord {
     /// The app checks on its own. On unless the user turned it off.
     #[serde(default = "on")]
     pub(crate) automatic: bool,
+    /// Release candidates are offered too. Off unless the user turned
+    /// it on.
+    #[serde(default)]
+    pub(crate) candidates: bool,
     /// When a session first opened on this vault, unix seconds, by a
     /// clock that could be right ([`UpdateRecord::session_at`]). No
     /// check goes out on its own within a day of it: a new install is up
@@ -74,11 +91,21 @@ pub struct UpdateRecord {
     /// pre-release among them: a release taken back stops being offered.
     #[serde(default)]
     pub(crate) latest: Option<String>,
+    /// The release candidate the last answer named, kept whatever
+    /// [`Self::candidates`] says. `None` when it named none: a candidate
+    /// taken back stops being offered.
+    #[serde(default)]
+    pub(crate) candidate: Option<String>,
     /// The release the notice was last closed on: neither it nor any
     /// release before it is announced again, unless an answer names a
     /// release below it ([`UpdateRecord::answered`]).
     #[serde(default)]
     pub(crate) dismissed: Option<String>,
+    /// The same for candidates, apart: closing 0.2.0-rc.1 says nothing
+    /// about 0.1.2, which someone who turns candidates off has yet to
+    /// hear of.
+    #[serde(default)]
+    pub(crate) dismissed_candidate: Option<String>,
     /// See [`UpdateStatus::tor_unavailable`].
     #[serde(default)]
     pub(crate) tor_unavailable: bool,
@@ -92,10 +119,13 @@ impl Default for UpdateRecord {
     fn default() -> Self {
         UpdateRecord {
             automatic: true,
+            candidates: false,
             first_session_at: None,
             checked_at: None,
             latest: None,
+            candidate: None,
             dismissed: None,
+            dismissed_candidate: None,
             tor_unavailable: false,
         }
     }
@@ -145,51 +175,84 @@ impl UpdateRecord {
         }
     }
 
+    /// The version the setting lets through, whatever runs: the latest
+    /// release, or the candidate when candidates are on and it comes
+    /// after that release.
+    pub(crate) fn offer(&self) -> Option<Version> {
+        let release = read(&self.latest).filter(Version::is_release);
+        let candidate =
+            read(&self.candidate).filter(|version| self.candidates && version.is_candidate());
+        release.max(candidate)
+    }
+
     /// What to say to someone running `running`. A running version that
     /// does not read as one hears of nothing.
     pub(crate) fn status(&self, running: &str) -> UpdateStatus {
-        let available = Version::parse(running).and_then(|running| {
-            self.latest
-                .as_deref()
-                .and_then(Version::parse)
-                .filter(|latest| latest.is_release() && *latest > running)
+        let available = Version::parse(running)
+            .and_then(|running| self.offer().filter(|offer| *offer > running));
+        let announce = available.as_ref().filter(|offer| {
+            let closed = if offer.is_release() {
+                &self.dismissed
+            } else {
+                &self.dismissed_candidate
+            };
+            read(closed).is_none_or(|closed| **offer > closed)
         });
-        let closed = self.dismissed.as_deref().and_then(Version::parse);
-        let announce = available
-            .as_ref()
-            .filter(|latest| closed.as_ref().is_none_or(|closed| *latest > closed));
         UpdateStatus {
             automatic: self.automatic,
+            candidates: self.candidates,
             announce: announce.map(Version::to_string),
+            is_candidate: available.as_ref().is_some_and(Version::is_candidate),
             available: available.as_ref().map(Version::to_string),
             tor_unavailable: self.tor_unavailable,
         }
     }
 
-    /// Takes the tag a check answered: the release it names, or nothing
-    /// when it names none. A release below the one the notice was closed
-    /// on says the later one was taken back: the closing goes with it,
-    /// and the releases after the one named are announced again. An
-    /// answer that names no release leaves the closing as it is.
-    pub(crate) fn answered(&mut self, tag: &str) {
-        let latest = Version::parse(tag).filter(Version::is_release);
-        let closed = self.dismissed.as_deref().and_then(Version::parse);
-        if let (Some(latest), Some(closed)) = (&latest, &closed)
-            && latest < closed
-        {
-            self.dismissed = None;
-        }
-        self.latest = latest.map(|version| version.to_string());
+    /// Takes what a check answered: the release and the candidate it
+    /// names, or nothing where it names none.
+    pub(crate) fn answered(&mut self, answer: &Answer) {
+        self.latest = named(&answer.tag, Version::is_release, &mut self.dismissed);
+        self.candidate = answer
+            .candidate
+            .as_deref()
+            .and_then(|tag| named(tag, Version::is_candidate, &mut self.dismissed_candidate));
     }
 
-    /// Closes the notice on `version`, and so on every release up to it.
-    /// A version closed before that is later stays the one kept.
+    /// Closes the notice on `version`, and so on every release up to it,
+    /// or on every candidate when it is one. A version closed before
+    /// that is later stays the one kept.
     pub(crate) fn dismiss(&mut self, version: &Version) {
-        let closed = self.dismissed.as_deref().and_then(Version::parse);
-        if closed.is_none_or(|closed| *version > closed) {
-            self.dismissed = Some(version.to_string());
+        let kept = if version.is_release() {
+            &mut self.dismissed
+        } else {
+            &mut self.dismissed_candidate
+        };
+        if read(kept).is_none_or(|closed| *version > closed) {
+            *kept = Some(version.to_string());
         }
     }
+}
+
+/// What the vault holds, read as a version or not at all.
+fn read(kept: &Option<String>) -> Option<Version> {
+    kept.as_deref().and_then(Version::parse)
+}
+
+/// The version `tag` names, in the form it is kept in, when it is of the
+/// `wanted` kind. One below the version the notice was `closed` on says
+/// the later one was taken back: the closing goes with it, and what
+/// comes after the one named is announced again. A tag that names
+/// nothing leaves the closing as it is.
+fn named(
+    tag: &str,
+    wanted: impl Fn(&Version) -> bool,
+    closed: &mut Option<String>,
+) -> Option<String> {
+    let version = Version::parse(tag).filter(|version| wanted(version))?;
+    if read(closed).is_some_and(|closed| version < closed) {
+        *closed = None;
+    }
+    Some(version.to_string())
 }
 
 /// A version as Semantic Versioning 2.0.0 reads it, strictly, after one
@@ -248,10 +311,19 @@ impl Version {
         Some(Version { numbers, pre })
     }
 
-    /// A release, not a pre-release. A pre-release is never announced,
-    /// to anyone.
+    /// A release, not a pre-release.
     pub(crate) fn is_release(&self) -> bool {
         self.pre.is_empty()
+    }
+
+    /// A release candidate, `1.2.3-rc.1`: the one pre-release that is
+    /// ever offered, to those who asked for it. Any other is announced
+    /// to nobody.
+    pub(crate) fn is_candidate(&self) -> bool {
+        matches!(
+            self.pre.as_slice(),
+            [Identifier::Alphanumeric(word), Identifier::Numeric(_)] if word == "rc"
+        )
     }
 }
 
@@ -347,7 +419,8 @@ pub(crate) fn releases_site() -> std::borrow::Cow<'static, str> {
 /// The app that asks, and so the file it reads on the site. Each file
 /// holds `{"tag_name": "v1.2.3"}`, the tag of the app's latest release;
 /// the field and the two names are read by every version from 0.1.1 on,
-/// and never change.
+/// and never change. While a release candidate is being tested, the file
+/// names it too, in `candidate_tag_name`, which 0.1.1 does not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseFeed {
     /// The desktop app, every system.
@@ -365,27 +438,37 @@ impl ReleaseFeed {
     }
 }
 
-/// Asks the site for the latest release of `feed` and gives back its
-/// tag. `site` is [`releases_site`] but in tests. `proxy` is the Tor
+/// What the site's file names, held to what a tag looks like. Whether a
+/// tag reads as a version is the record's question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Answer {
+    /// The latest release.
+    pub(crate) tag: String,
+    /// The release candidate being tested, when there is one.
+    pub(crate) candidate: Option<String>,
+}
+
+/// Asks the site for the file of `feed` and gives back what it names.
+/// `site` is [`releases_site`] but in tests. `proxy` is the Tor
 /// SOCKS proxy the manager resolved when the check has to go through
 /// Tor; the name of the host then goes to the proxy, never to a
 /// resolver.
-pub(crate) async fn latest_tag(
+pub(crate) async fn ask_site(
     site: &str,
     feed: ReleaseFeed,
     proxy: Option<&str>,
-) -> CoreResult<String> {
-    latest_tag_within(site, feed, proxy, budget(proxy)).await
+) -> CoreResult<Answer> {
+    ask_within(site, feed, proxy, budget(proxy)).await
 }
 
-/// [`latest_tag`], all of it within `budget`.
-pub(crate) async fn latest_tag_within(
+/// [`ask_site`], all of it within `budget`.
+pub(crate) async fn ask_within(
     site: &str,
     feed: ReleaseFeed,
     proxy: Option<&str>,
     budget: std::time::Duration,
-) -> CoreResult<String> {
-    tokio::time::timeout(budget, ask_latest(site, feed, proxy))
+) -> CoreResult<Answer> {
+    tokio::time::timeout(budget, ask_once(site, feed, proxy))
         .await
         .map_err(|_| check_error("timed out".to_owned()))?
 }
@@ -394,7 +477,7 @@ pub(crate) async fn latest_tag_within(
 /// waits for the next day, or the next press of the button. A redirect
 /// is followed only to the same origin over HTTPS, as for every request
 /// of the core ([`crate::chain::redirects`]).
-async fn ask_latest(site: &str, feed: ReleaseFeed, proxy: Option<&str>) -> CoreResult<String> {
+async fn ask_once(site: &str, feed: ReleaseFeed, proxy: Option<&str>) -> CoreResult<Answer> {
     let response = client(proxy)?
         .get(format!("{site}/{}", feed.file()))
         .header("Accept", "application/json")
@@ -407,7 +490,7 @@ async fn ask_latest(site: &str, feed: ReleaseFeed, proxy: Option<&str>) -> CoreR
     let body = body_of(response).await?;
     let value: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| check_error(e.to_string()))?;
-    read_tag(&value)
+    read_answer(&value)
 }
 
 fn failed(e: reqwest::Error) -> CoreError {
@@ -454,16 +537,23 @@ const MAX_ANSWER: usize = 16 * 1024;
 /// fit well within it.
 const TAG_MAX: usize = 32;
 
-/// The tag the answer names, held to what a tag looks like. Whether it
-/// reads as a version is the record's question.
-fn read_tag(value: &serde_json::Value) -> CoreResult<String> {
-    value["tag_name"]
-        .as_str()
-        .filter(|tag| {
-            !tag.is_empty() && tag.len() <= TAG_MAX && tag.chars().all(|c| c.is_ascii_graphic())
-        })
-        .map(str::to_owned)
-        .ok_or_else(|| check_error("no version tag in response".to_owned()))
+/// What the answer names. Without the tag of a release it is no answer;
+/// a candidate that does not look like a tag is no candidate, and costs
+/// nobody the release beside it.
+fn read_answer(value: &serde_json::Value) -> CoreResult<Answer> {
+    let tag_in = |field: &str| {
+        value[field]
+            .as_str()
+            .filter(|tag| {
+                !tag.is_empty() && tag.len() <= TAG_MAX && tag.chars().all(|c| c.is_ascii_graphic())
+            })
+            .map(str::to_owned)
+    };
+    Ok(Answer {
+        tag: tag_in("tag_name")
+            .ok_or_else(|| check_error("no version tag in response".to_owned()))?,
+        candidate: tag_in("candidate_tag_name"),
+    })
 }
 
 fn check_error(detail: String) -> CoreError {
@@ -484,6 +574,22 @@ mod tests {
         Version::parse(text).unwrap_or_else(|| panic!("{text} reads as a version"))
     }
 
+    /// The site's file naming a release and nothing else.
+    fn release(tag: &str) -> Answer {
+        Answer {
+            tag: tag.to_owned(),
+            candidate: None,
+        }
+    }
+
+    /// The site's file naming a release and a candidate.
+    fn both(tag: &str, candidate: &str) -> Answer {
+        Answer {
+            candidate: Some(candidate.to_owned()),
+            ..release(tag)
+        }
+    }
+
     /// A vault opened before today that knows of `latest`.
     fn knowing(latest: &str) -> UpdateRecord {
         UpdateRecord {
@@ -495,23 +601,50 @@ mod tests {
 
     #[test]
     fn a_tag_is_read_as_it_was_written_or_not_at_all() {
-        let read = |tag: &str| read_tag(&serde_json::json!({ "tag_name": tag }));
-        assert_eq!(read("v0.2.0").unwrap(), "v0.2.0");
+        let read = |tag: &str| read_answer(&serde_json::json!({ "tag_name": tag }));
+        assert_eq!(read("v0.2.0").unwrap(), release("v0.2.0"));
         // The address the answer names is never read: the apps open
         // their own page.
         assert_eq!(
-            read_tag(&serde_json::json!({
+            read_answer(&serde_json::json!({
                 "tag_name": "v0.2.0",
                 "html_url": "https://evil.example/download",
             }))
             .unwrap(),
-            "v0.2.0"
+            release("v0.2.0")
         );
         assert!(read(&"9".repeat(33)).is_err());
         assert!(read("").is_err());
         assert!(read("v1.0.0 <b>").is_err());
-        assert!(read_tag(&serde_json::json!({ "tag_name": 2 })).is_err());
-        assert!(read_tag(&serde_json::json!({})).is_err());
+        assert!(read_answer(&serde_json::json!({ "tag_name": 2 })).is_err());
+        assert!(read_answer(&serde_json::json!({})).is_err());
+    }
+
+    /// The candidate is read beside the release, and one that is no tag
+    /// takes nothing from the release.
+    #[test]
+    fn a_candidate_is_read_beside_the_release() {
+        let read = |candidate: serde_json::Value| {
+            read_answer(&serde_json::json!({
+                "tag_name": "v0.1.1",
+                "candidate_tag_name": candidate,
+            }))
+            .unwrap()
+        };
+        assert_eq!(read("v0.2.0-rc.1".into()), both("v0.1.1", "v0.2.0-rc.1"));
+        for odd in [
+            serde_json::Value::Null,
+            2.into(),
+            "".into(),
+            "v0.2.0-rc.1 <b>".into(),
+            "9".repeat(33).into(),
+        ] {
+            assert_eq!(read(odd.clone()), release("v0.1.1"), "{odd}");
+        }
+        assert!(
+            read_answer(&serde_json::json!({ "candidate_tag_name": "v0.2.0-rc.1" })).is_err(),
+            "a file that names no release is no answer"
+        );
     }
 
     /// Every version from 0.1.1 on reads these two addresses: they never
@@ -710,8 +843,186 @@ mod tests {
         }
     }
 
-    /// A pre-release is never announced, not even to someone running
-    /// one; the release it prepares is announced to them.
+    /// What someone running `running` is offered by `answer`, candidates
+    /// on or off.
+    fn offered(answer: &Answer, candidates: bool, running: &str) -> Option<String> {
+        let mut record = UpdateRecord {
+            candidates,
+            ..UpdateRecord::default()
+        };
+        record.answered(answer);
+        let status = record.status(running);
+        assert_eq!(status.announce, status.available, "nothing was closed");
+        status.available
+    }
+
+    /// The life of a version, step by step: each is offered to whoever
+    /// runs one before it, and to nobody else.
+    #[test]
+    fn candidates_are_offered_in_their_order() {
+        let steps = [
+            ("0.1.1", release("v0.1.1")),
+            ("0.2.0-rc.1", both("v0.1.1", "v0.2.0-rc.1")),
+            ("0.2.0-rc.2", both("v0.1.1", "v0.2.0-rc.2")),
+            ("0.2.0-rc.9", both("v0.1.1", "v0.2.0-rc.9")),
+            ("0.2.0-rc.10", both("v0.1.1", "v0.2.0-rc.10")),
+            ("0.2.0", release("v0.2.0")),
+            // Left behind in the file, it comes before its release.
+            ("0.2.0", both("v0.2.0", "v0.2.0-rc.10")),
+        ];
+        for (at, (named, answer)) in steps.iter().enumerate() {
+            for (from, (running, _)) in steps.iter().enumerate() {
+                let newer = from < at && running != named;
+                assert_eq!(
+                    offered(answer, true, running).as_deref(),
+                    newer.then_some(*named),
+                    "{named} to {running}"
+                );
+            }
+        }
+    }
+
+    /// Off, a candidate is offered to nobody, whatever they run, and
+    /// each still hears of the releases.
+    #[test]
+    fn without_the_setting_no_candidate_is_ever_offered() {
+        assert!(!UpdateRecord::default().candidates, "off by default");
+        for running in ["0.1.0", "0.1.1", "0.2.0-rc.1", "0.2.0"] {
+            assert_eq!(
+                offered(&both("v0.1.1", "v0.2.0-rc.2"), false, running).as_deref(),
+                (running == "0.1.0").then_some("0.1.1"),
+                "{running}"
+            );
+        }
+        assert_eq!(
+            offered(&release("v0.2.0"), false, "0.2.0-rc.1").as_deref(),
+            Some("0.2.0"),
+            "who runs a candidate hears of its release"
+        );
+    }
+
+    /// The candidate says what it is, and a release never does.
+    #[test]
+    fn a_candidate_is_named_as_one() {
+        let mut record = UpdateRecord {
+            candidates: true,
+            ..UpdateRecord::default()
+        };
+        record.answered(&both("v0.1.1", "v0.2.0-rc.1"));
+        assert!(record.status("0.1.1").is_candidate);
+        assert!(!record.status("0.2.0-rc.1").is_candidate, "nothing newer");
+        record.answered(&both("v0.2.1", "v0.2.0-rc.1"));
+        let status = record.status("0.1.1");
+        assert_eq!(status.available.as_deref(), Some("0.2.1"));
+        assert!(!status.is_candidate);
+    }
+
+    /// Only `-rc.N` is a candidate, and only in its own field: a beta,
+    /// or a release put there, is offered to nobody.
+    #[test]
+    fn nothing_but_a_release_candidate_is_offered_as_one() {
+        for odd in [
+            "v0.2.0-beta.1",
+            "v0.2.0-rc",
+            "v0.2.0-rc.1.2",
+            "v0.2.0-rc1",
+            "v0.2.0-RC.1",
+            "v0.2.0",
+            "nightly",
+        ] {
+            assert_eq!(offered(&both("v0.1.1", odd), true, "0.1.1"), None, "{odd}");
+        }
+        assert_eq!(offered(&release("v0.2.0-rc.1"), true, "0.1.1"), None);
+    }
+
+    /// Turning the setting off takes back what it announced, and turning
+    /// it on again brings it back: nothing is asked for either.
+    #[test]
+    fn turning_candidates_off_takes_back_the_notice() {
+        let mut record = UpdateRecord {
+            candidates: true,
+            ..UpdateRecord::default()
+        };
+        record.answered(&both("v0.1.1", "v0.2.0-rc.1"));
+        assert_eq!(
+            record.status("0.1.1").announce.as_deref(),
+            Some("0.2.0-rc.1")
+        );
+        record.candidates = false;
+        let status = record.status("0.1.1");
+        assert_eq!(status.announce, None);
+        assert_eq!(status.available, None);
+        assert!(!status.is_candidate);
+        record.candidates = true;
+        assert_eq!(
+            record.status("0.1.1").announce.as_deref(),
+            Some("0.2.0-rc.1")
+        );
+    }
+
+    #[test]
+    fn a_candidate_taken_back_is_no_longer_offered() {
+        let mut record = UpdateRecord {
+            candidates: true,
+            ..UpdateRecord::default()
+        };
+        record.answered(&both("v0.1.1", "v0.2.0-rc.1"));
+        record.answered(&release("v0.1.1"));
+        assert_eq!(record.status("0.1.1").available, None);
+    }
+
+    /// Closing a candidate holds through the answers that name it again,
+    /// lets the next one and the release through, and says nothing about
+    /// a release that comes before it.
+    #[test]
+    fn a_closed_candidate_closes_no_release() {
+        let mut record = UpdateRecord {
+            candidates: true,
+            ..UpdateRecord::default()
+        };
+        let announce = |record: &UpdateRecord| record.status("0.1.1").announce;
+        record.answered(&both("v0.1.1", "v0.2.0-rc.1"));
+        record.dismiss(&version("0.2.0-rc.1"));
+        record.answered(&both("v0.1.1", "v0.2.0-rc.1"));
+        assert_eq!(announce(&record), None);
+
+        record.answered(&both("v0.1.2", "v0.2.0-rc.1"));
+        assert_eq!(
+            announce(&record),
+            None,
+            "0.1.2 comes before what was closed"
+        );
+        record.candidates = false;
+        assert_eq!(announce(&record).as_deref(), Some("0.1.2"));
+
+        record.candidates = true;
+        record.answered(&both("v0.1.2", "v0.2.0-rc.2"));
+        assert_eq!(announce(&record).as_deref(), Some("0.2.0-rc.2"));
+        record.dismiss(&version("0.2.0-rc.2"));
+        record.answered(&release("v0.2.0"));
+        assert_eq!(announce(&record).as_deref(), Some("0.2.0"));
+    }
+
+    /// A candidate named by mistake, closed, then taken back: the right
+    /// one is announced.
+    #[test]
+    fn a_candidate_below_the_closed_one_reopens_the_notice() {
+        let mut record = UpdateRecord {
+            candidates: true,
+            ..UpdateRecord::default()
+        };
+        record.answered(&both("v0.1.1", "v9.0.0-rc.1"));
+        record.dismiss(&version("9.0.0-rc.1"));
+        record.answered(&both("v0.1.1", "v0.2.0-rc.1"));
+        assert_eq!(
+            record.status("0.1.1").announce.as_deref(),
+            Some("0.2.0-rc.1")
+        );
+    }
+
+    /// A pre-release in the place of the release is never announced, not
+    /// even to someone running one; the release it prepares is announced
+    /// to them.
     #[test]
     fn a_pre_release_is_never_announced() {
         for running in ["0.1.0", "0.2.0-rc.1", "0.3.0-beta"] {
@@ -726,18 +1037,18 @@ mod tests {
             Some("0.2.0")
         );
         let mut record = knowing("0.2.0");
-        record.answered("v0.3.0-rc.1");
+        record.answered(&release("v0.3.0-rc.1"));
         assert_eq!(record.latest, None, "a pre-release named takes back");
     }
 
     #[test]
     fn an_answer_is_kept_in_its_one_form() {
         let mut record = UpdateRecord::default();
-        record.answered("v0.2.0+build.7");
+        record.answered(&release("v0.2.0+build.7"));
         assert_eq!(record.latest.as_deref(), Some("0.2.0"));
-        record.answered("nightly");
+        record.answered(&release("nightly"));
         assert_eq!(record.latest, None, "no version, nothing known");
-        record.answered("v0.1.0");
+        record.answered(&release("v0.1.0"));
         assert_eq!(record.latest.as_deref(), Some("0.1.0"));
     }
 
@@ -753,7 +1064,7 @@ mod tests {
             "About still offers it"
         );
 
-        record.answered("v0.3.0");
+        record.answered(&release("v0.3.0"));
         assert_eq!(record.status("0.1.0").announce.as_deref(), Some("0.3.0"));
 
         // An older one closed later does not reopen what was closed.
@@ -770,20 +1081,20 @@ mod tests {
     #[test]
     fn a_release_taken_back_reopens_the_notice_below_it() {
         let mut record = UpdateRecord::default();
-        record.answered("v99.0.0");
+        record.answered(&release("v99.0.0"));
         record.dismiss(&version("99.0.0"));
-        record.answered("v0.2.0");
+        record.answered(&release("v0.2.0"));
         let status = record.status("0.1.1");
         assert_eq!(status.available.as_deref(), Some("0.2.0"));
         assert_eq!(status.announce.as_deref(), Some("0.2.0"));
         assert_eq!(record.dismissed, None);
 
         record.dismiss(&version("0.2.0"));
-        record.answered("v0.2.0");
+        record.answered(&release("v0.2.0"));
         assert_eq!(record.status("0.1.1").announce, None);
-        record.answered("not a release");
+        record.answered(&release("not a release"));
         assert_eq!(record.dismissed.as_deref(), Some("0.2.0"));
-        record.answered("v0.3.0");
+        record.answered(&release("v0.3.0"));
         assert_eq!(record.status("0.1.1").announce.as_deref(), Some("0.3.0"));
     }
 
@@ -810,8 +1121,10 @@ mod tests {
             record.status("0.1.0"),
             UpdateStatus {
                 automatic: true,
+                candidates: false,
                 announce: None,
                 available: None,
+                is_candidate: false,
                 tor_unavailable: false,
             }
         );
@@ -823,10 +1136,10 @@ mod tests {
     #[ignore = "talks to the site"]
     async fn the_site_answers_each_file() {
         for feed in [ReleaseFeed::Desktop, ReleaseFeed::Android] {
-            let tag = latest_tag(RELEASES_SITE, feed, None)
+            let answer = ask_site(RELEASES_SITE, feed, None)
                 .await
                 .unwrap_or_else(|error| panic!("{} answers: {error}", feed.file()));
-            assert!(Version::parse(&tag).is_some(), "{tag}");
+            assert!(Version::parse(&answer.tag).is_some(), "{answer:?}");
         }
     }
 
@@ -848,10 +1161,10 @@ mod tests {
             .await
             .expect("the embedded client bootstraps");
         for feed in [ReleaseFeed::Desktop, ReleaseFeed::Android] {
-            let tag = latest_tag(RELEASES_SITE, feed, Some(&route.proxy(TorUse::UpdateCheck)))
+            let answer = ask_site(RELEASES_SITE, feed, Some(&route.proxy(TorUse::UpdateCheck)))
                 .await
                 .unwrap_or_else(|error| panic!("{} answers over Tor: {error}", feed.file()));
-            assert!(Version::parse(&tag).is_some(), "{tag}");
+            assert!(Version::parse(&answer.tag).is_some(), "{answer:?}");
         }
     }
 }
