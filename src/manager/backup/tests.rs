@@ -18,22 +18,7 @@ fn fingerprint(byte: &str) -> String {
 /// without settings names nothing.
 #[tokio::test]
 async fn the_preview_names_what_the_settings_would_apply() {
-    let wallet = BackupWallet {
-        name: "Friend's wallet".to_owned(),
-        network: Network::Signet,
-        kind: WalletKind::Descriptors {
-            external: "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)".to_owned(),
-            internal: None,
-            script: crate::input::ScriptKind::Segwit,
-        },
-        gap_limit: 20,
-        labels: Default::default(),
-        created_at: 1_755_000_000,
-        live_pinned: false,
-        timelock_alerts: Default::default(),
-        icon: WalletIcon::default(),
-        last_receive_index: None,
-    };
+    let wallet = signet_wallet("Friend's wallet", 0);
     let with_settings = BackupPayload {
         version: BACKUP_VERSION,
         created_at: 1_756_000_000,
@@ -326,18 +311,7 @@ async fn watched_and_further_backup(dir: &std::path::Path) -> (WalletManager, St
         )
         .await
         .unwrap();
-    let theirs = backup::open(
-        &backup::decode_source(
-            &other
-                .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
-                .await
-                .unwrap()
-                .data,
-        )
-        .unwrap(),
-        BACKUP_PASSWORD,
-    )
-    .unwrap();
+    let theirs = exported(&other).await;
 
     let manager = manager(dir.join("vault").as_path()).await;
     let behind = manager
@@ -360,18 +334,7 @@ async fn watched_and_further_backup(dir: &std::path::Path) -> (WalletManager, St
     manager.reveal_receive_address(&ahead.id, 30).await.unwrap();
 
     // The same wallets, as another device's backup of them holds them.
-    let mine = backup::open(
-        &backup::decode_source(
-            &manager
-                .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
-                .await
-                .unwrap()
-                .data,
-        )
-        .unwrap(),
-        BACKUP_PASSWORD,
-    )
-    .unwrap();
+    let mine = exported(&manager).await;
     let copy = |at: usize, last: u32| BackupWallet {
         last_receive_index: Some(last),
         ..mine.wallets[at].clone()
@@ -389,9 +352,8 @@ async fn watched_and_further_backup(dir: &std::path::Path) -> (WalletManager, St
     (manager, text, behind.id)
 }
 
-/// How far each wallet of `manager` handed out receive addresses, by
-/// name, as its own backup says.
-async fn handed_out(manager: &WalletManager) -> Vec<(String, Option<u32>)> {
+/// What a backup of every wallet of `manager` holds, once opened again.
+async fn exported(manager: &WalletManager) -> BackupPayload {
     let bundle = manager
         .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
         .await
@@ -401,10 +363,17 @@ async fn handed_out(manager: &WalletManager) -> Vec<(String, Option<u32>)> {
         BACKUP_PASSWORD,
     )
     .unwrap()
-    .wallets
-    .into_iter()
-    .map(|w| (w.name, w.last_receive_index))
-    .collect()
+}
+
+/// How far each wallet of `manager` handed out receive addresses, by
+/// name, as its own backup says.
+async fn handed_out(manager: &WalletManager) -> Vec<(String, Option<u32>)> {
+    exported(manager)
+        .await
+        .wallets
+        .into_iter()
+        .map(|w| (w.name, w.last_receive_index))
+        .collect()
 }
 
 /// The device that restores may watch a wallet of the backup already: it
@@ -550,15 +519,7 @@ async fn a_restore_reveals_nothing_unsaid_and_never_past_the_bound() {
     let unsaid = signet_wallet("Unsaid", 0);
     let mut huge = signet_wallet("Huge", 1);
     huge.last_receive_index = Some(u32::MAX);
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![unsaid, huge],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![unsaid, huge]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -576,15 +537,7 @@ async fn a_restore_reveals_nothing_unsaid_and_never_past_the_bound() {
         "{unsaid:?}"
     );
     // How far each wallet went, as a backup of this vault says it.
-    let bundle = manager
-        .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
-        .await
-        .unwrap();
-    let again = backup::open(
-        &backup::decode_source(&bundle.data).unwrap(),
-        BACKUP_PASSWORD,
-    )
-    .unwrap();
+    let again = exported(&manager).await;
     let went: Vec<(&str, Option<u32>)> = again
         .wallets
         .iter()
@@ -618,15 +571,7 @@ async fn the_preview_says_how_far_each_wallet_starts_and_all_of_them_stay_bounde
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let starts = async |wallets: Vec<BackupWallet>| -> Vec<Option<u32>> {
-        let payload = BackupPayload {
-            version: BACKUP_VERSION,
-            created_at: 1_756_000_000,
-            wallets,
-            backends: None,
-            electrum_certs: None,
-            gap_limit: None,
-            timelock_alerts: None,
-        };
+        let payload = backup_of(wallets);
         let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
         let preview = manager
             .preview_backup(&text, BACKUP_PASSWORD)
@@ -786,12 +731,8 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
         ]
     );
 
-    let choices = ImportChoices {
-        indexes: None,
-        apply_settings: true,
-    };
     manager
-        .import_backup(&text, BACKUP_PASSWORD, &choices)
+        .import_backup(&text, BACKUP_PASSWORD, &APPLY)
         .await
         .unwrap();
     let settings = manager.settings().await;
@@ -841,12 +782,8 @@ async fn a_restored_backend_through_tor_lands_only_where_onions_exist() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
-    let choices = ImportChoices {
-        indexes: None,
-        apply_settings: true,
-    };
     manager
-        .import_backup(&text, BACKUP_PASSWORD, &choices)
+        .import_backup(&text, BACKUP_PASSWORD, &APPLY)
         .await
         .unwrap();
     let settings = manager.settings().await;
@@ -903,12 +840,8 @@ async fn backup_restores_wallets_in_a_fresh_vault() {
     assert_eq!(preview.wallets[1].index, 1);
 
     // Wallets only: the settings stay as they were.
-    let wallets_only = ImportChoices {
-        indexes: None,
-        apply_settings: false,
-    };
     let report = target
-        .import_backup(&bundle.data, BACKUP_PASSWORD, &wallets_only)
+        .import_backup(&bundle.data, BACKUP_PASSWORD, &ImportChoices::default())
         .await
         .unwrap();
     assert_eq!(report.added.len(), 2);
@@ -943,7 +876,7 @@ async fn backup_restores_wallets_in_a_fresh_vault() {
         .unwrap();
     assert!(preview.wallets.iter().all(|w| w.already_watched));
     let report = target
-        .import_backup(&bundle.data, BACKUP_PASSWORD, &wallets_only)
+        .import_backup(&bundle.data, BACKUP_PASSWORD, &ImportChoices::default())
         .await
         .unwrap();
     assert!(report.added.is_empty());
@@ -954,12 +887,8 @@ async fn backup_restores_wallets_in_a_fresh_vault() {
         .trust_certificate("ssl://electrum.example.org:50002", &fingerprint("CD"))
         .await
         .unwrap();
-    let with_settings = ImportChoices {
-        indexes: None,
-        apply_settings: true,
-    };
     let report = target
-        .import_backup(&bundle.data, BACKUP_PASSWORD, &with_settings)
+        .import_backup(&bundle.data, BACKUP_PASSWORD, &APPLY)
         .await
         .unwrap();
     assert!(report.settings_applied);
@@ -999,12 +928,8 @@ async fn backup_carries_the_icon_chosen() {
 
     let target_dir = tempfile::tempdir().unwrap();
     let target = manager(target_dir.path()).await;
-    let choices = ImportChoices {
-        indexes: None,
-        apply_settings: false,
-    };
     target
-        .import_backup(&bundle.data, BACKUP_PASSWORD, &choices)
+        .import_backup(&bundle.data, BACKUP_PASSWORD, &ImportChoices::default())
         .await
         .unwrap();
     let icons = target
@@ -1180,45 +1105,28 @@ async fn a_scanned_backup_never_doubles_a_wallet_already_watched() {
 /// vault as it was; with every wallet, it is left out and named.
 #[tokio::test]
 async fn a_backup_wallet_the_parser_would_refuse_is_left_out() {
-    let tpub = "tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks";
     let wallet = |external: String| BackupWallet {
-        name: "Handed over".to_owned(),
-        network: Network::Signet,
         kind: WalletKind::Descriptors {
             external,
             internal: None,
             script: crate::input::ScriptKind::Segwit,
         },
-        gap_limit: 20,
-        labels: Default::default(),
-        created_at: 1_755_000_000,
-        live_pinned: false,
-        timelock_alerts: Default::default(),
-        icon: WalletIcon::default(),
-        last_receive_index: None,
+        ..signet_wallet("Handed over", 0)
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     for (external, refusal) in [
         (
-            format!("wpkh([9a6a2580/84'/1'/0']{tpub}/0h/*)"),
+            format!("wpkh([9a6a2580/84'/1'/0']{TPUB}/0h/*)"),
             "key origin",
         ),
-        (format!("wpkh({tpub}/0/*h)"), "key origin"),
+        (format!("wpkh({TPUB}/0/*h)"), "key origin"),
         (
-            format!("{}{tpub}/0/*{}", "sh(".repeat(150), ")".repeat(150)),
+            format!("{}{TPUB}/0/*{}", "sh(".repeat(150), ")".repeat(150)),
             "nests deeper",
         ),
     ] {
-        let payload = BackupPayload {
-            version: BACKUP_VERSION,
-            created_at: 1_756_000_000,
-            wallets: vec![wallet(format!("wpkh({tpub}/0/*)")), wallet(external)],
-            backends: None,
-            electrum_certs: None,
-            gap_limit: None,
-            timelock_alerts: None,
-        };
+        let payload = backup_of(vec![wallet(format!("wpkh({TPUB}/0/*)")), wallet(external)]);
         let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
         let preview = manager
             .preview_backup(&text, BACKUP_PASSWORD)
@@ -1274,32 +1182,19 @@ async fn an_address_no_key_holds_is_left_out_of_a_restore() {
             .to_string()
     };
     let wallet = |name: &str, address: String| BackupWallet {
-        name: name.to_owned(),
-        network: Network::Signet,
         kind: WalletKind::SingleAddress { address },
-        gap_limit: 20,
-        labels: Default::default(),
-        created_at: 1_755_000_000,
-        live_pinned: false,
-        timelock_alerts: Default::default(),
-        icon: WalletIcon::default(),
-        last_receive_index: None,
+        ..signet_wallet(name, 0)
     };
     let payload = BackupPayload {
-        version: BACKUP_VERSION,
         created_at: u64::MAX,
-        wallets: vec![
+        ..backup_of(vec![
             wallet(
                 "Later version",
                 address(&format!("5220{}", "ab".repeat(32))),
             ),
             wallet("Mine", ADDRESS.to_owned()),
             wallet("Anchor", address("51024e73")),
-        ],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
+        ])
     };
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
     let dir = tempfile::tempdir().unwrap();
@@ -1531,36 +1426,21 @@ async fn a_backup_pairing_two_wallets_is_not_restored() {
         script: crate::input::ScriptKind::Segwit,
     };
     let wallet = |name: &str, kind: WalletKind| BackupWallet {
-        name: name.to_owned(),
         network: Network::Mainnet,
         kind,
-        gap_limit: 20,
-        labels: Default::default(),
-        created_at: 1_755_000_000,
-        live_pinned: false,
-        timelock_alerts: Default::default(),
-        icon: WalletIcon::default(),
-        last_receive_index: None,
+        ..signet_wallet(name, 0)
     };
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![
-            wallet("Handed over", kind.clone()),
-            wallet(
-                "Own",
-                WalletKind::Descriptors {
-                    external: format!("wpkh({XPUB_B}/0/*)"),
-                    internal: Some(format!("wpkh({XPUB_B}/1/*)")),
-                    script: crate::input::ScriptKind::Segwit,
-                },
-            ),
-        ],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![
+        wallet("Handed over", kind.clone()),
+        wallet(
+            "Own",
+            WalletKind::Descriptors {
+                external: format!("wpkh({XPUB_B}/0/*)"),
+                internal: Some(format!("wpkh({XPUB_B}/1/*)")),
+                script: crate::input::ScriptKind::Segwit,
+            },
+        ),
+    ]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -1652,32 +1532,17 @@ async fn a_backup_hiding_another_wallet_in_a_raw_hash_is_not_restored() {
     const XPUB: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
     const XPUB_B: &str = "xpub68Gmy5EdvgibQVfPdqkBBCHxA5htiqg55crXYuXoQRKfDBFA1WEjWgP6LHhwBZeNK1VTsfTFUHCdrfp1bgwQ9xv5ski8PX9rL2dZXvgGDnw";
     const XPUB_C: &str = "xpub6ASuArnXKPbfEwhqN6e3mwBcDTgzisQN1wXN9BJcM47sSikHjJf3UFHKkNAWbWMiGj7Wf5uMash7SyYq527Hqck2AxYysAA7xmALppuCkwQ";
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![BackupWallet {
-            name: "Vault".to_owned(),
-            network: Network::Mainnet,
-            kind: WalletKind::Descriptors {
-                external: format!("wsh(multi(2,{XPUB}/0/*,{XPUB_B}/0/*))"),
-                internal: Some(format!(
-                    "wsh(or_d(pk({XPUB_C}/1/*),c:expr_raw_pkh(1234567890123456789012345678901234567890)))"
-                )),
-                script: crate::input::ScriptKind::WitnessScript,
-            },
-            gap_limit: 20,
-            labels: Default::default(),
-            created_at: 1_755_000_000,
-            live_pinned: false,
-            timelock_alerts: Default::default(),
-            icon: WalletIcon::default(),
-            last_receive_index: None,
-        }],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![BackupWallet {
+        network: Network::Mainnet,
+        kind: WalletKind::Descriptors {
+            external: format!("wsh(multi(2,{XPUB}/0/*,{XPUB_B}/0/*))"),
+            internal: Some(format!(
+                "wsh(or_d(pk({XPUB_C}/1/*),c:expr_raw_pkh(1234567890123456789012345678901234567890)))"
+            )),
+            script: crate::input::ScriptKind::WitnessScript,
+        },
+        ..signet_wallet("Vault", 0)
+    }]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -1777,12 +1642,8 @@ async fn a_backup_pins_only_the_servers_its_backends_name() {
         ]
     );
 
-    let choices = ImportChoices {
-        indexes: None,
-        apply_settings: true,
-    };
     manager
-        .import_backup(&text, BACKUP_PASSWORD, &choices)
+        .import_backup(&text, BACKUP_PASSWORD, &APPLY)
         .await
         .unwrap();
     assert_eq!(
@@ -1802,32 +1663,7 @@ async fn a_backup_pins_only_the_servers_its_backends_name() {
 /// the restore.
 #[tokio::test]
 async fn a_backup_wallet_without_a_name_is_left_out() {
-    let tpub = "tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks";
-    let wallet = |name: &str, branch: u32| BackupWallet {
-        name: name.to_owned(),
-        network: Network::Signet,
-        kind: WalletKind::Descriptors {
-            external: format!("wpkh({tpub}/{branch}/*)"),
-            internal: None,
-            script: crate::input::ScriptKind::Segwit,
-        },
-        gap_limit: 20,
-        labels: Default::default(),
-        created_at: 1_755_000_000,
-        live_pinned: false,
-        timelock_alerts: Default::default(),
-        icon: WalletIcon::default(),
-        last_receive_index: None,
-    };
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![wallet("  ", 0), wallet("Named", 1)],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![signet_wallet("  ", 0), signet_wallet("Named", 1)]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -1873,15 +1709,10 @@ async fn a_backup_wallet_without_a_name_is_left_out() {
 /// backup, and the preview shows that name.
 #[tokio::test]
 async fn a_name_nothing_is_left_of_does_not_lose_the_wallet() {
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![signet_wallet("Named", 0), signet_wallet("\u{202E}", 1)],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![
+        signet_wallet("Named", 0),
+        signet_wallet("\u{202E}", 1),
+    ]);
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1931,29 +1762,21 @@ async fn the_preview_refuses_a_pair_the_engine_finds_the_same() {
     );
     let mut copy = origin.clone();
     copy.name = "Copy".to_owned();
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![
-            origin,
-            pair(
-                "Keys swapped",
-                format!("wsh(sortedmulti(1,{TPUB}/0/*,{TPUB}/1/*))"),
-                format!("wsh(sortedmulti(1,{TPUB}/1/*,{TPUB}/0/*))"),
-            ),
-            pair(
-                "Receive address",
-                format!("wpkh({TPUB}/0/*)"),
-                format!("wpkh({TPUB}/0/1)"),
-            ),
-            signet_wallet("Fine", 3),
-            copy,
-        ],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![
+        origin,
+        pair(
+            "Keys swapped",
+            format!("wsh(sortedmulti(1,{TPUB}/0/*,{TPUB}/1/*))"),
+            format!("wsh(sortedmulti(1,{TPUB}/1/*,{TPUB}/0/*))"),
+        ),
+        pair(
+            "Receive address",
+            format!("wpkh({TPUB}/0/*)"),
+            format!("wpkh({TPUB}/0/1)"),
+        ),
+        signet_wallet("Fine", 3),
+        copy,
+    ]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -2028,15 +1851,7 @@ async fn a_backup_key_too_deep_is_refused_not_a_panic() {
         internal: Some(format!("wpkh({deep}/1/*)")),
         script: crate::input::ScriptKind::Segwit,
     };
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![wallet, signet_wallet("Fine", 3)],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![wallet, signet_wallet("Fine", 3)]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -2099,6 +1914,19 @@ fn signet_wallet(name: &str, branch: u32) -> BackupWallet {
         timelock_alerts: Default::default(),
         icon: WalletIcon::default(),
         last_receive_index: None,
+    }
+}
+
+/// A backup of `wallets`, without settings.
+fn backup_of(wallets: Vec<BackupWallet>) -> BackupPayload {
+    BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: 1_756_000_000,
+        wallets,
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+        timelock_alerts: None,
     }
 }
 
@@ -2298,21 +2126,13 @@ async fn a_wallet_written_another_way_is_restored_once() {
         },
         ..signet_wallet("Address in capitals", 0)
     };
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![
-            descriptor("Mine with h", format!("wpkh({written}{TPUB}/0/*)"), Some(6)),
-            address,
-            descriptor("New", format!("wpkh({origin}{TPUB}/1/*)"), None),
-            descriptor("New with h", format!("wpkh({written}{TPUB}/1/*)"), Some(4)),
-            descriptor("Other", format!("wpkh({written}{TPUB}/2/*)"), None),
-        ],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![
+        descriptor("Mine with h", format!("wpkh({written}{TPUB}/0/*)"), Some(6)),
+        address,
+        descriptor("New", format!("wpkh({origin}{TPUB}/1/*)"), None),
+        descriptor("New with h", format!("wpkh({written}{TPUB}/1/*)"), Some(4)),
+        descriptor("Other", format!("wpkh({written}{TPUB}/2/*)"), None),
+    ]);
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
 
     let preview = manager
@@ -2355,15 +2175,7 @@ async fn a_wallet_written_another_way_is_restored_once() {
 /// marks the second as watched, which is what the restore makes of it.
 #[tokio::test]
 async fn two_copies_of_a_wallet_in_a_backup_restore_once() {
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![signet_wallet("First", 0), signet_wallet("Copy", 0)],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![signet_wallet("First", 0), signet_wallet("Copy", 0)]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -2398,15 +2210,7 @@ async fn a_wallet_on_the_wrong_network_names_the_network_of_its_keys() {
     test_address.kind = WalletKind::SingleAddress {
         address: ADDRESS.to_owned(),
     };
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![test_keys, mainnet_address, test_address],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![test_keys, mainnet_address, test_address]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -2467,15 +2271,7 @@ async fn the_preview_refuses_what_the_engine_refuses() {
         internal: None,
         script: crate::input::ScriptKind::WitnessScript,
     };
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![multipath, repeated, signet_wallet("Fine", 3)],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![multipath, repeated, signet_wallet("Fine", 3)]);
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
@@ -2503,28 +2299,12 @@ async fn the_preview_refuses_what_the_engine_refuses() {
 #[tokio::test]
 async fn a_long_name_in_a_backup_restores_cut_short() {
     let long = "Savings ".repeat(40);
-    let payload = BackupPayload {
-        version: BACKUP_VERSION,
-        created_at: 1_756_000_000,
-        wallets: vec![BackupWallet {
-            name: long.clone(),
-            network: Network::Signet,
-            kind: WalletKind::SingleAddress {
-                address: ADDRESS.to_owned(),
-            },
-            gap_limit: 20,
-            labels: Default::default(),
-            created_at: 1_755_000_000,
-            live_pinned: false,
-            timelock_alerts: Default::default(),
-            icon: WalletIcon::default(),
-            last_receive_index: None,
-        }],
-        backends: None,
-        electrum_certs: None,
-        gap_limit: None,
-        timelock_alerts: None,
-    };
+    let payload = backup_of(vec![BackupWallet {
+        kind: WalletKind::SingleAddress {
+            address: ADDRESS.to_owned(),
+        },
+        ..signet_wallet(&long, 0)
+    }]);
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
