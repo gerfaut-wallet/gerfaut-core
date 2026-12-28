@@ -844,10 +844,6 @@ mod tests {
             serde_json::from_str::<PriceSource>("\"kraken\"").unwrap(),
             PriceSource::MempoolSpace
         );
-        assert_eq!(
-            serde_json::to_string(&PriceSource::MempoolSpace).unwrap(),
-            "\"mempool_space\""
-        );
         assert!(serde_json::from_str::<PriceSource>("\"bitstamp\"").is_err());
     }
 

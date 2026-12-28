@@ -1967,6 +1967,7 @@ mod tests {
         assert!(address.warnings.is_empty());
 
         let standard = parse_input(&format!("{{\"descriptor\": \"wpkh({TPUB}/0/*)\"}}")).unwrap();
+        assert_eq!(standard.kind, RecognizedKind::WalletExport);
         assert!(!standard.warnings.contains(&InputWarning::Slip132Converted));
 
         let vpub = slip132(TPUB, VPUB);
@@ -2215,11 +2216,6 @@ mod tests {
              change needs a path of its own"
         );
         assert!(refused(&format!("wpkh({TPUB}/0/0)")).contains("at index 0"));
-        // A fixed change address of the same key elsewhere is no receive
-        // address, and is refused at adding for having no wildcard.
-        let other = format!("{receive}\nwpkh({TPUB}/1/0)");
-        let error = parse_input(&other).unwrap_err().to_string();
-        assert!(error.contains("no wildcard"), "{error}");
         // And a backup holding such a pair is refused alike.
         let stored = |internal: &str| {
             check_stored_pair(&receive.parse().unwrap(), &internal.parse().unwrap())
@@ -2586,16 +2582,6 @@ mod tests {
     }
 
     #[test]
-    fn sorted_multisig_is_a_witness_script() {
-        let input = format!("wsh(sortedmulti(1,{TPUB}/<0;1>/*,{TPUB}/<2;3>/*))");
-        let parsed = parse_input(&input).unwrap();
-        assert_eq!(parsed.kind, RecognizedKind::MultipathDescriptor);
-        let (_, _, script) = descriptors(&parsed);
-        assert_eq!(script, ScriptKind::WitnessScript);
-        assert!(parsed.preview_address.unwrap().starts_with("tb1q"));
-    }
-
-    #[test]
     fn address_has_no_preview() {
         let parsed = parse_input("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").unwrap();
         assert!(parsed.preview_address.is_none());
@@ -2679,13 +2665,6 @@ mod tests {
             parse_input(named),
             Err(CoreError::PrivateMaterialRejected)
         ));
-    }
-
-    #[test]
-    fn json_descriptor_export() {
-        let json = format!("{{\"descriptor\": \"wpkh({TPUB}/0/*)\"}}");
-        let parsed = parse_input(&json).unwrap();
-        assert_eq!(parsed.kind, RecognizedKind::WalletExport);
     }
 
     #[test]

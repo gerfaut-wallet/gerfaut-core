@@ -664,21 +664,6 @@ async fn load_more_history_is_a_no_op_without_a_cursor() {
     assert_eq!(manager.load_more_history(&meta.id).await.unwrap(), 0);
 }
 
-#[tokio::test]
-async fn regtest_public_backend_is_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
-    let manager = manager(dir.path()).await;
-    let parsed = parse_input(MULTIPATH).unwrap();
-    let meta = manager
-        .add_wallet("Regtest", &parsed, Network::Regtest)
-        .await
-        .unwrap();
-    assert!(matches!(
-        manager.sync_wallet(&meta.id).await,
-        Err(CoreError::BackendUnavailable(_))
-    ));
-}
-
 /// A wallet whose last sync failed says so after the vault is opened
 /// again: until a sync succeeds, the app must not show it as synced.
 #[tokio::test]
@@ -723,7 +708,10 @@ async fn a_sync_says_when_it_starts_and_where_it_ends() {
     assert!(manager.sync_states(Some(Network::Signet)).await.is_empty());
 
     let mut changes = manager.sync_changes();
-    assert!(manager.sync_wallet(&meta.id).await.is_err());
+    assert!(matches!(
+        manager.sync_wallet(&meta.id).await,
+        Err(CoreError::BackendUnavailable(_))
+    ));
     let started = changes.try_recv().unwrap();
     assert_eq!(started.state, WalletSyncState::Syncing);
     // One start and one end, however many turns the sync took inside.

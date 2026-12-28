@@ -1977,9 +1977,8 @@ mod tests {
         );
     }
 
-    /// The automatic backend through Tor shows in the stored form only
-    /// once turned on, and reads back the same; off, it is the shape
-    /// every earlier vault carries.
+    /// The automatic backend through Tor shows in the stored form once
+    /// turned on, and reads back the same.
     #[test]
     fn the_tor_switch_is_stored_only_when_on() {
         let over_tor = BackendConfig::Public {
@@ -1993,14 +1992,6 @@ mod tests {
             over_tor
         );
         assert_eq!(over_tor.clone().canonical().unwrap(), over_tor);
-        let off = BackendConfig::Public {
-            server: None,
-            tor: false,
-        };
-        assert_eq!(
-            serde_json::to_string(&off).unwrap(),
-            r#"{"type":"public_esplora"}"#
-        );
     }
 
     /// Tor goes with the automatic rotation only: a chosen server

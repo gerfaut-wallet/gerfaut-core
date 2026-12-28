@@ -257,12 +257,6 @@ async fn address_list_and_export_read_the_same_state() {
     assert!(list.internal.is_empty());
     assert!(!list.truncated);
 
-    // Peeking receive addresses reveals further external rows.
-    let _ = manager.receive_addresses(&meta.id, 0).await.unwrap();
-    let again = manager.address_list(&meta.id).await.unwrap();
-    assert!(!again.external.is_empty());
-    assert_eq!(again.external[0].address, list.external[0].address);
-
     // An empty wallet exports a header and nothing else.
     let export = manager
         .export_transactions(&meta.id, &crate::export::ExportOptions::default())

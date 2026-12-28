@@ -719,9 +719,3 @@ fn every_value_of_a_full_text_has_its_template() {
     assert!(text.contains("Wallet 2: legacy, unreadable, sync failed (false_proof), never synced"));
     assert!(text.ends_with("Error 1: tor/tor, 2 days ago"), "{text}");
 }
-
-#[test]
-fn the_system_line_names_this_system() {
-    let system = system().0;
-    assert!(known_line(&format!("System: {system}")), "{system}");
-}

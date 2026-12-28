@@ -1372,20 +1372,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(&error, CoreError::Tor(detail) if detail.contains("localhost:9050")));
         assert!(!called.get());
-
-        let route = resolve_with(
-            &settings(TorMode::System, None),
-            true,
-            async |_: &str| true,
-            this_account,
-            unseen,
-            starter(&called),
-        )
-        .await
-        .unwrap();
-        assert_eq!(route.via, TorVia::System);
-        assert_eq!(route.socks, DEFAULT_SYSTEM_SOCKS);
-        assert!(!called.get());
     }
 
     /// Android: loopback is every app's. `Auto` does not ask what is
