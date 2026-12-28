@@ -14,7 +14,7 @@ pub(crate) mod sync;
 use page::PageTx;
 
 use crate::broadcast::{SpentBy, SpentIn};
-use crate::chain::{Failure, Fault, IoOutage, SpendProofs};
+use crate::chain::{Failure, Fault, IoOutage, PrevoutFacts, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
 use crate::wallet::{AddressTx, AddressUtxo, AddressWatchState, tx_extras};
@@ -168,7 +168,7 @@ impl Client {
     /// The JSON answer to `path`, parsed as it arrives and decompresses,
     /// never held whole: what the reading skips, it never keeps. `None`
     /// when the server has nothing there.
-    async fn stream_json<T>(&self, path: &str) -> Result<Option<T>, Fault>
+    async fn get_json_opt<T>(&self, path: &str) -> Result<Option<T>, Fault>
     where
         T: serde::de::DeserializeOwned + Send + 'static,
     {
@@ -271,22 +271,14 @@ impl Client {
     }
 
     /// The JSON answer to `path`, which must be there: see
-    /// [`Self::stream_json`].
+    /// [`Self::get_json_opt`].
     pub(crate) async fn get_json<T>(&self, path: &str) -> Result<T, Fault>
     where
         T: serde::de::DeserializeOwned + Send + 'static,
     {
-        self.stream_json(path)
+        self.get_json_opt(path)
             .await?
             .ok_or_else(|| describe_status(404))
-    }
-
-    /// The same, `None` when the server has nothing there.
-    async fn get_json_opt<T>(&self, path: &str) -> Result<Option<T>, Fault>
-    where
-        T: serde::de::DeserializeOwned + Send + 'static,
-    {
-        self.stream_json(path).await
     }
 
     /// The body of `path` as one line of text, parsed.
@@ -1459,14 +1451,6 @@ fn to_address_tx(
 /// else is a failure of the way there, and the next endpoint may take it.
 pub(crate) async fn broadcast(client: &Client, tx: &Transaction) -> Result<Txid, Failure> {
     client.post_tx(tx).await
-}
-
-/// The output an input spends, whether it is already spent, and by
-/// which transaction.
-pub(crate) struct PrevoutFacts {
-    pub txout: Option<TxOut>,
-    pub spent: Option<bool>,
-    pub spent_by: Option<crate::broadcast::SpentBy>,
 }
 
 /// Fetches a previous output. `None` in `txout` means the backend does

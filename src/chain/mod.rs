@@ -1556,11 +1556,7 @@ pub(crate) async fn fetch_prevouts(
             let mut proofs = SpendProofs::default();
             for outpoint in outpoints {
                 match esplora::fetch_prevout(&client, network, *outpoint, &mut proofs).await {
-                    Ok(fact) => facts.push(PrevoutFacts {
-                        txout: fact.txout,
-                        spent: fact.spent,
-                        spent_by: fact.spent_by,
-                    }),
+                    Ok(fact) => facts.push(fact),
                     Err(failure) => return (facts, Some(failure)),
                 }
             }

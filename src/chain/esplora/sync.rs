@@ -248,7 +248,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
             reads.push(read_script(client, script, &held, reading, meeting.height));
         }
         for read in try_join_all(reads).await? {
-            found.take(read)?;
+            found.take(read);
         }
     }
 
@@ -286,7 +286,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
                 } else {
                     unused = unused.saturating_add(1);
                 }
-                found.take(read)?;
+                found.take(read);
             }
             if unused >= gap {
                 break;
@@ -309,7 +309,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
             ));
         }
         for read in try_join_all(reads).await? {
-            found.take(read)?;
+            found.take(read);
         }
     }
 
@@ -613,7 +613,7 @@ impl Found {
     /// Takes what was read of one script: where each transaction stands,
     /// the ones the wallet lacks with the coins they spend, and what left
     /// the mempool.
-    fn take(&mut self, read: Read) -> Result<(), Fault> {
+    fn take(&mut self, read: Read) {
         for tx in read.txs {
             let txid = tx.txid;
             if !self.taken.insert(txid) {
@@ -646,7 +646,6 @@ impl Found {
         self.update
             .evicted_ats
             .extend(read.evicted.into_iter().map(|txid| (txid, self.start_time)));
-        Ok(())
     }
 }
 

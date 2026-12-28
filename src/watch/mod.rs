@@ -895,17 +895,6 @@ fn watchable(script: &str) -> bool {
 /// practice.
 const TAKE_SETUP: Duration = Duration::from_secs(1);
 
-impl std::fmt::Debug for Command {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Command::Wallets(..) => "Wallets",
-            Command::Reconfigure(..) => "Reconfigure",
-            Command::Tick => "Tick",
-            Command::Stop => "Stop",
-        })
-    }
-}
-
 /// The single receiver of a watcher's events.
 #[derive(Debug)]
 pub struct WatchEvents {

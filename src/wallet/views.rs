@@ -1016,7 +1016,6 @@ pub(crate) const ADDRESS_LIST_CAP: usize = 200;
 /// shows that address in full and tells it apart from one shown before
 /// ([`receive_addresses`]). Reveals nothing, so nothing to persist.
 pub(crate) fn address_list(wallet: &bdk_wallet::Wallet) -> AddressList {
-    // Balance per (keychain, index) from the unspent set.
     let mut balances: std::collections::HashMap<(KeychainKind, u32), u64> =
         std::collections::HashMap::new();
     for output in wallet.list_unspent() {
