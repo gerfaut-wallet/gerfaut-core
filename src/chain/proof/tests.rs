@@ -1019,7 +1019,10 @@ mod servers {
     use super::*;
     use crate::chain::electrum::Target;
     use crate::chain::{Held, Plan, Reading, Synced};
-    use crate::testkit::{FakeElectrum, header_at, nowhere, script, transaction};
+    use crate::testkit::{
+        ADDRESS as SIGNET_ADDRESS, ADDRESS_SCRIPT, FakeElectrum, header_at, nowhere, script,
+        transaction,
+    };
 
     mod marks;
 
@@ -1052,10 +1055,14 @@ mod servers {
         server: &FakeElectrum,
         network: Network,
     ) -> Result<Synced, crate::chain::Fault> {
+        sync_plan(server, plan(network)).await
+    }
+
+    async fn sync_plan(server: &FakeElectrum, plan: Plan) -> Result<Synced, crate::chain::Fault> {
         let target = Target::new(format!("tcp://{}", server.address), None);
         crate::chain::electrum::sync(
             &target,
-            plan(network),
+            plan,
             None,
             Duration::from_secs(30),
             &crate::chain::Spare::default(),
@@ -1072,6 +1079,12 @@ mod servers {
             .iter()
             .map(|(anchor, txid)| (*txid, anchor.block_id.height, anchor.block_id.hash))
             .collect()
+    }
+
+    /// Whether an update shows `txid` as heard of, unconfirmed.
+    fn seen(synced: &Synced, txid: Txid) -> bool {
+        let mut seen_ats = synced.update.tx_update.seen_ats.iter();
+        seen_ats.any(|(seen, _)| *seen == txid)
     }
 
     /// The error of a sync that was to fail.
@@ -1237,14 +1250,7 @@ mod servers {
         }
         let synced = electrum_sync(&server, Network::Signet).await.unwrap();
         assert_eq!(anchored(&synced), []);
-        assert!(
-            synced
-                .update
-                .tx_update
-                .seen_ats
-                .iter()
-                .any(|(seen, _)| *seen == txid)
-        );
+        assert!(seen(&synced, txid));
 
         // The header read again refused, or the header refused at once.
         for stale in [true, false] {
@@ -1262,14 +1268,7 @@ mod servers {
             let synced = electrum_sync(&server, Network::Signet).await.unwrap();
             assert_eq!(anchored(&synced), []);
             let txid = payment.compute_txid();
-            assert!(
-                synced
-                    .update
-                    .tx_update
-                    .seen_ats
-                    .iter()
-                    .any(|(seen, _)| *seen == txid)
-            );
+            assert!(seen(&synced, txid));
         }
 
         let server = signet().await;
@@ -1281,20 +1280,12 @@ mod servers {
         let synced = electrum_sync(&server, Network::Signet).await.unwrap();
         assert_eq!(anchored(&synced), []);
         let txid = payment.compute_txid();
-        assert!(
-            synced
-                .update
-                .tx_update
-                .seen_ats
-                .iter()
-                .any(|(seen, _)| *seen == txid)
-        );
+        assert!(seen(&synced, txid));
     }
 
-    /// The same with headers: a server that answers them out of order and
-    /// refuses one of a batch leaves only that confirmation unsure.
-    #[tokio::test]
-    async fn a_header_refused_out_of_order_leaves_only_its_confirmation_unsure() {
+    /// A signet server that lists two payments to [`ours`], in blocks 90
+    /// and 91, and their txids.
+    async fn two_paid() -> (FakeElectrum, Vec<Txid>) {
         let payments: Vec<(Transaction, Transaction)> = (1..=2u8)
             .map(|n| {
                 let parent = transaction(&[nowhere(n, 0)], &[(&script(9), 60_000)]);
@@ -1306,13 +1297,21 @@ mod servers {
             })
             .collect();
         let txids: Vec<Txid> = payments.iter().map(|(_, tx)| tx.compute_txid()).collect();
+        let server = signet().await;
+        for (parent, payment) in &payments {
+            server.add_tx(parent);
+            server.add_tx(payment);
+        }
+        server.set_history(&ours(), &[(txids[0], 90), (txids[1], 91)]);
+        (server, txids)
+    }
+
+    /// The same with headers: a server that answers them out of order and
+    /// refuses one of a batch leaves only that confirmation unsure.
+    #[tokio::test]
+    async fn a_header_refused_out_of_order_leaves_only_its_confirmation_unsure() {
         for refused in 0..2u32 {
-            let server = signet().await;
-            for (parent, payment) in &payments {
-                server.add_tx(parent);
-                server.add_tx(payment);
-            }
-            server.set_history(&ours(), &[(txids[0], 90), (txids[1], 91)]);
+            let (server, txids) = two_paid().await;
             {
                 let mut state = server.state.lock().unwrap();
                 state.out_of_order = Some("blockchain.block.header");
@@ -1333,24 +1332,8 @@ mod servers {
     /// answer the client waits for and reaches it as `null`, is tried.
     #[tokio::test]
     async fn a_branch_refused_out_of_order_leaves_only_its_confirmation_unsure() {
-        let payments: Vec<(Transaction, Transaction)> = (1..=2u8)
-            .map(|n| {
-                let parent = transaction(&[nowhere(n, 0)], &[(&script(9), 60_000)]);
-                let payment = transaction(
-                    &[OutPoint::new(parent.compute_txid(), 0)],
-                    &[(&ours(), 50_000)],
-                );
-                (parent, payment)
-            })
-            .collect();
-        let txids: Vec<Txid> = payments.iter().map(|(_, tx)| tx.compute_txid()).collect();
         for refused in 0..2 {
-            let server = signet().await;
-            for (parent, payment) in &payments {
-                server.add_tx(parent);
-                server.add_tx(payment);
-            }
-            server.set_history(&ours(), &[(txids[0], 90), (txids[1], 91)]);
+            let (server, txids) = two_paid().await;
             {
                 let mut state = server.state.lock().unwrap();
                 state.out_of_order = Some("blockchain.transaction.get_merkle");
@@ -1359,14 +1342,7 @@ mod servers {
             let synced = electrum_sync(&server, Network::Signet).await.unwrap();
             let proven: Vec<Txid> = anchored(&synced).iter().map(|(txid, ..)| *txid).collect();
             assert_eq!(proven, [txids[1 - refused]], "branch {refused} refused");
-            assert!(
-                synced
-                    .update
-                    .tx_update
-                    .seen_ats
-                    .iter()
-                    .any(|(seen, _)| *seen == txids[refused])
-            );
+            assert!(seen(&synced, txids[refused]));
         }
     }
 
@@ -1392,14 +1368,7 @@ mod servers {
                 (Ok(synced), false) => {
                     assert_eq!(anchored(&synced), []);
                     let txid = payment.compute_txid();
-                    assert!(
-                        synced
-                            .update
-                            .tx_update
-                            .seen_ats
-                            .iter()
-                            .any(|(seen, _)| *seen == txid)
-                    );
+                    assert!(seen(&synced, txid));
                 }
                 (synced, _) => panic!("{height}: {:?}", synced.map(|synced| anchored(&synced))),
             }
@@ -1644,15 +1613,7 @@ mod servers {
                 start_time: mined + age,
                 ..plan(Network::Mainnet)
             };
-            let target = Target::new(format!("tcp://{}", electrum.address), None);
-            let synced = crate::chain::electrum::sync(
-                &target,
-                fooled_plan,
-                None,
-                Duration::from_secs(30),
-                &crate::chain::Spare::default(),
-            )
-            .await;
+            let synced = sync_plan(&electrum, fooled_plan).await;
             if fresh {
                 let synced = synced.unwrap();
                 assert_eq!(synced.drop_above, Some(963_647));
@@ -1740,16 +1701,7 @@ mod servers {
                 if mined {
                     server.state.lock().unwrap().served.insert(1, real);
                 }
-                let target = Target::new(format!("tcp://{}", server.address), None);
-                let plan = with_a_block_1_of_its_own(top);
-                let synced = crate::chain::electrum::sync(
-                    &target,
-                    plan,
-                    None,
-                    Duration::from_secs(30),
-                    &crate::chain::Spare::default(),
-                )
-                .await;
+                let synced = sync_plan(&server, with_a_block_1_of_its_own(top)).await;
                 if mined {
                     let synced = synced.unwrap();
                     if top.is_none() {
@@ -1912,6 +1864,25 @@ mod servers {
         assert!(proven.is_empty(), "{proven:?}");
     }
 
+    /// The coinbase of the block [`CB_HASH`], shown by a web API with its
+    /// place in the block at `height`.
+    fn show_coinbase(state: &mut crate::testkit::MempoolState, height: u32) {
+        let coinbase: Transaction = deserialize_hex(CB_TX).unwrap();
+        state
+            .first_txids
+            .insert(CB_HASH.to_owned(), CB_TXID.to_owned());
+        state.raw.insert(
+            CB_TXID.to_owned(),
+            bdk_wallet::bitcoin::consensus::encode::serialize(&coinbase),
+        );
+        state.proofs.insert(
+            CB_TXID.to_owned(),
+            serde_json::json!({
+                "block_height": height, "merkle": CB_BRANCH, "pos": 0,
+            }),
+        );
+    }
+
     /// The block a server puts in place of one of the wallet's, far below
     /// the latest, is the one of that height: the real block 702,861 is
     /// taken there, and refused a block higher, where the work of its
@@ -1950,33 +1921,13 @@ mod servers {
                 let mut state = esplora.state.lock().unwrap();
                 state.served.insert(height, header(CB_HEADER));
                 if shows {
-                    state
-                        .first_txids
-                        .insert(CB_HASH.to_owned(), CB_TXID.to_owned());
-                    state.raw.insert(
-                        CB_TXID.to_owned(),
-                        bdk_wallet::bitcoin::consensus::encode::serialize(&coinbase),
-                    );
-                    state.proofs.insert(
-                        CB_TXID.to_owned(),
-                        serde_json::json!({
-                            "block_height": height, "merkle": branch, "pos": 0,
-                        }),
-                    );
+                    show_coinbase(&mut state, height);
                 }
             }
             // Each from what it asks its own server, not from what the
             // other proved for the session.
             height::forget(hash);
-            let target = Target::new(format!("tcp://{}", electrum.address), None);
-            let over_electrum = crate::chain::electrum::sync(
-                &target,
-                with_a_block_of_its_own(height),
-                None,
-                Duration::from_secs(30),
-                &crate::chain::Spare::default(),
-            )
-            .await;
+            let over_electrum = sync_plan(&electrum, with_a_block_of_its_own(height)).await;
             height::forget(hash);
             let over_esplora = esplora_sync(&esplora, with_a_block_of_its_own(height)).await;
             height::forget(hash);
@@ -2019,31 +1970,9 @@ mod servers {
         {
             let mut state = esplora.state.lock().unwrap();
             state.served.insert(CB_HEIGHT, header(CB_HEADER));
-            state
-                .first_txids
-                .insert(CB_HASH.to_owned(), CB_TXID.to_owned());
-            state.raw.insert(
-                CB_TXID.to_owned(),
-                bdk_wallet::bitcoin::consensus::encode::serialize(&coinbase),
-            );
-            state.proofs.insert(
-                CB_TXID.to_owned(),
-                serde_json::json!({
-                    "block_height": CB_HEIGHT, "merkle": branch, "pos": 0,
-                }),
-            );
+            show_coinbase(&mut state, CB_HEIGHT);
         }
-        let target = Target::new(format!("tcp://{}", electrum.address), None);
-        let over_electrum = async || {
-            crate::chain::electrum::sync(
-                &target,
-                with_a_block_of_its_own(CB_HEIGHT),
-                None,
-                Duration::from_secs(30),
-                &crate::chain::Spare::default(),
-            )
-            .await
-        };
+        let over_electrum = async || sync_plan(&electrum, with_a_block_of_its_own(CB_HEIGHT)).await;
         // What a sync keeps of the parent of a tip said to be 702,862.
         let deduce = || {
             height::forget(hash);
@@ -2114,25 +2043,12 @@ mod servers {
     async fn an_electrum_tip_is_proven_by_its_coinbase() {
         let _one_at_a_time = COINBASE_BLOCK.lock().await;
         let hash: BlockHash = CB_HASH.parse().unwrap();
-        let sync = |server: &FakeElectrum, plan: Plan| {
-            let target = Target::new(format!("tcp://{}", server.address), None);
-            async move {
-                crate::chain::electrum::sync(
-                    &target,
-                    plan,
-                    None,
-                    Duration::from_secs(30),
-                    &crate::chain::Spare::default(),
-                )
-                .await
-            }
-        };
         height::forget(hash);
         let server = at_coinbase_block(CB_HEIGHT).await;
-        let synced = sync(&server, behind(CB_HEIGHT)).await.unwrap();
+        let synced = sync_plan(&server, behind(CB_HEIGHT)).await.unwrap();
         assert_eq!(synced.update.chain.unwrap().height(), CB_HEIGHT + 9);
         assert_eq!(proving(&server), (1, 1));
-        sync(&server, behind(CB_HEIGHT)).await.unwrap();
+        sync_plan(&server, behind(CB_HEIGHT)).await.unwrap();
         let state = address_state(&server, MAINNET_ADDRESS, Network::Mainnet)
             .await
             .unwrap();
@@ -2152,10 +2068,10 @@ mod servers {
         for known in [false, true] {
             height::forget(hash);
             if known {
-                sync(&server, behind(CB_HEIGHT)).await.unwrap();
+                sync_plan(&server, behind(CB_HEIGHT)).await.unwrap();
             }
             let shifted = at_coinbase_block(CB_HEIGHT + 1).await;
-            let refused = refusal(sync(&shifted, behind(CB_HEIGHT + 1)).await);
+            let refused = refusal(sync_plan(&shifted, behind(CB_HEIGHT + 1)).await);
             assert!(refused.is_false_proof(), "{refused}");
             let refused = address_state(&shifted, MAINNET_ADDRESS, Network::Mainnet)
                 .await
@@ -2171,7 +2087,7 @@ mod servers {
             "blockchain.transaction.id_from_pos",
             "no such block".to_owned(),
         );
-        let refused = refusal(sync(&silent, behind(CB_HEIGHT)).await);
+        let refused = refusal(sync_plan(&silent, behind(CB_HEIGHT)).await);
         assert!(
             !refused.is_false_proof() && refused.contains(height::UNPROVEN_TIP),
             "{refused}"
@@ -2224,10 +2140,8 @@ mod servers {
         assert!(refused.contains(crate::chain::IMPOSSIBLE_TIP), "{refused}");
     }
 
-    /// The BIP-173 address on mainnet and on signet, and its script.
+    /// The BIP-173 address of [`SIGNET_ADDRESS`], on mainnet.
     const MAINNET_ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-    const SIGNET_ADDRESS: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
-    const ADDRESS_SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
 
     async fn address_state(
         server: &FakeElectrum,
@@ -2623,14 +2537,7 @@ mod servers {
             .unwrap();
         let txid: Txid = crate::testkit::esplora_txid(0x3d).parse().unwrap();
         assert!(synced.update.tx_update.anchors.is_empty());
-        assert!(
-            synced
-                .update
-                .tx_update
-                .seen_ats
-                .iter()
-                .any(|(seen, _)| *seen == txid)
-        );
+        assert!(seen(&synced, txid));
     }
 
     /// A status that names a block a reorganisation replaced, its branch
@@ -2651,14 +2558,7 @@ mod servers {
             .unwrap();
         let txid: Txid = crate::testkit::esplora_txid(0x3e).parse().unwrap();
         assert!(synced.update.tx_update.anchors.is_empty());
-        assert!(
-            synced
-                .update
-                .tx_update
-                .seen_ats
-                .iter()
-                .any(|(seen, _)| *seen == txid)
-        );
+        assert!(seen(&synced, txid));
     }
 
     /// Over Esplora too, a confirmation a few blocks above the tip is
@@ -2716,11 +2616,11 @@ mod servers {
             "fee": 0,
             "vin": [{
                 "txid": "00".repeat(32), "vout": u32::MAX, "is_coinbase": true,
-                "scriptsig": serialize_hex_of(&coinbase.input[0].script_sig),
+                "scriptsig": coinbase.input[0].script_sig.to_hex_string(),
                 "sequence": coinbase.input[0].sequence.0, "prevout": null,
             }],
             "vout": [{
-                "scriptpubkey": serialize_hex_of(&coinbase.output[0].script_pubkey),
+                "scriptpubkey": coinbase.output[0].script_pubkey.to_hex_string(),
                 "value": coinbase.output[0].value.to_sat(),
             }],
             "status": {
@@ -2991,11 +2891,6 @@ mod servers {
         assert_eq!(standing.tip_height, 963_647);
     }
 
-    /// A script in hex.
-    fn serialize_hex_of(script: &bdk_wallet::bitcoin::Script) -> String {
-        script.to_hex_string()
-    }
-
     /// On mainnet, a confirmation in a header no one mined refuses the
     /// server, where it used to be taken.
     #[tokio::test]
@@ -3038,7 +2933,7 @@ mod servers {
                     "txid": input.previous_output.txid.to_string(),
                     "vout": input.previous_output.vout,
                     "is_coinbase": input.previous_output.is_null(),
-                    "scriptsig": serialize_hex_of(&input.script_sig),
+                    "scriptsig": input.script_sig.to_hex_string(),
                     "witness": witness, "sequence": input.sequence.0, "prevout": null,
                 })
             })
@@ -3048,7 +2943,7 @@ mod servers {
             .iter()
             .map(|output| {
                 serde_json::json!({
-                    "scriptpubkey": serialize_hex_of(&output.script_pubkey),
+                    "scriptpubkey": output.script_pubkey.to_hex_string(),
                     "value": output.value.to_sat(),
                 })
             })
