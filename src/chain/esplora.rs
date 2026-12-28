@@ -1624,12 +1624,7 @@ mod error_tests {
     /// that failed once it had the transaction may have passed it on.
     #[tokio::test]
     async fn only_the_nodes_verdict_refuses_a_posted_transaction() {
-        let tx = Transaction {
-            version: bdk_wallet::bitcoin::transaction::Version::TWO,
-            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: Vec::new(),
-        };
+        let tx = crate::testkit::transaction(&[], &[]);
         let answer = |status: &str, body: &str| {
             format!(
                 "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1958,12 +1953,7 @@ mod error_tests {
         // And a broadcast, whose refusal is read to a few kilobytes.
         let address = gzipping("400 Bad Request", bomb).await;
         let client = build(&format!("http://{address}"), None, PATIENT).unwrap();
-        let tx = Transaction {
-            version: bdk_wallet::bitcoin::transaction::Version::TWO,
-            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: Vec::new(),
-        };
+        let tx = crate::testkit::transaction(&[], &[]);
         assert_eq!(
             broadcast(&client, &tx).await.unwrap_err(),
             Failure::Unanswered(Fault::other("the server sent an answer longer than 64 KiB"))

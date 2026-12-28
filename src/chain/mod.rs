@@ -2199,21 +2199,11 @@ mod tests {
     /// wallet engine, which would panic adding it up at every look.
     #[test]
     fn a_response_worth_more_than_every_bitcoin_is_refused() {
-        use bdk_wallet::bitcoin::{Amount, absolute, transaction};
+        use bdk_wallet::bitcoin::Amount;
         use std::sync::Arc;
         let tx = |values: &[u64]| {
-            Arc::new(Transaction {
-                version: transaction::Version::TWO,
-                lock_time: absolute::LockTime::ZERO,
-                input: Vec::new(),
-                output: values
-                    .iter()
-                    .map(|&value| TxOut {
-                        value: Amount::from_sat(value),
-                        script_pubkey: ScriptBuf::new(),
-                    })
-                    .collect(),
-            })
+            let outputs: Vec<(&str, u64)> = values.iter().map(|&value| ("", value)).collect();
+            Arc::new(crate::testkit::transaction(&[], &outputs))
         };
         let full = |txs: Vec<Arc<Transaction>>, txouts: Vec<u64>| {
             let mut update = bdk_wallet::Update::default();
@@ -2441,13 +2431,26 @@ mod tests {
         assert!(has_proof_of_work(Network::Signet, 0, &unmined));
     }
 
+    /// The descriptor of the wallets these tests sync.
+    const WALLET: &str = "wpkh([9a6a2580/84'/1'/0']tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/<0;1>/*)";
+
+    /// The script of the first address of `wallet`, in hex.
+    async fn first_script(manager: &crate::WalletManager, wallet: &str) -> String {
+        let address = &manager.receive_addresses(wallet, 0).await.unwrap()[0].address;
+        address
+            .parse::<bdk_wallet::bitcoin::Address<_>>()
+            .unwrap()
+            .assume_checked()
+            .script_pubkey()
+            .to_hex_string()
+    }
+
     /// A descriptor wallet on signet whose backend is `backend`, synced
     /// once.
     async fn synced_wallet(
         dir: &std::path::Path,
         backend: BackendConfig,
     ) -> (crate::WalletManager, String) {
-        const WALLET: &str = "wpkh([9a6a2580/84'/1'/0']tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/<0;1>/*)";
         let manager =
             crate::WalletManager::open(dir, crate::store::VaultKey::Raw([7; 32])).unwrap();
         manager.set_backend(Network::Signet, backend).await.unwrap();
@@ -2581,7 +2584,6 @@ mod tests {
     #[tokio::test]
     async fn a_confirmation_is_taken_back_on_proof_alone() {
         use crate::testkit::{FakeElectrum, nowhere, script, transaction};
-        const WALLET: &str = "wpkh([9a6a2580/84'/1'/0']tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/<0;1>/*)";
         for forged in [true, false] {
             let server = FakeElectrum::start().await;
             let dir = tempfile::tempdir().unwrap();
@@ -2598,13 +2600,7 @@ mod tests {
                 .await
                 .unwrap()
                 .id;
-            let address = &manager.receive_addresses(&wallet, 0).await.unwrap()[0].address;
-            let ours = address
-                .parse::<bdk_wallet::bitcoin::Address<_>>()
-                .unwrap()
-                .assume_checked()
-                .script_pubkey()
-                .to_hex_string();
+            let ours = first_script(&manager, &wallet).await;
             let parent = transaction(&[nowhere(1, 0)], &[(&script(9), 60_000)]);
             let payment = transaction(
                 &[OutPoint::new(parent.compute_txid(), 0)],
@@ -2665,13 +2661,7 @@ mod tests {
         server: &crate::testkit::FakeMempool,
     ) -> (crate::WalletManager, String, String) {
         let (manager, wallet) = synced_wallet(dir, server.backend()).await;
-        let address = &manager.receive_addresses(&wallet, 0).await.unwrap()[0].address;
-        let ours = address
-            .parse::<bdk_wallet::bitcoin::Address<_>>()
-            .unwrap()
-            .assume_checked()
-            .script_pubkey()
-            .to_hex_string();
+        let ours = first_script(&manager, &wallet).await;
         (manager, wallet, ours)
     }
 
@@ -2812,16 +2802,8 @@ mod tests {
     /// its txid is what vouches for the value of the coin.
     #[test]
     fn a_previous_transaction_must_hash_to_its_txid() {
-        use bdk_wallet::bitcoin::{Amount, absolute, transaction};
-        let tx = |value: u64| Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: vec![TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
+        use bdk_wallet::bitcoin::Amount;
+        let tx = |value: u64| crate::testkit::transaction(&[], &[("", value)]);
         let real = tx(1_000);
         let forged = tx(900_000);
         let outpoint = OutPoint::new(real.compute_txid(), 0);
