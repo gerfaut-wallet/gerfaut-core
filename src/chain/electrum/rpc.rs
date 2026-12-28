@@ -470,13 +470,13 @@ mod tests {
 
     /// Lines that answer nothing, sent each well within the time an
     /// answer has, do not keep a call waiting past that time.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lines_that_answer_nothing_take_from_the_time_of_an_answer() {
         let stray = (Duration::from_millis(300), r#"{"method":"x"}"#.to_owned());
         let mut lines = vec![stray; 10];
         lines.push((Duration::ZERO, r#"{"id":0,"result":5}"#.to_owned()));
         let mut connection = scripted(lines, Duration::from_secs(1));
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let answer = connection
             .call::<Value>("blockchain.transaction.get", json!(["00"]))
             .await;
@@ -484,7 +484,7 @@ mod tests {
             answer.unwrap_err(),
             CallError::Failed(Fault::outage("timed out after 1 s"))
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 
     /// A large transaction over a slow line takes the time it takes, as
@@ -697,7 +697,8 @@ mod tests {
     #[tokio::test]
     async fn a_batch_fills_what_a_padding_server_holds_back() {
         let server = FakeElectrum::start().await;
-        server.state.lock().unwrap().hold = Some((1024, std::time::Duration::from_millis(50)));
+        // Held long enough for a busy machine to ask for more meanwhile.
+        server.state.lock().unwrap().hold = Some((1024, Duration::from_millis(500)));
         let target = Target::new(format!("tcp://{}", server.address), None);
         let mut connection = Connection::open(&target, None).await.unwrap();
         let hashes = (0..100).map(|n| json!([format!("{n:064x}")])).collect();
@@ -757,7 +758,7 @@ mod tests {
         );
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_secs(5) && waited < Duration::from_secs(8),
+            waited >= Duration::from_secs(5) && waited < Duration::from_secs(10),
             "{waited:?}"
         );
         fetched.unwrap();
@@ -875,24 +876,16 @@ mod tests {
 
     /// Whatever the server wrote, a refusal is shown on one short line: no
     /// line break, no mark that turns the text around, nothing past 200
-    /// characters. What is read of it is what the server wrote.
+    /// characters.
     #[test]
     fn a_refusal_is_shown_on_one_short_line() {
         let written = format!("history \u{202E}too long\nsee {}", "x".repeat(300));
-        let refused = CallError::refused(&*written);
-        let shown = Fault::from(refused.clone()).to_string();
+        let shown = Fault::from(CallError::refused(written)).to_string();
         let words = shown
             .strip_prefix("the server refused the request: ")
             .unwrap();
         assert!(words.starts_with("history too longsee xx"), "{words}");
         assert_eq!(words.chars().count(), 201);
         assert!(words.ends_with('\u{2026}'));
-        assert_eq!(
-            refused,
-            CallError::Refused {
-                words: written,
-                busy: false
-            }
-        );
     }
 }

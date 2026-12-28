@@ -1841,9 +1841,7 @@ mod error_tests {
 
     #[tokio::test]
     async fn a_closed_port_is_a_failure_to_connect() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        let address = crate::testkit::closed_port();
         let client = build(&format!("http://{address}"), None, PATIENT).unwrap();
         let error = client.height().await.unwrap_err();
         assert_eq!(error, "could not connect");
@@ -2313,7 +2311,12 @@ mod error_tests {
         let mut endless = b"[".to_vec();
         endless.resize(JSON_MAX + (1 << 20), b' ');
         let address = gzipping("200 OK", endless).await;
-        let client = client_for_run(&format!("http://{address}"), None).unwrap();
+        // Its size ends it, not the time a busy machine takes to read it.
+        let unhurried = Budget {
+            total: Duration::from_secs(600),
+            ..PATIENT
+        };
+        let client = build(&format!("http://{address}"), None, unhurried).unwrap();
         assert_eq!(
             client.get_page("/scripthash/00/txs").await.unwrap_err(),
             "the server sent an answer longer than 64 MiB"

@@ -18,7 +18,13 @@ use crate::testkit::{
 };
 use bdk_wallet::bitcoin::hashes::Hash;
 
-const WAIT: Duration = Duration::from_secs(10);
+/// The longest a test waits for what must happen. Only one that fails
+/// waits it out, so it leaves a busy machine its time, and stays under
+/// the twenty seconds a silent server gets.
+const WAIT: Duration = Duration::from_secs(15);
+/// How long the tests about a server that says nothing wait for it. The
+/// others take the wait of [`timings`]: a busy machine answers late too.
+const SILENCE: Duration = Duration::from_millis(400);
 
 fn timings() -> Timings {
     Timings {
@@ -26,7 +32,7 @@ fn timings() -> Timings {
         burst: Duration::from_millis(200),
         gap: Duration::from_millis(150),
         keepalive: Duration::from_millis(150),
-        pong: Duration::from_millis(400),
+        pong: Duration::from_secs(60),
         backoff_first: Duration::from_millis(20),
         backoff_cap: Duration::from_millis(100),
         stable: Duration::from_secs(1),
@@ -424,25 +430,20 @@ async fn a_script_the_server_refused_is_left_to_the_syncs() {
 #[tokio::test]
 async fn electrum_fills_what_a_padding_server_holds_back() {
     let server = FakeElectrum::start().await;
-    server.state.lock().unwrap().hold = Some((1024, Duration::from_secs(3)));
+    // One wait of the server is longer than the test's own.
+    server.state.lock().unwrap().hold = Some((1024, WAIT * 6));
     let all: Vec<u8> = (0..200).collect();
-    let started = std::time::Instant::now();
     let (watch, _events) = LiveWatch::start_with(
         config(server.backend()),
         vec![wallet("a", &all, &[], false)],
         Some(Timings {
-            // Pings answered within the hold.
-            keepalive: Duration::from_secs(60),
-            pong: Duration::from_secs(10),
+            // No ping to be answered within the hold.
+            keepalive: Duration::from_secs(3600),
+            pong: Duration::from_secs(3600),
             ..timings()
         }),
     );
     until(&watch, "half subscribed", |s| s.pushed_scripts >= 100).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "held back: {:?}",
-        started.elapsed()
-    );
 }
 
 /// The watch keeps a window of subscriptions awaiting their answer, a
@@ -823,6 +824,7 @@ async fn a_retry_lost_before_a_refusal_reports_nothing_again() {
         vec![wallet("a", &all, &[], false)],
         Some(Timings {
             limit_kept: Duration::from_millis(500),
+            pong: SILENCE,
             ..timings()
         }),
     );
@@ -1220,6 +1222,7 @@ async fn electrum_gives_up_on_a_server_that_stops_answering() {
         vec![wallet("a", &[1], &[], false)],
         Some(Timings {
             keepalive: Duration::from_secs(3600),
+            pong: SILENCE,
             ..timings()
         }),
     );
@@ -1255,6 +1258,7 @@ async fn a_lost_session_keeps_its_server_until_it_cannot_be_reached() {
         vec![wallet("a", &[1], &[], false)],
         Some(Timings {
             keepalive: Duration::from_secs(3600),
+            pong: SILENCE,
             connect: Duration::from_secs(2),
             ..timings()
         }),
@@ -1414,18 +1418,17 @@ async fn live_leaves_a_server_that_stopped_seeing_blocks() {
     assert!(rotation.state.lock().unwrap().paths.is_empty());
 }
 
-/// No block anywhere, a long wait the chain does have once in a while:
-/// the other server's tip is the same, and the session stays where it
-/// is, asking again after the same wait. A block the server announces
-/// puts the next look that much later.
+/// A block the server announces puts the look at another one that much
+/// later.
 #[tokio::test]
-async fn live_stays_through_a_long_wait_for_a_block() {
+async fn live_asks_nowhere_else_while_blocks_come() {
     let rotation = FakeMempool::start(false, 0).await;
     let (listened, other) = (FakeElectrum::start().await, FakeElectrum::start().await);
     let _stand_in = automatic(&rotation, &[&listened, &other]);
-    // Room for a loaded machine: a block comes a quarter of the wait
-    // after the one before.
-    let stale = Duration::from_secs(1);
+    // Two blocks come within the first wait, which ends halfway to the
+    // third: on a loaded machine too, that leaves the time to ask, were
+    // the blocks not to count.
+    let stale = Duration::from_secs(4);
     let (watch, mut events) = LiveWatch::start_with(
         config(BackendConfig::default()),
         vec![wallet("a", &[1], &[], false)],
@@ -1435,9 +1438,8 @@ async fn live_stays_through_a_long_wait_for_a_block() {
         s.state == WatchState::Connected && s.pushed_scripts == 1
     })
     .await;
-    // Blocks well within the wait: nothing is asked elsewhere.
-    for height in 101..=104 {
-        tokio::time::sleep(stale / 4).await;
+    for height in 101..=103 {
+        tokio::time::sleep(stale * 2 / 5).await;
         block(&listened, height);
         other.state.lock().unwrap().height = height;
         assert_eq!(
@@ -1446,9 +1448,41 @@ async fn live_stays_through_a_long_wait_for_a_block() {
         );
     }
     assert!(other.subscriptions().is_empty(), "asked while blocks came");
-    // Then none: the tip is read there, twice, and found level.
-    within("two looks", Duration::from_secs(5), || {
-        other.subscriptions().len() >= 2
+}
+
+/// No block anywhere, a long wait the chain does have once in a while:
+/// the other server's tip is the same, and the session stays where it
+/// is, asking again after the same wait, and so again after a block.
+#[tokio::test]
+async fn live_stays_through_a_long_wait_for_a_block() {
+    let rotation = FakeMempool::start(false, 0).await;
+    let (listened, other) = (FakeElectrum::start().await, FakeElectrum::start().await);
+    let _stand_in = automatic(&rotation, &[&listened, &other]);
+    let (watch, mut events) = LiveWatch::start_with(
+        config(BackendConfig::default()),
+        vec![wallet("a", &[1], &[], false)],
+        Some(Timings {
+            stale: Duration::from_millis(300),
+            ..timings()
+        }),
+    );
+    until(&watch, "connected", |s| {
+        s.state == WatchState::Connected && s.pushed_scripts == 1
+    })
+    .await;
+    // The tip is read there, twice, and found level.
+    within("two looks", WAIT, || other.subscriptions().len() >= 2).await;
+    // A block, then none again: the first look since may have begun
+    // before it, the second has not.
+    other.state.lock().unwrap().height = 101;
+    block(&listened, 101);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 101 }
+    );
+    let asked = other.subscriptions().len();
+    within("two looks after a block", WAIT, || {
+        other.subscriptions().len() >= asked + 2
     })
     .await;
     assert!(other.subscriptions().iter().all(Vec::is_empty));
@@ -1481,10 +1515,7 @@ async fn a_server_found_behind_is_left_alone() {
     })
     .await;
     behind.state.lock().unwrap().height = 98;
-    within("a look", Duration::from_secs(5), || {
-        !behind.subscriptions().is_empty()
-    })
-    .await;
+    within("a look", WAIT, || !behind.subscriptions().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     listened.state.lock().unwrap().genesis = Some(bdk_wallet::bitcoin::Network::Testnet4);
     listened.hang_up();
@@ -1694,6 +1725,7 @@ async fn a_server_that_does_not_say_its_tip_is_compared_on_the_last_one() {
         vec![wallet("a", &[1], &[], false)],
         Some(Timings {
             stale: Duration::from_millis(300),
+            pong: SILENCE,
             refused: Duration::from_secs(3600),
             ..timings()
         }),
@@ -1771,10 +1803,7 @@ async fn wake_ups_do_not_put_the_look_off() {
     };
     let started = std::time::Instant::now();
     while asked_tips() < 2 {
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "the look never came"
-        );
+        assert!(started.elapsed() < WAIT, "the look never came");
         tokio::time::sleep(Duration::from_millis(100)).await;
         watch.tick();
     }
@@ -3261,7 +3290,8 @@ async fn polling_sessions_read_every_script_in_turn() {
         .iter()
         .map(|n| FakeMempool::rest_key(&script(*n)))
         .collect();
-    let deadline = tokio::time::Instant::now() + WAIT;
+    // A session opens for each round, and there are a dozen.
+    let deadline = tokio::time::Instant::now() + WAIT * 6;
     loop {
         let (looked_up, rounds) = {
             let state = server.state.lock().unwrap();
@@ -3522,7 +3552,7 @@ async fn a_descriptor_wallet_is_watched_past_what_it_revealed() {
 // --- stopping -------------------------------------------------------------------
 
 /// How long a stop may take, whatever the server does.
-const PROMPT: Duration = Duration::from_secs(2);
+const PROMPT: Duration = Duration::from_secs(8);
 /// How long its effects may take to show through other tasks, on a
 /// machine busy with the rest of the suite.
 const SETTLE: Duration = Duration::from_secs(5);
@@ -3853,8 +3883,14 @@ async fn a_proof_the_server_never_sends_is_given_up_on() {
     server.state.lock().unwrap().unanswered = Some("blockchain.transaction.get_merkle");
     let txid = Txid::from_byte_array([5; 32]);
     let waiting = waiting_on(&server, "a", 1, txid);
-    let (watch, mut events) =
-        LiveWatch::start_with(config(server.backend()), vec![waiting], Some(timings()));
+    let (watch, mut events) = LiveWatch::start_with(
+        config(server.backend()),
+        vec![waiting],
+        Some(Timings {
+            pong: SILENCE,
+            ..timings()
+        }),
+    );
     until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
     no_event(&mut events, Duration::from_millis(300)).await;
 
@@ -3869,11 +3905,7 @@ async fn a_proof_the_server_never_sends_is_given_up_on() {
         moved("a", ChangeReason::Activity, false, &[1])
     );
     assert!(server.was_asked("blockchain.transaction.get_merkle"));
-    assert!(
-        asked.elapsed() >= timings().pong / 2,
-        "{:?}",
-        asked.elapsed()
-    );
+    assert!(asked.elapsed() >= SILENCE / 2, "{:?}", asked.elapsed());
 }
 
 /// A confirmation proven alone in its burst goes out as such. With a
@@ -3993,7 +4025,10 @@ async fn proofs_given_up_on_leave_room_for_the_rest() {
     let (watch, mut events) = LiveWatch::start_with(
         config(server.backend()),
         vec![waiting.clone()],
-        Some(timings()),
+        Some(Timings {
+            pong: SILENCE,
+            ..timings()
+        }),
     );
     until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
     no_event(&mut events, Duration::from_millis(300)).await;
@@ -4115,7 +4150,8 @@ async fn a_list_refused_whole_ends_the_first_pass() {
         Some((0, "subscription limit reached (0 max per client)"));
     other.state.lock().unwrap().silent = true;
     let _stand_in = automatic(&rotation, &[&refusing, &other]);
-    let budget = Duration::from_secs(3);
+    // Nothing here waits it out, unless it is wrong.
+    let budget = Duration::from_secs(60);
     let (watch, _events) = LiveWatch::start_with(
         config(BackendConfig::default()),
         vec![wallet("a", &[1, 2], &[], false)],
@@ -4152,7 +4188,7 @@ async fn a_list_the_limits_keep_nothing_of_follows_nothing() {
     stalled.state.lock().unwrap().silent = true;
     other.state.lock().unwrap().silent = true;
     let _stand_in = automatic(&rotation, &[&stalled, &other]);
-    let budget = Duration::from_millis(800);
+    let budget = Duration::from_secs(2);
     let mut cut = wallet("a", &[1], &[], false);
     cut.scripts[0].script = "51".repeat(MAX_SCRIPT_BYTES + 1);
     let (watch, _events) = LiveWatch::start_with(
@@ -4192,7 +4228,8 @@ async fn lists_that_cross_while_a_session_opens() {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     gated.state.lock().unwrap().gate = Some(("server.version", gate.clone()));
     let _stand_in = automatic(&rotation, &[&gated, &other]);
-    let budget = Duration::from_secs(3);
+    // Nothing here waits it out, unless it is wrong.
+    let budget = Duration::from_secs(60);
     let (watch, _events) = LiveWatch::start_with(
         config(BackendConfig::default()),
         Vec::new(),

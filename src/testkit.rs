@@ -24,6 +24,17 @@ use crate::chain::BackendConfig;
 pub(crate) const ADDRESS: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
 pub(crate) const ADDRESS_SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
 
+/// A loopback port nothing listens on. It stays bound until the process
+/// ends: let go, it would soon be the server of another test, which
+/// would then hear from this one.
+pub(crate) fn closed_port() -> SocketAddr {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let address = socket.local_addr().unwrap();
+    std::mem::forget(socket);
+    address
+}
+
 thread_local! {
     /// The txid of the last payment [`esplora_payment`] built under each
     /// label, on this thread: a test runs on a thread of its own.
@@ -298,11 +309,11 @@ pub(crate) struct ElectrumState {
     /// has passed since the last write; the first kilobyte goes out at
     /// once, for the handshake.
     pub hold: Option<(usize, std::time::Duration)>,
-    /// With `hold`: how many subscriptions a connection is to hold at
-    /// once, and how many it is to be sent in all. Until as many as that,
-    /// or the last of them, have come, the answers wait up to a minute,
-    /// however slow the machine; then as long as `hold` says after the
-    /// last one that comes, for any other that follows it.
+    /// With `hold`: how many scripts a connection is to be asked at once,
+    /// subscribed or read, and how many in all. Once one is held, until as
+    /// many as that, or the last of them, have come, the answers wait up
+    /// to a minute, however slow the machine; then as long as `hold` says
+    /// after the last one that comes, for any other that follows it.
     pub hold_full: Option<(usize, usize)>,
     /// The most answers held back at once on a connection: what the
     /// client had sent and was waiting on.
@@ -514,7 +525,8 @@ impl FakeElectrum {
         let mut held: Vec<u8> = Vec::new();
         let mut held_answers = 0usize;
         let hold_full = state.lock().unwrap().hold_full;
-        let mut subscriptions = 0usize;
+        let mut scripts = 0usize;
+        let mut held_scripts = false;
         let mut last_held = tokio::time::Instant::now();
         let mut last_write = tokio::time::Instant::now();
         // What was written, the first kilobyte of which goes out at once
@@ -539,7 +551,7 @@ impl FakeElectrum {
             let flush_at = hold
                 .filter(|_| !held.is_empty())
                 .map(|(_, wait)| match hold_full {
-                    Some((most, all)) if held_answers < most && subscriptions < all => {
+                    Some((most, all)) if held_scripts && held_answers < most && scripts < all => {
                         last_held + std::time::Duration::from_secs(60)
                     }
                     Some(_) => last_held + wait,
@@ -562,6 +574,7 @@ impl FakeElectrum {
                     }
                     let bytes = std::mem::take(&mut held);
                     held_answers = 0;
+                    held_scripts = false;
                     state.lock().unwrap().timed_flushes += 1;
                     if writer.write_all(&bytes).await.is_err() {
                         return;
@@ -583,9 +596,11 @@ impl FakeElectrum {
                         return;
                     };
                     spoke = true;
-                    if method == "blockchain.scripthash.subscribe" {
-                        subscriptions += 1;
-                    }
+                    let of_a_script = matches!(
+                        method.as_str(),
+                        "blockchain.scripthash.subscribe" | "blockchain.scripthash.get_history"
+                    );
+                    scripts += usize::from(of_a_script);
                     let (answer, gate) = {
                         let mut state = state.lock().unwrap();
                         state.asked.push(method.clone());
@@ -655,12 +670,14 @@ impl FakeElectrum {
                     };
                     let Some(bytes) = hold_back(hold, &mut held, written, bytes) else {
                         held_answers += 1;
+                        held_scripts |= of_a_script;
                         last_held = tokio::time::Instant::now();
                         let mut state = state.lock().unwrap();
                         state.held_most = state.held_most.max(held_answers);
                         continue;
                     };
                     held_answers = 0;
+                    held_scripts = false;
                     if writer.write_all(&bytes).await.is_err() {
                         return;
                     }
@@ -675,6 +692,7 @@ impl FakeElectrum {
                             continue;
                         };
                         held_answers = 0;
+                        held_scripts = false;
                         if writer.write_all(&bytes).await.is_err() {
                             return;
                         }
@@ -1074,15 +1092,30 @@ pub(crate) struct MempoolState {
     /// How long the server takes to answer a list of scripts to track,
     /// reading nothing else meanwhile, and a lookup of a script.
     pub slow: std::time::Duration,
+    /// The chain built last, and what it was built from.
+    built: std::cell::RefCell<Option<(ChainOf, Arc<Headers>)>>,
 }
 
 /// The headers of the chain the fake mempool serves, by height: see
 /// [`MempoolState::chain`].
 type Headers = std::collections::BTreeMap<u32, bdk_wallet::bitcoin::block::Header>;
 
+/// The confirmed transactions by the height of their block, and the time
+/// their status gives it.
+type Blocks = HashMap<u32, (Vec<Txid>, u64)>;
+
+/// All a chain is built from: the network, its highest block, the
+/// confirmed transactions and the headers a test set.
+type ChainOf = (
+    bdk_wallet::bitcoin::Network,
+    u32,
+    Blocks,
+    HashMap<u32, bdk_wallet::bitcoin::block::Header>,
+);
+
 /// Heights past which the fake mempool makes a header up on the spot,
-/// above nothing: the chain it builds again for each request stays
-/// short, whatever tip a test makes it claim.
+/// above nothing: the chain it builds stays short, whatever tip a test
+/// makes it claim.
 const MEMPOOL_CHAINED_UP_TO: u32 = 10_000;
 
 impl MempoolState {
@@ -1106,8 +1139,8 @@ impl MempoolState {
     /// The blocks the confirmed transactions make: at each height, their
     /// txids in the order their block holds them, by txid, and the time
     /// their status gives the block.
-    fn blocks(&self) -> HashMap<u32, (Vec<Txid>, u64)> {
-        let mut blocks: HashMap<u32, (Vec<Txid>, u64)> = HashMap::new();
+    fn blocks(&self) -> Blocks {
+        let mut blocks = Blocks::new();
         for (txid, height, time) in self.confirmed() {
             let block = blocks.entry(height).or_default();
             block.0.push(txid);
@@ -1135,7 +1168,7 @@ impl MempoolState {
     /// root of the transactions confirmed there ([`merkle_of`]), its time
     /// the one their status gives, or 1 700 000 000 plus the height.
     fn made_up(
-        blocks: &HashMap<u32, (Vec<Txid>, u64)>,
+        blocks: &Blocks,
         height: u32,
         parent: bdk_wallet::bitcoin::BlockHash,
     ) -> bdk_wallet::bitcoin::block::Header {
@@ -1165,8 +1198,9 @@ impl MempoolState {
     /// above the one before ([`Self::made_up`]), up to the tip or the
     /// highest confirmation, whichever is higher, and no higher than
     /// [`MEMPOOL_CHAINED_UP_TO`]; a header [`Self::served`] stands in for
-    /// the one at its height.
-    fn chain(&self) -> Headers {
+    /// the one at its height. Built again only once a test changed what it
+    /// is made of: a sync asks for hundreds of blocks in between.
+    fn chain(&self) -> Arc<Headers> {
         let network = self.genesis.unwrap_or(bdk_wallet::bitcoin::Network::Signet);
         let blocks = self.blocks();
         let top = blocks
@@ -1176,18 +1210,31 @@ impl MempoolState {
             .max()
             .unwrap_or(0)
             .min(MEMPOOL_CHAINED_UP_TO);
+        let of = (network, top, blocks, self.served.clone());
+        let mut built = self.built.borrow_mut();
+        match &*built {
+            Some((from, chain)) if *from == of => Arc::clone(chain),
+            _ => {
+                let chain = Arc::new(Self::build(&of));
+                *built = Some((of, Arc::clone(&chain)));
+                chain
+            }
+        }
+    }
+
+    fn build((network, top, blocks, served): &ChainOf) -> Headers {
         let mut chain = Headers::new();
-        let mut below = bdk_wallet::bitcoin::constants::genesis_block(network).header;
+        let mut below = bdk_wallet::bitcoin::constants::genesis_block(*network).header;
         chain.insert(0, below);
-        for height in 1..=top {
-            let header = match self.served.get(&height) {
+        for height in 1..=*top {
+            let header = match served.get(&height) {
                 Some(served) => *served,
-                None => Self::made_up(&blocks, height, below.block_hash()),
+                None => Self::made_up(blocks, height, below.block_hash()),
             };
             chain.insert(height, header);
             below = header;
         }
-        for (height, header) in &self.served {
+        for (height, header) in served {
             chain.insert(*height, *header);
         }
         chain
@@ -1678,45 +1725,5 @@ impl FakeMempool {
             .decode(script_hex.as_bytes())
             .unwrap();
         data_encoding::HEXLOWER.encode(&sha256::Hash::hash(&bytes).to_byte_array())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A notification is held with the answers before it, and goes out
-    /// after them, as ElectrumX sends it.
-    #[tokio::test]
-    async fn a_held_notification_follows_the_answers_held_before_it() {
-        let server = FakeElectrum::start().await;
-        server.state.lock().unwrap().hold =
-            Some((usize::MAX, std::time::Duration::from_millis(200)));
-        let stream = TcpStream::connect(server.address).await.unwrap();
-        let (reader, mut writer) = stream.into_split();
-        let mut lines = BufReader::new(reader).lines();
-        // Past the first kilobyte, which goes out at once.
-        let headers = json!({ "id": 0, "method": "blockchain.block.headers", "params": [0, 10] });
-        writer
-            .write_all(format!("{headers}\n").as_bytes())
-            .await
-            .unwrap();
-        let first: Value =
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(first["id"], 0);
-        let subscribe =
-            json!({ "id": 1, "method": "blockchain.scripthash.subscribe", "params": ["00"] });
-        writer
-            .write_all(format!("{subscribe}\n").as_bytes())
-            .await
-            .unwrap();
-        while server.state.lock().unwrap().asked.len() < 2 {
-            tokio::task::yield_now().await;
-        }
-        server.push(json!({ "method": "blockchain.headers.subscribe", "params": [] }).to_string());
-        let next: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(next["id"], 1);
-        let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(last["method"], "blockchain.headers.subscribe");
     }
 }

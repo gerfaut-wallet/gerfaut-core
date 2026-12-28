@@ -419,13 +419,12 @@ mod tests {
             serde_json::from_str::<WalletIcon>("\"dragon\"").unwrap(),
             WalletIcon::Wallet
         );
-        #[derive(Deserialize)]
-        struct Holder {
-            #[serde(default)]
-            icon: WalletIcon,
-        }
+        let before_icons = STORED.replace("\"icon\":\"wallet\",", "");
+        assert_ne!(before_icons, STORED);
         assert_eq!(
-            serde_json::from_str::<Holder>("{}").unwrap().icon,
+            serde_json::from_str::<StoredMeta>(&before_icons)
+                .unwrap()
+                .icon,
             WalletIcon::Wallet
         );
     }

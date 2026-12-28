@@ -773,7 +773,12 @@ mod tests {
         use crate::testkit::FakeElectrum;
         for (stop_gap, batch) in [(20, 20), (3, 3), (500, 50)] {
             let server = FakeElectrum::start().await;
-            server.state.lock().unwrap().hold = Some((usize::MAX, Duration::from_millis(200)));
+            {
+                let mut state = server.state.lock().unwrap();
+                state.hold = Some((usize::MAX, Duration::from_millis(100)));
+                // The whole batch is waited for, then 100 ms for one past it.
+                state.hold_full = Some((batch, stop_gap as usize));
+            }
             let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
             let spks = (0u32..).map(|i| {
                 let script = format!("0014{i:04x}{}", "cd".repeat(18));
@@ -1017,7 +1022,13 @@ mod tests {
 
         use crate::testkit::FakeElectrum;
         let server = FakeElectrum::start().await;
-        server.state.lock().unwrap().hold = Some((usize::MAX, Duration::from_millis(200)));
+        {
+            let mut state = server.state.lock().unwrap();
+            state.hold = Some((usize::MAX, Duration::from_millis(100)));
+            // The two long batches are waited for whole, then 100 ms for
+            // one script past them.
+            state.hold_full = Some((50, 100));
+        }
         let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
         let spks = (0u32..).map(|i| {
             let script = format!("0014{i:04x}{}", "cd".repeat(18));
@@ -1328,7 +1339,7 @@ mod tests {
         let dropped = Instant::now();
         drop(clients);
         let waited = dropped.elapsed();
-        assert!(waited < Duration::from_secs(2), "it waited {waited:?}");
+        assert!(waited < TIMEOUT / 2, "it waited {waited:?}");
         servers.block_on(until("the connection closed", || server.closed() == 1));
     }
 

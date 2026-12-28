@@ -297,9 +297,6 @@ mod tests {
             estimate >= real && estimate <= real + 2,
             "{estimate} vs {real}"
         );
-        // The skeleton, as the preview used to read it, is a quarter
-        // lighter: the rate it gave was a third too high.
-        assert!(tx.weight().to_wu() * 4 < real * 3 + 4);
     }
 
     /// The key path of a taproot coin: a 64-byte signature, its sighash

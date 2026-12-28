@@ -1463,22 +1463,43 @@ mod tests {
     /// existed, and the same address-free input would look spendable.
     #[test]
     fn a_coinbase_input_hands_out_no_outpoint() {
-        use bdk_wallet::bitcoin::OutPoint;
-        let null = OutPoint::null();
-        assert!(null.is_null());
-        let outpoint = (!null.is_null()).then_some(null);
-        assert_eq!(outpoint.map(|o| o.txid.to_string()), None);
-        assert_eq!(outpoint.map(|o| o.vout), None);
-
+        use bdk_wallet::bitcoin::hashes::Hash;
+        use bdk_wallet::bitcoin::{BlockHash, OutPoint};
+        use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+        let mut wallet = new_wallet();
+        let ours = wallet
+            .peek_address(KeychainKind::External, 0)
+            .script_pubkey()
+            .to_hex_string();
+        let spent = crate::testkit::nowhere(1, 2);
+        let block_id = BlockId {
+            height: 10,
+            hash: BlockHash::from_byte_array([1; 32]),
+        };
+        let mut update = bdk_wallet::Update {
+            chain: Some(wallet.latest_checkpoint().push(block_id).unwrap()),
+            ..Default::default()
+        };
+        let [reward, payment] = [OutPoint::null(), spent].map(|input| {
+            let tx = crate::testkit::transaction(&[input], &[(&ours, 50_000)]);
+            let txid = tx.compute_txid();
+            let anchor = ConfirmationBlockTime {
+                block_id,
+                confirmation_time: 1_700_000_000,
+            };
+            update.tx_update.anchors.insert((anchor, txid));
+            update.tx_update.txs.push(std::sync::Arc::new(tx));
+            txid.to_string()
+        });
+        wallet.apply_update(update).unwrap();
+        let spends = |txid: &str| {
+            let detail = tx_detail(&wallet, Network::Signet, txid).unwrap();
+            let input = &detail.inputs[0];
+            (input.prev_txid.clone(), input.prev_vout)
+        };
+        assert_eq!(spends(&reward), (None, None));
         // A real one still comes through whole, index included.
-        let spent = OutPoint::new(
-            "3f5591c1e6b4bbbb2b2e8f5b0e2c8d1f9a7c4e6d2b8a0f3c5e7d9b1a4c6e8f0a"
-                .parse()
-                .expect("txid"),
-            2,
-        );
-        let kept = (!spent.is_null()).then_some(spent);
-        assert_eq!(kept.map(|o| o.vout), Some(2));
+        assert_eq!(spends(&payment), (Some(spent.txid.to_string()), Some(2)));
     }
 
     /// BIP-84 test vector account, on testnet paths: public, and used
@@ -2284,6 +2305,55 @@ mod tests {
             })
             .unwrap();
         assert_eq!(depths(&engine), vec![(80_000, 0), (50_000, 3)]);
+    }
+
+    /// The reward of a block, paid to a descriptor wallet, is counted
+    /// apart until its hundredth confirmation, then as any coin.
+    #[test]
+    fn a_young_coinbase_coin_of_a_wallet_is_immature() {
+        use bdk_wallet::bitcoin::hashes::Hash;
+        use bdk_wallet::bitcoin::{BlockHash, OutPoint};
+        use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+
+        let mut engine = new_wallet();
+        let ours = engine
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey()
+            .to_hex_string();
+        let block = |height: u32| BlockId {
+            height,
+            hash: BlockHash::from_byte_array([height as u8; 32]),
+        };
+        let reward = crate::testkit::transaction(&[OutPoint::null()], &[(&ours, 50_000)]);
+        let mut update = bdk_wallet::Update {
+            chain: Some(engine.latest_checkpoint().push(block(10)).unwrap()),
+            ..Default::default()
+        };
+        let anchor = ConfirmationBlockTime {
+            block_id: block(10),
+            confirmation_time: 1_700_000_000,
+        };
+        update
+            .tx_update
+            .anchors
+            .insert((anchor, reward.compute_txid()));
+        update.tx_update.txs.push(std::sync::Arc::new(reward));
+        engine.apply_update(update).unwrap();
+
+        let mut at = |tip: u32| {
+            let chain = engine.latest_checkpoint().push(block(tip)).unwrap();
+            engine
+                .apply_update(bdk_wallet::Update {
+                    chain: Some(chain),
+                    ..Default::default()
+                })
+                .unwrap();
+            let read = balance(&engine);
+            (read.immature, read.confirmed, read.total)
+        };
+        // 99 confirmations, one block short, then 100.
+        assert_eq!(at(108), (50_000, 0, 50_000));
+        assert_eq!(at(109), (0, 50_000, 50_000));
     }
 
     #[test]

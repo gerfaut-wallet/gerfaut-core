@@ -299,7 +299,7 @@ async fn vault_of_secrets(dir: &std::path::Path) -> (WalletManager, Secrets) {
         let parsed = parse_input(input).unwrap();
         wallets.push(manager.add_wallet(name, &parsed, network).await.unwrap());
     }
-    let proxy = closed_port().await;
+    let proxy = closed_port();
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::System,
@@ -487,7 +487,7 @@ async fn a_failed_sync_is_kept_by_its_code() {
     manager
         .set_tor_settings(TorSettings {
             mode: TorMode::System,
-            socks_proxy: Some(closed_port().await),
+            socks_proxy: Some(closed_port()),
         })
         .await
         .unwrap();

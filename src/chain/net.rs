@@ -329,9 +329,7 @@ mod tests {
     /// kind of the error by the list every socket reads.
     #[tokio::test]
     async fn a_closed_port_is_an_outage() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let port = crate::testkit::closed_port().port();
         let fault = open("127.0.0.1", port, Security::Plain, None, BUDGET)
             .await
             .err()
