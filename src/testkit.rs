@@ -15,16 +15,20 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
-use bdk_wallet::bitcoin::{OutPoint, Transaction, Txid};
+use bdk_wallet::bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 
 use crate::WalletManager;
-use crate::chain::BackendConfig;
+use crate::chain::{BackendConfig, Plan};
 use crate::network::Network;
 
 /// The BIP-173 test vector address, and its script: public material,
 /// watched by the tests that need an address.
 pub(crate) const ADDRESS: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
 pub(crate) const ADDRESS_SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+
+/// BIP-84 test vector account, on testnet paths: public, and used across
+/// the tests of this crate.
+pub(crate) const EXTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
 
 /// A manager whose signet backend is `backend`, watching [`ADDRESS`],
 /// and the id of that wallet.
@@ -170,6 +174,57 @@ pub(crate) fn esplora_payment_to(
 /// A P2WPKH script over twenty bytes of `n`: nobody's key.
 pub(crate) fn script(n: u8) -> String {
     format!("0014{}", format!("{n:02x}").repeat(20))
+}
+
+/// The script at `index` of a keychain made up for the walks, in hex:
+/// more of them than [`script`] has.
+pub(crate) fn walked(index: u32) -> String {
+    format!("0014{index:04x}{}", "cd".repeat(18))
+}
+
+/// A plan of a signet wallet whose chain is the genesis block, with
+/// nothing to read but the server's chain, and a gap of 20.
+pub(crate) fn empty_plan() -> Plan {
+    use bdk_wallet::chain::{BlockId, CheckPoint};
+    let genesis =
+        bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Signet);
+    Plan {
+        network: Network::Signet,
+        tip: CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        }),
+        start_time: 0,
+        scripts: Vec::new(),
+        scans: Vec::new(),
+        stop_gap: 20,
+        reading: crate::chain::Reading::Complete,
+        held: crate::chain::Held::default(),
+        told: None,
+    }
+}
+
+/// [`empty_plan`] with one keychain to walk, the scripts of `spks`,
+/// revealed up to `revealed`, until `stop_gap` in a row show nothing.
+pub(crate) fn walk_plan(
+    spks: impl Iterator<Item = (u32, ScriptBuf)> + Send + 'static,
+    revealed: Option<u32>,
+    stop_gap: u32,
+) -> Plan {
+    Plan {
+        scans: vec![crate::chain::Scan {
+            keychain: bdk_wallet::KeychainKind::External,
+            spks: Box::new(spks),
+            revealed,
+        }],
+        stop_gap,
+        ..empty_plan()
+    }
+}
+
+/// The scripts of [`walked`], from the first one on, without an end.
+pub(crate) fn walked_spks() -> impl Iterator<Item = (u32, ScriptBuf)> + Send + 'static {
+    (0u32..).map(|index| (index, ScriptBuf::from_hex(&walked(index)).unwrap()))
 }
 
 /// The Electrum status of a history: SHA-256 of `txid:height:` for each

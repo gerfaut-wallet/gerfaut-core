@@ -660,6 +660,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::testkit::{EXTERNAL, until};
 
     /// Blocks come in between the tip and the history: the confirmation
     /// the last one holds is proven, and the tip given with it is no lower.
@@ -724,28 +725,14 @@ mod tests {
     /// not once every ten scripts.
     #[tokio::test]
     async fn a_sync_waits_little_on_a_server_that_holds_answers_back() {
-        use bdk_wallet::bitcoin::constants::genesis_block;
-        use bdk_wallet::chain::{BlockId, CheckPoint};
-
-        use crate::testkit::{FakeElectrum, script};
+        use crate::testkit::{FakeElectrum, empty_plan, script};
         let server = FakeElectrum::start().await;
         server.state.lock().unwrap().hold = Some((1024, Duration::from_millis(50)));
-        let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
-        let plan = crate::chain::Plan {
-            network: crate::network::Network::Signet,
-            tip: CheckPoint::new(BlockId {
-                height: 0,
-                hash: genesis,
-            }),
-            start_time: 0,
+        let plan = Plan {
             scripts: (0..200)
                 .map(|n| ScriptBuf::from_hex(&script(n)).unwrap())
                 .collect(),
-            scans: Vec::new(),
-            stop_gap: 20,
-            reading: crate::chain::Reading::Complete,
-            held: crate::chain::Held::default(),
-            told: None,
+            ..empty_plan()
         };
         let target = Target::new(format!("tcp://{}", server.address), None);
         sync(
@@ -766,11 +753,7 @@ mod tests {
     /// is one batch, and a gap of three a batch of three.
     #[tokio::test]
     async fn a_keychain_is_walked_a_gap_at_a_time() {
-        use bdk_wallet::KeychainKind;
-        use bdk_wallet::bitcoin::constants::genesis_block;
-        use bdk_wallet::chain::{BlockId, CheckPoint};
-
-        use crate::testkit::FakeElectrum;
+        use crate::testkit::{FakeElectrum, walk_plan, walked_spks};
         for (stop_gap, batch) in [(20, 20), (3, 3), (500, 50)] {
             let server = FakeElectrum::start().await;
             {
@@ -779,29 +762,7 @@ mod tests {
                 // The whole batch is waited for, then 100 ms for one past it.
                 state.hold_full = Some((batch, stop_gap as usize));
             }
-            let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
-            let spks = (0u32..).map(|i| {
-                let script = format!("0014{i:04x}{}", "cd".repeat(18));
-                (i, ScriptBuf::from_hex(&script).unwrap())
-            });
-            let plan = crate::chain::Plan {
-                network: crate::network::Network::Signet,
-                tip: CheckPoint::new(BlockId {
-                    height: 0,
-                    hash: genesis,
-                }),
-                start_time: 0,
-                scripts: Vec::new(),
-                scans: vec![crate::chain::Scan {
-                    keychain: KeychainKind::External,
-                    spks: Box::new(spks),
-                    revealed: None,
-                }],
-                stop_gap,
-                reading: crate::chain::Reading::Complete,
-                held: crate::chain::Held::default(),
-                told: None,
-            };
+            let plan = walk_plan(walked_spks(), None, stop_gap);
             let target = Target::new(format!("tcp://{}", server.address), None);
             sync(
                 &target,
@@ -823,20 +784,60 @@ mod tests {
         }
     }
 
+    /// Walks a keychain whose addresses `used` were paid, revealed up to
+    /// `revealed`: the last index found active, and the addresses the
+    /// server heard of, in the order they were asked for.
+    async fn walk(used: &[u32], stop_gap: u32, revealed: Option<u32>) -> (Option<u32>, Vec<u32>) {
+        use crate::testkit::{
+            FakeElectrum, nowhere, script, scripthash, transaction, walk_plan, walked, walked_spks,
+        };
+        let server = FakeElectrum::start().await;
+        for &index in used {
+            let parent = transaction(&[nowhere(1, index)], &[(&script(9), 2_000)]);
+            let payment = transaction(
+                &[OutPoint::new(parent.compute_txid(), 0)],
+                &[(&walked(index), 1_000)],
+            );
+            server.add_tx(&parent);
+            server.add_tx(&payment);
+            server.set_history(&walked(index), &[(payment.compute_txid(), 0)]);
+        }
+        let plan = walk_plan(walked_spks(), revealed, stop_gap);
+        let target = Target::new(format!("tcp://{}", server.address), None);
+        let synced = sync(
+            &target,
+            plan,
+            None,
+            Duration::from_secs(60),
+            &Spare::default(),
+        )
+        .await
+        .unwrap();
+        let active = synced
+            .update
+            .last_active_indices
+            .get(&bdk_wallet::KeychainKind::External)
+            .copied();
+        let index_of: std::collections::HashMap<String, u32> =
+            (0..1000).map(|i| (scripthash(&walked(i)), i)).collect();
+        let asked = server
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(method, _)| method == "blockchain.scripthash.get_history")
+            .map(|(_, hash)| index_of[hash])
+            .collect();
+        (active, asked)
+    }
+
     /// The server hears of the gap past the last address used, and of no
     /// address further: the last batch of a walk is cut to the unused
     /// addresses that complete the gap. A used address at the head of a
     /// batch costs a batch of one.
     #[tokio::test]
     async fn a_keychain_walk_shows_the_server_the_gap_and_no_more() {
-        use bdk_wallet::KeychainKind;
-        use bdk_wallet::bitcoin::constants::genesis_block;
-        use bdk_wallet::chain::{BlockId, CheckPoint};
-
-        use crate::testkit::{FakeElectrum, nowhere, script, scripthash, transaction};
-        fn walked(i: u32) -> String {
-            format!("0014{i:04x}{}", "cd".repeat(18))
-        }
         // The addresses used, the gap, and the addresses the server hears
         // of: before the cut, 60 for the second, 40 for the third.
         let cases: [(&[u32], u32, u32); 6] = [
@@ -848,66 +849,8 @@ mod tests {
             (&[2], 3, 6),
         ];
         for (used, stop_gap, heard) in cases {
-            let server = FakeElectrum::start().await;
-            for &index in used {
-                let parent = transaction(&[nowhere(1, index)], &[(&script(9), 2_000)]);
-                let payment = transaction(
-                    &[OutPoint::new(parent.compute_txid(), 0)],
-                    &[(&walked(index), 1_000)],
-                );
-                server.add_tx(&parent);
-                server.add_tx(&payment);
-                server.set_history(&walked(index), &[(payment.compute_txid(), 0)]);
-            }
-            let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
-            let spks = (0u32..).map(|i| (i, ScriptBuf::from_hex(&walked(i)).unwrap()));
-            let plan = crate::chain::Plan {
-                network: crate::network::Network::Signet,
-                tip: CheckPoint::new(BlockId {
-                    height: 0,
-                    hash: genesis,
-                }),
-                start_time: 0,
-                scripts: Vec::new(),
-                scans: vec![crate::chain::Scan {
-                    keychain: KeychainKind::External,
-                    spks: Box::new(spks),
-                    revealed: None,
-                }],
-                stop_gap,
-                reading: crate::chain::Reading::Complete,
-                held: crate::chain::Held::default(),
-                told: None,
-            };
-            let target = Target::new(format!("tcp://{}", server.address), None);
-            let synced = sync(
-                &target,
-                plan,
-                None,
-                Duration::from_secs(60),
-                &Spare::default(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                synced
-                    .update
-                    .last_active_indices
-                    .get(&KeychainKind::External),
-                used.last(),
-                "{used:?}"
-            );
-            let index_of: std::collections::HashMap<String, u32> =
-                (0..1000).map(|i| (scripthash(&walked(i)), i)).collect();
-            let asked: Vec<u32> = server
-                .state
-                .lock()
-                .unwrap()
-                .calls
-                .iter()
-                .filter(|(method, _)| method == "blockchain.scripthash.get_history")
-                .map(|(_, hash)| index_of[hash])
-                .collect();
+            let (active, asked) = walk(used, stop_gap, None).await;
+            assert_eq!(active.as_ref(), used.last(), "{used:?}");
             assert_eq!(
                 asked,
                 (0..heard).collect::<Vec<_>>(),
@@ -925,14 +868,6 @@ mod tests {
     /// as a routine sync reads them. Only what was paid is active.
     #[tokio::test]
     async fn a_walk_goes_a_gap_past_the_last_revealed_address() {
-        use bdk_wallet::KeychainKind;
-        use bdk_wallet::bitcoin::constants::genesis_block;
-        use bdk_wallet::chain::{BlockId, CheckPoint};
-
-        use crate::testkit::{FakeElectrum, nowhere, script, scripthash, transaction};
-        fn walked(i: u32) -> String {
-            format!("0014{i:04x}{}", "cd".repeat(18))
-        }
         // The addresses used, the last one revealed, and the addresses
         // the server hears of, with a gap of 20.
         let cases: [(&[u32], u32, u32); 4] = [
@@ -942,66 +877,12 @@ mod tests {
             (&[5], 3, 26),
         ];
         for (used, revealed, heard) in cases {
-            let server = FakeElectrum::start().await;
-            for &index in used {
-                let parent = transaction(&[nowhere(1, index)], &[(&script(9), 2_000)]);
-                let payment = transaction(
-                    &[OutPoint::new(parent.compute_txid(), 0)],
-                    &[(&walked(index), 1_000)],
-                );
-                server.add_tx(&parent);
-                server.add_tx(&payment);
-                server.set_history(&walked(index), &[(payment.compute_txid(), 0)]);
-            }
-            let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
-            let spks = (0u32..).map(|i| (i, ScriptBuf::from_hex(&walked(i)).unwrap()));
-            let plan = crate::chain::Plan {
-                network: crate::network::Network::Signet,
-                tip: CheckPoint::new(BlockId {
-                    height: 0,
-                    hash: genesis,
-                }),
-                start_time: 0,
-                scripts: Vec::new(),
-                scans: vec![crate::chain::Scan {
-                    keychain: KeychainKind::External,
-                    spks: Box::new(spks),
-                    revealed: Some(revealed),
-                }],
-                stop_gap: 20,
-                reading: crate::chain::Reading::Complete,
-                held: crate::chain::Held::default(),
-                told: None,
-            };
-            let target = Target::new(format!("tcp://{}", server.address), None);
-            let synced = sync(
-                &target,
-                plan,
-                None,
-                Duration::from_secs(60),
-                &Spare::default(),
-            )
-            .await
-            .unwrap();
+            let (active, asked) = walk(used, 20, Some(revealed)).await;
             assert_eq!(
-                synced
-                    .update
-                    .last_active_indices
-                    .get(&KeychainKind::External),
+                active.as_ref(),
                 used.last(),
                 "{used:?}, revealed up to {revealed}"
             );
-            let index_of: std::collections::HashMap<String, u32> =
-                (0..1000).map(|i| (scripthash(&walked(i)), i)).collect();
-            let asked: Vec<u32> = server
-                .state
-                .lock()
-                .unwrap()
-                .calls
-                .iter()
-                .filter(|(method, _)| method == "blockchain.scripthash.get_history")
-                .map(|(_, hash)| index_of[hash])
-                .collect();
             assert_eq!(
                 asked,
                 (0..heard).collect::<Vec<_>>(),
@@ -1016,11 +897,7 @@ mod tests {
     /// twenty.
     #[tokio::test]
     async fn a_walk_reads_revealed_addresses_in_long_batches() {
-        use bdk_wallet::KeychainKind;
-        use bdk_wallet::bitcoin::constants::genesis_block;
-        use bdk_wallet::chain::{BlockId, CheckPoint};
-
-        use crate::testkit::FakeElectrum;
+        use crate::testkit::{FakeElectrum, walk_plan, walked_spks};
         let server = FakeElectrum::start().await;
         {
             let mut state = server.state.lock().unwrap();
@@ -1029,29 +906,7 @@ mod tests {
             // one script past them.
             state.hold_full = Some((50, 100));
         }
-        let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
-        let spks = (0u32..).map(|i| {
-            let script = format!("0014{i:04x}{}", "cd".repeat(18));
-            (i, ScriptBuf::from_hex(&script).unwrap())
-        });
-        let plan = crate::chain::Plan {
-            network: crate::network::Network::Signet,
-            tip: CheckPoint::new(BlockId {
-                height: 0,
-                hash: genesis,
-            }),
-            start_time: 0,
-            scripts: Vec::new(),
-            scans: vec![crate::chain::Scan {
-                keychain: KeychainKind::External,
-                spks: Box::new(spks),
-                revealed: Some(119),
-            }],
-            stop_gap: 20,
-            reading: crate::chain::Reading::Complete,
-            held: crate::chain::Held::default(),
-            told: None,
-        };
+        let plan = walk_plan(walked_spks(), Some(119), 20);
         let target = Target::new(format!("tcp://{}", server.address), None);
         sync(
             &target,
@@ -1081,13 +936,10 @@ mod tests {
     #[tokio::test]
     async fn a_walk_goes_no_further_than_what_was_paid() {
         use bdk_wallet::KeychainKind;
-        use bdk_wallet::bitcoin::constants::genesis_block;
-        use bdk_wallet::chain::{BlockId, CheckPoint};
 
-        use crate::testkit::{FakeElectrum, nowhere, script, scripthash, transaction};
-        fn walked(i: u32) -> String {
-            format!("0014{i:04x}{}", "cd".repeat(18))
-        }
+        use crate::testkit::{
+            FakeElectrum, nowhere, script, scripthash, transaction, walk_plan, walked, walked_spks,
+        };
         const GAP: u32 = 20;
         for paid_at in [None, Some(5u32)] {
             let server = FakeElectrum::start().await;
@@ -1107,26 +959,7 @@ mod tests {
                 }
                 server.set_history(&walked(index), &history);
             }
-            let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
-            let spks = (0u32..).map(|i| (i, ScriptBuf::from_hex(&walked(i)).unwrap()));
-            let plan = crate::chain::Plan {
-                network: crate::network::Network::Signet,
-                tip: CheckPoint::new(BlockId {
-                    height: 0,
-                    hash: genesis,
-                }),
-                start_time: 0,
-                scripts: Vec::new(),
-                scans: vec![crate::chain::Scan {
-                    keychain: KeychainKind::External,
-                    spks: Box::new(spks),
-                    revealed: None,
-                }],
-                stop_gap: GAP,
-                reading: crate::chain::Reading::Complete,
-                held: crate::chain::Held::default(),
-                told: None,
-            };
+            let plan = walk_plan(walked_spks(), None, GAP);
             let target = Target::new(format!("tcp://{}", server.address), None);
             let synced = sync(
                 &target,
@@ -1188,6 +1021,37 @@ mod tests {
         assert!(!out_of_budget(&json!({ "code": 2 })));
     }
 
+    /// The receive script of [`EXTERNAL`] at `index`, in hex.
+    fn receive_script(index: u32) -> String {
+        bdk_wallet::Wallet::create_single(EXTERNAL)
+            .network(bdk_wallet::bitcoin::Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap()
+            .peek_address(bdk_wallet::KeychainKind::External, index)
+            .script_pubkey()
+            .to_hex_string()
+    }
+
+    /// A manager on `server` that watches [`EXTERNAL`], never synced: the
+    /// directory it lives in, and the id of the wallet with it.
+    async fn cold_wallet(
+        server: &crate::testkit::FakeElectrum,
+    ) -> (tempfile::TempDir, crate::WalletManager, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            crate::WalletManager::open(dir.path(), crate::store::VaultKey::Raw([7; 32])).unwrap();
+        manager
+            .set_backend(Network::Signet, server.backend())
+            .await
+            .unwrap();
+        let input = crate::input::parse_input(EXTERNAL).unwrap();
+        let wallet = manager
+            .add_wallet("Cold", &input, Network::Signet)
+            .await
+            .unwrap();
+        (dir, manager, wallet.id)
+    }
+
     /// A sync whose server turns transactions down for want of memory,
     /// the electrs of Blockstream under load, waits and asks for them
     /// again on its connection, and reads the wallet there: before, the
@@ -1196,15 +1060,8 @@ mod tests {
     #[tokio::test]
     async fn a_sync_turned_down_for_memory_asks_again_and_reads_the_wallet() {
         use crate::testkit::{FakeElectrum, nowhere, transaction};
-        const WALLET: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
         let server = FakeElectrum::start().await;
-        let receive = bdk_wallet::Wallet::create_single(WALLET.to_owned())
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap()
-            .peek_address(bdk_wallet::KeychainKind::External, 0)
-            .script_pubkey()
-            .to_hex_string();
+        let receive = receive_script(0);
         let parent = transaction(&[nowhere(1, 0)], &[(&crate::testkit::script(9), 11_000)]);
         let payment = transaction(
             &[OutPoint::new(parent.compute_txid(), 0)],
@@ -1220,23 +1077,9 @@ mod tests {
             .busy
             .insert("blockchain.transaction.get", 1);
 
-        let dir = tempfile::tempdir().unwrap();
-        let manager =
-            crate::WalletManager::open(dir.path(), crate::store::VaultKey::Raw([7; 32])).unwrap();
-        manager
-            .set_backend(crate::network::Network::Signet, server.backend())
-            .await
-            .unwrap();
-        let wallet = manager
-            .add_wallet(
-                "Cold",
-                &crate::input::parse_input(WALLET).unwrap(),
-                crate::network::Network::Signet,
-            )
-            .await
-            .unwrap();
+        let (_dir, manager, wallet) = cold_wallet(&server).await;
         let started = Instant::now();
-        let report = manager.sync_wallet(&wallet.id).await.unwrap();
+        let report = manager.sync_wallet(&wallet).await.unwrap();
         assert!(started.elapsed() >= BUSY_WAIT);
         assert_eq!(report.balance.confirmed, 10_000);
         let asked = server.state.lock().unwrap().asked.clone();
@@ -1253,22 +1096,7 @@ mod tests {
     async fn stalled_on(method: &'static str) -> (crate::testkit::FakeElectrum, Target, Plan) {
         let server = crate::testkit::FakeElectrum::start().await;
         server.state.lock().unwrap().stall = Some(method);
-        let genesis =
-            bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Signet);
-        let plan = Plan {
-            network: Network::Signet,
-            tip: bdk_wallet::chain::CheckPoint::new(bdk_wallet::chain::BlockId {
-                height: 0,
-                hash: genesis.block_hash(),
-            }),
-            start_time: 0,
-            scripts: Vec::new(),
-            scans: Vec::new(),
-            stop_gap: 20,
-            reading: crate::chain::Reading::Complete,
-            held: crate::chain::Held::default(),
-            told: None,
-        };
+        let plan = crate::testkit::empty_plan();
         let target = Target::new(format!("tcp://{}", server.address), None);
         (server, target, plan)
     }
@@ -1287,18 +1115,6 @@ mod tests {
         server.state.lock().unwrap().stall = None;
         spare.borrow(Network::Signet, &target, None).await.unwrap();
         assert_eq!(server.state.lock().unwrap().connections.len(), 2);
-    }
-
-    /// Waits for `seen`, for ten seconds at most: a machine busy with the
-    /// rest of the suite may be slow to get there.
-    async fn until(what: &str, seen: impl Fn() -> bool) {
-        for _ in 0..1_000 {
-            if seen() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("never saw {what}");
     }
 
     /// A sync is held to its deadline however the server stalls, and the
@@ -1349,15 +1165,8 @@ mod tests {
     #[tokio::test]
     async fn a_sync_given_up_on_midway_writes_nothing() {
         use crate::testkit::{FakeElectrum, nowhere, script, transaction};
-        const WALLET: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
         let server = FakeElectrum::start().await;
-        let receive = bdk_wallet::Wallet::create_single(WALLET.to_owned())
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap()
-            .peek_address(bdk_wallet::KeychainKind::External, 0)
-            .script_pubkey()
-            .to_hex_string();
+        let receive = receive_script(0);
         let parent = transaction(&[nowhere(1, 0)], &[(&script(9), 11_000)]);
         let coin = OutPoint::new(parent.compute_txid(), 0);
         let payment = transaction(&[coin], &[(&receive, 10_000)]);
@@ -1365,18 +1174,7 @@ mod tests {
         server.add_tx(&payment);
         server.set_history(&receive, &[(payment.compute_txid(), 90)]);
 
-        let dir = tempfile::tempdir().unwrap();
-        let manager =
-            crate::WalletManager::open(dir.path(), crate::store::VaultKey::Raw([7; 32])).unwrap();
-        manager
-            .set_backend(Network::Signet, server.backend())
-            .await
-            .unwrap();
-        let input = crate::input::parse_input(WALLET).unwrap();
-        let wallet = manager
-            .add_wallet("Cold", &input, Network::Signet)
-            .await
-            .unwrap();
+        let (dir, manager, wallet) = cold_wallet(&server).await;
         let on_disk = || {
             let files = std::fs::read_dir(dir.path()).unwrap();
             let files = files.map(|file| file.unwrap().path());
@@ -1397,7 +1195,7 @@ mod tests {
             server.state.lock().unwrap().stall = Some(method);
             let closed = server.closed();
             tokio::select! {
-                synced = manager.sync_wallet(&wallet.id) => panic!("{synced:?}"),
+                synced = manager.sync_wallet(&wallet) => panic!("{synced:?}"),
                 () = until(method, || asked(method)) => {}
             }
             until("the connection closed", || server.closed() == closed + 1).await;
@@ -1408,7 +1206,7 @@ mod tests {
         }
 
         server.state.lock().unwrap().stall = None;
-        let report = manager.sync_wallet(&wallet.id).await.unwrap();
+        let report = manager.sync_wallet(&wallet).await.unwrap();
         assert_eq!(report.balance.confirmed, 10_000);
     }
 
@@ -1420,17 +1218,9 @@ mod tests {
     #[tokio::test]
     async fn a_sync_asks_for_what_the_wallet_lacks_and_no_more() {
         use crate::testkit::{FakeElectrum, nowhere, script, transaction};
-        const WALLET: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
         let server = FakeElectrum::start().await;
-        let addresses = bdk_wallet::Wallet::create_single(WALLET.to_owned())
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
         for (index, height) in [(0, 60), (2, 99), (3, 0)] {
-            let receive = addresses
-                .peek_address(bdk_wallet::KeychainKind::External, index)
-                .script_pubkey()
-                .to_hex_string();
+            let receive = receive_script(index);
             let parent = transaction(&[nowhere(1, index)], &[(&script(9), 11_000)]);
             let coin = OutPoint::new(parent.compute_txid(), 0);
             let payment = transaction(&[coin], &[(&receive, 10_000)]);
@@ -1438,21 +1228,10 @@ mod tests {
             server.add_tx(&payment);
             server.set_history(&receive, &[(payment.compute_txid(), height)]);
         }
-        let dir = tempfile::tempdir().unwrap();
-        let manager =
-            crate::WalletManager::open(dir.path(), crate::store::VaultKey::Raw([7; 32])).unwrap();
-        manager
-            .set_backend(crate::network::Network::Signet, server.backend())
-            .await
-            .unwrap();
-        let input = crate::input::parse_input(WALLET).unwrap();
-        let wallet = manager
-            .add_wallet("Cold", &input, crate::network::Network::Signet)
-            .await
-            .unwrap();
+        let (_dir, manager, wallet) = cold_wallet(&server).await;
         let mut heard = Vec::new();
         for _ in 0..2 {
-            manager.sync_wallet(&wallet.id).await.unwrap();
+            manager.sync_wallet(&wallet).await.unwrap();
             let asked = std::mem::take(&mut server.state.lock().unwrap().asked);
             let mut runs: Vec<(String, usize)> = Vec::new();
             for method in asked {
