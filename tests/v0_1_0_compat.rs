@@ -242,7 +242,9 @@ async fn assert_v0_1_0_vault(manager: &WalletManager) {
             explorer_ack: true,
         }
     );
-    assert!(!manager.update_status("0.1.0").await.automatic);
+    let updates = manager.update_status("0.1.0").await;
+    assert!(!updates.automatic);
+    assert!(!updates.candidates, "no candidate for who never asked");
 }
 
 #[tokio::test]
@@ -392,6 +394,7 @@ async fn assert_full_backup_restores(source: &str) {
     assert_eq!(settings.backends, v0_1_0_backends());
     assert_eq!(settings.gap_limit, 35);
     assert_eq!(settings.electrum_certs, v0_1_0_certs());
+    assert!(!manager.update_status("0.1.0").await.candidates);
 
     // A 0.1.0 backup says nothing of the addresses handed out: a restored
     // wallet starts from its first address, which nobody was given here.

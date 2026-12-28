@@ -1972,7 +1972,10 @@ mod tests {
         assert_eq!(status.announce, None);
         assert_eq!(payload.wallets.len(), 1);
 
-        payload.updates.answered("v0.2.0");
+        payload.updates.answered(&crate::updates::Answer {
+            tag: "v0.2.0".to_owned(),
+            candidate: None,
+        });
         vault.save(&payload).unwrap();
         drop(vault);
         let (vault, reloaded) = Vault::open_or_create(&path, key()).unwrap();

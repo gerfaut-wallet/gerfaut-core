@@ -2821,8 +2821,10 @@ fn settings() -> Vec<Fixture> {
     .with_retired_servers();
     let status = UpdateStatus {
         automatic: true,
+        candidates: false,
         announce: None,
         available: None,
+        is_candidate: false,
         tor_unavailable: false,
     };
 
@@ -2922,6 +2924,16 @@ fn settings() -> Vec<Fixture> {
                     "closed",
                     UpdateStatus {
                         available: Some("0.2.0".to_owned()),
+                        ..status.clone()
+                    },
+                ),
+                (
+                    "candidate",
+                    UpdateStatus {
+                        candidates: true,
+                        announce: Some("0.2.0-rc.1".to_owned()),
+                        available: Some("0.2.0-rc.1".to_owned()),
+                        is_candidate: true,
                         ..status.clone()
                     },
                 ),

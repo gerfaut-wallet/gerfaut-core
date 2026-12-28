@@ -131,8 +131,8 @@ impl WalletManager {
             // The first alone is kept: another route stamps it again.
             let _ = before.set(held);
         }
-        if let Ok(tag) = updates::latest_tag(site, feed, proxy.as_deref()).await {
-            self.note_update(|record| record.answered(&tag)).await;
+        if let Ok(answer) = updates::ask_site(site, feed, proxy.as_deref()).await {
+            self.note_update(|record| record.answered(&answer)).await;
         }
     }
 
@@ -144,8 +144,10 @@ impl WalletManager {
     /// that goes wrong is "could not check".
     ///
     /// The answer is on screen as soon as it comes, so the notice has
-    /// nothing left to say about the release it names: that release
-    /// counts as closed. The daily check keeps its own schedule.
+    /// nothing left to say about the version it offers: that version
+    /// counts as closed. A candidate the answer names while candidates
+    /// are off was not on screen, and does not. The daily check keeps its
+    /// own schedule.
     pub async fn check_update(
         &self,
         feed: ReleaseFeed,
@@ -164,7 +166,7 @@ impl WalletManager {
         let asked = self
             .on_current_side_route(|| async move {
                 let proxy = self.beside_syncs_proxy(TorUse::UpdateCheck).await?;
-                Ok::<_, CoreError>(updates::latest_tag(site, feed, proxy.as_deref()).await)
+                Ok::<_, CoreError>(updates::ask_site(site, feed, proxy.as_deref()).await)
             })
             .await;
         let answer = match asked {
@@ -177,10 +179,10 @@ impl WalletManager {
         };
         self.note_update(|record| {
             record.tor_unavailable = false;
-            if let Ok(tag) = &answer {
-                record.answered(tag);
-                if let Some(latest) = record.latest.as_deref().and_then(Version::parse) {
-                    record.dismiss(&latest);
+            if let Ok(answer) = &answer {
+                record.answered(answer);
+                if let Some(offer) = record.offer() {
+                    record.dismiss(&offer);
                 }
             }
         })
@@ -208,6 +210,16 @@ impl WalletManager {
     pub async fn set_update_automatic(&self, automatic: bool) -> CoreResult<()> {
         self.state.lock().await.commit(|payload| {
             payload.updates.automatic = automatic;
+            Ok(())
+        })
+    }
+
+    /// Offers release candidates too, or releases alone. Sends nothing:
+    /// what the last check found is offered or taken back at once, and
+    /// the next check asks what it would have asked anyway.
+    pub async fn set_update_candidates(&self, candidates: bool) -> CoreResult<()> {
+        self.state.lock().await.commit(|payload| {
+            payload.updates.candidates = candidates;
             Ok(())
         })
     }

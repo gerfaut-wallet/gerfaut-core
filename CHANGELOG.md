@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `TxWarning` carries `masked_message`, the same caution written without its amounts, for an application that hides them. It is empty when `message` tells none.
 - `ErrorCode` has two more codes for a broadcast that failed. `broadcast_unanswered` is a transaction handed to a server that gave no verdict on it: it may be on the network, and sending the same one again does no harm. `broadcast_unsent` is one that no server has. Both used to come under `broadcast`, which now only means that a node refused the transaction.
 - `TxWarningKind` has one more value, `burned_output`: an OP_RETURN output that carries an amount, which nobody can ever spend again. Its tone is `alert`, and it does not block the send. A build that does not know it still shows the message.
+- Release candidates, off by default. `set_update_candidates` offers them beside the releases, and `UpdateStatus` carries `candidates`, the setting, and `is_candidate`, set when the version in `available` is one. The site names the candidate being tested in the file every install already reads, under `candidate_tag_name`, so the request is the same whatever the setting says. Only `X.Y.Z-rc.N` counts as a candidate. Closing the notice of one closes no release for whoever turns them off afterwards, and whoever runs one hears of its release with the setting off.
 
 ### Changed
 

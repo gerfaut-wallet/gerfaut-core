@@ -325,7 +325,7 @@ async fn a_silent_site_ends_at_the_budget() {
     let releases = Releases::start("v0.2.0").await;
     releases.serve(Answer::Stall);
     let started = std::time::Instant::now();
-    let answer = crate::updates::latest_tag_within(
+    let answer = crate::updates::ask_within(
         &releases.site,
         FEED,
         None,
@@ -720,4 +720,75 @@ async fn with_an_onion_backend_the_check_goes_through_tor() {
         "the name went to the proxy, and nowhere else"
     );
     assert_eq!(releases.visits(), 1);
+}
+
+/// The setting changes what is offered, and nothing the site can see:
+/// turning it on or off sends nothing, and the requests of both are the
+/// same, byte for byte.
+#[tokio::test]
+async fn the_site_cannot_tell_who_wants_candidates() {
+    let releases = Releases::start("v0.1.1").await;
+    releases.serve(Answer::Body(
+        r#"{"tag_name":"v0.1.1","candidate_tag_name":"v0.2.0-rc.1"}"#.to_owned(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let manager = opened_yesterday(dir.path(), &releases).await;
+
+    let off = releases.session(&manager, "0.1.1", NOW).await;
+    assert!(!off.candidates);
+    assert_eq!(off.available, None);
+    manager.set_update_candidates(true).await.unwrap();
+    let on = manager.update_status("0.1.1").await;
+    assert_eq!(releases.visits(), 1, "the setting asks nothing");
+    assert_eq!(on.announce.as_deref(), Some("0.2.0-rc.1"));
+    assert!(on.candidates && on.is_candidate);
+
+    // On, the day still holds, and the next check is the same request.
+    releases.session(&manager, "0.1.1", NOW + 3600).await;
+    assert_eq!(releases.visits(), 1);
+    releases.session(&manager, "0.1.1", NOW + DAY).await;
+    let heads = releases.heads();
+    assert_eq!(heads.len(), 2);
+    assert_eq!(heads[0], heads[1]);
+}
+
+/// The button closes the version it put on screen. With candidates off,
+/// the one it named beside the release was not: turned on, it shows.
+#[tokio::test]
+async fn the_button_closes_only_what_it_showed() {
+    let releases = Releases::start("v0.1.2").await;
+    releases.serve(Answer::Body(
+        r#"{"tag_name":"v0.1.2","candidate_tag_name":"v0.2.0-rc.1"}"#.to_owned(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let manager = open(dir.path()).await;
+
+    let status = releases.button(&manager, "0.1.1").await.unwrap();
+    assert_eq!(status.available.as_deref(), Some("0.1.2"));
+    assert_eq!(status.announce, None);
+    manager.set_update_candidates(true).await.unwrap();
+    let status = manager.update_status("0.1.1").await;
+    assert_eq!(status.announce.as_deref(), Some("0.2.0-rc.1"));
+
+    let status = releases.button(&manager, "0.1.1").await.unwrap();
+    assert_eq!(status.available.as_deref(), Some("0.2.0-rc.1"));
+    assert_eq!(status.announce, None);
+}
+
+/// The setting and what was found with it outlive the app.
+#[tokio::test]
+async fn the_setting_outlives_the_app() {
+    let releases = Releases::start("v0.1.1").await;
+    releases.serve(Answer::Body(
+        r#"{"tag_name":"v0.1.1","candidate_tag_name":"v0.2.0-rc.1"}"#.to_owned(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let manager = opened_yesterday(dir.path(), &releases).await;
+    manager.set_update_candidates(true).await.unwrap();
+    let status = releases.session(&manager, "0.1.1", NOW).await;
+    assert_eq!(status.announce.as_deref(), Some("0.2.0-rc.1"));
+    drop(manager);
+
+    let manager = open(dir.path()).await;
+    assert_eq!(manager.update_status("0.1.1").await, status);
 }

@@ -64,7 +64,9 @@ async fn assert_v0_1_1_vault(manager: &WalletManager) {
     assert!(holds(&answered("wallets.json"), &wallets), "{wallets:#}");
     let settings = serde_json::to_value(manager.settings().await).unwrap();
     assert!(holds(&answered("settings.json"), &settings), "{settings:#}");
-    assert!(!manager.update_status("0.1.1").await.automatic);
+    let updates = manager.update_status("0.1.1").await;
+    assert!(!updates.automatic);
+    assert!(!updates.candidates, "no candidate for who never asked");
 }
 
 /// The last receive address handed out by each descriptor wallet.
@@ -196,6 +198,7 @@ async fn a_0_1_1_backup_restores_whole() {
             as_0_1_1_left_them()
         );
 
+        assert!(!manager.update_status("0.1.1").await.candidates);
         let settings = serde_json::to_value(manager.settings().await).unwrap();
         for carried in ["backends", "electrum_certs", "gap_limit"] {
             assert_eq!(
