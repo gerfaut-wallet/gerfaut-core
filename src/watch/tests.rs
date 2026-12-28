@@ -13,8 +13,8 @@ use super::*;
 use crate::chain::electrum::status::history_status;
 use crate::chain::tor::{TorMode, TorSettings};
 use crate::testkit::{
-    ADDRESS, ADDRESS_SCRIPT, FakeElectrum, FakeMempool, esplora_payment, script, scripthash,
-    status_of,
+    ADDRESS_SCRIPT, FakeElectrum, FakeMempool, asked, automatic, esplora_payment, script,
+    scripthash, status_of, watching,
 };
 use bdk_wallet::bitcoin::hashes::Hash;
 
@@ -170,6 +170,39 @@ async fn reported(events: &mut WatchEvents, ids: &[&str], reason: ChangeReason) 
     assert_eq!(seen, expected);
 }
 
+/// The scripts reported, whatever the wallet and the reason, until there
+/// are `count` of them.
+async fn reported_scripts(events: &mut WatchEvents, count: usize) -> BTreeSet<String> {
+    let mut reported = BTreeSet::new();
+    while reported.len() < count {
+        match next_event(events).await {
+            WatchEvent::WalletChanged { scripts, .. } => reported.extend(scripts),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    reported
+}
+
+/// The same, each reported of the wallet `a` as the watch starts.
+async fn left_to_the_syncs(events: &mut WatchEvents, count: usize) -> BTreeSet<String> {
+    let mut reported = BTreeSet::new();
+    while reported.len() < count {
+        match next_event(events).await {
+            WatchEvent::WalletChanged {
+                wallet_id,
+                reason,
+                scripts,
+                ..
+            } => {
+                assert_eq!((wallet_id.as_str(), reason), ("a", ChangeReason::Started));
+                reported.extend(scripts);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    reported
+}
+
 #[tokio::test]
 async fn electrum_pushes_a_change_once_per_burst() {
     let server = FakeElectrum::start().await;
@@ -252,13 +285,7 @@ async fn electrum_pushes_a_change_once_per_burst() {
     no_event(&mut events, Duration::from_millis(300)).await;
 
     // A block.
-    server.push(
-        json!({
-            "jsonrpc": "2.0", "method": "blockchain.headers.subscribe",
-            "params": [{ "height": 101, "hex": crate::testkit::header_at(101) }],
-        })
-        .to_string(),
-    );
+    block(&server, 101);
     assert_eq!(
         next_event(&mut events).await,
         WatchEvent::NewBlock { height: 101 }
@@ -342,13 +369,6 @@ async fn electrum_reconnects_and_reports_what_moved_meanwhile() {
     server.set_status(&script(2), "ff");
     no_event(&mut events, Duration::from_millis(300)).await;
     assert_eq!(server.subscriptions().len(), 2, "no reconnection for that");
-}
-
-/// How many requests of a method the server has had, over every
-/// connection.
-fn asked(server: &FakeElectrum, method: &str) -> usize {
-    let state = server.state.lock().unwrap();
-    state.asked.iter().filter(|asked| *asked == method).count()
 }
 
 /// Drops the connection and waits for the next one to have asked for
@@ -455,25 +475,6 @@ async fn electrum_fills_what_a_padding_server_holds_back() {
 /// watch kept waiting on.
 #[tokio::test]
 async fn electrum_keeps_a_wider_window_on_the_users_node() {
-    // A script of each of `n` distinct values, past the 256 of `script`.
-    let wide = |n: usize| -> WatchedWallet {
-        WatchedWallet {
-            wallet_id: "a".to_owned(),
-            scripts: (0..n)
-                .map(|i| WatchedScript {
-                    script: format!("0014{i:04x}{}", "ab".repeat(18)),
-                    lookahead: false,
-                    status: None,
-                    counts: None,
-                    history: Vec::new(),
-                })
-                .collect(),
-            has_pending: false,
-            pinned: false,
-            holds_coins: false,
-            unlisted: 0,
-        }
-    };
     let own = 2 * electrum::OWN_NODE_WINDOW + 50;
     for (own_node, software, window, scripts) in [
         (
@@ -499,7 +500,7 @@ async fn electrum_keeps_a_wider_window_on_the_users_node() {
         };
         let (watch, _events) = LiveWatch::start_with(
             config(BackendConfig::CustomElectrum { url, own_node }),
-            vec![wide(scripts)],
+            vec![numbered("a", 0, scripts as u32)],
             Some(Timings {
                 keepalive: Duration::from_secs(60),
                 pong: Duration::from_secs(10),
@@ -590,21 +591,7 @@ async fn electrum_keeps_to_what_a_server_takes() {
             vec![wallet("a", &all, &[], false)],
             Some(timings()),
         );
-        let mut reported = BTreeSet::new();
-        while reported.len() < 7 {
-            match next_event(&mut events).await {
-                WatchEvent::WalletChanged {
-                    wallet_id,
-                    reason,
-                    scripts,
-                    ..
-                } => {
-                    assert_eq!((wallet_id.as_str(), reason), ("a", ChangeReason::Started));
-                    reported.extend(scripts);
-                }
-                other => panic!("unexpected {other:?}"),
-            }
-        }
+        let reported = left_to_the_syncs(&mut events, 7).await;
         let past: BTreeSet<String> = (4..=10).map(script).collect();
         assert_eq!(reported, past, "{words}");
         let status = watch.status();
@@ -774,13 +761,7 @@ async fn a_learned_limit_is_asked_again_once_it_ran_out() {
             ..timings()
         }),
     );
-    let mut reported = BTreeSet::new();
-    while reported.len() < 7 {
-        match next_event(&mut events).await {
-            WatchEvent::WalletChanged { scripts, .. } => reported.extend(scripts),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
+    let reported = reported_scripts(&mut events, 7).await;
     let past: BTreeSet<String> = (4..=10).map(script).collect();
     assert_eq!(reported, past);
     // Read from the first connection: the second may already be open.
@@ -828,13 +809,7 @@ async fn a_retry_lost_before_a_refusal_reports_nothing_again() {
             ..timings()
         }),
     );
-    let mut reported = BTreeSet::new();
-    while reported.len() < 7 {
-        match next_event(&mut events).await {
-            WatchEvent::WalletChanged { scripts, .. } => reported.extend(scripts),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
+    reported_scripts(&mut events, 7).await;
     // The retry hears nothing back, and is given up on.
     server.state.lock().unwrap().stall = Some(SUBSCRIBE);
     within("the retry asks", WAIT, || {
@@ -875,13 +850,7 @@ async fn a_server_that_took_none_is_asked_again_sooner() {
             ..timings()
         }),
     );
-    let mut reported = BTreeSet::new();
-    while reported.len() < all.len() {
-        match next_event(&mut events).await {
-            WatchEvent::WalletChanged { scripts, .. } => reported.extend(scripts),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
+    reported_scripts(&mut events, all.len()).await;
     let status = until(&watch, "refused", |s| {
         s.pushed_scripts == 0 && s.detail.is_some()
     })
@@ -1010,15 +979,9 @@ async fn the_users_node_refusing_for_cost_is_tried_again_soon() {
                 state.cost_cut = Some(3);
             }
         }
-        let BackendConfig::CustomElectrum { url, .. } = server.backend() else {
-            unreachable!()
-        };
         let all: Vec<u8> = (1..=10).collect();
         let (_watch, _events) = LiveWatch::start_with(
-            config(BackendConfig::CustomElectrum {
-                url,
-                own_node: true,
-            }),
+            config(own_node(&server)),
             vec![wallet("a", &all, &[], false)],
             Some(left_alone_for_good()),
         );
@@ -1053,21 +1016,7 @@ async fn a_server_that_cuts_the_watch_for_its_cost_is_asked_less() {
     );
     let status = until(&watch, "cut", |s| s.state == WatchState::Reconnecting).await;
     assert_eq!(status.detail.as_deref(), Some("excessive resource usage"));
-    let mut reported = BTreeSet::new();
-    while reported.len() < 7 {
-        match next_event(&mut events).await {
-            WatchEvent::WalletChanged {
-                wallet_id,
-                reason,
-                scripts,
-                ..
-            } => {
-                assert_eq!((wallet_id.as_str(), reason), ("a", ChangeReason::Started));
-                reported.extend(scripts);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
+    let reported = left_to_the_syncs(&mut events, 7).await;
     let past: BTreeSet<String> = (4..=10).map(script).collect();
     assert_eq!(reported, past);
     within("connected again", WAIT, || {
@@ -1130,13 +1079,7 @@ async fn a_block_syncs_a_waiting_wallet_the_watch_does_not_hear_whole() {
             other => panic!("unexpected {other:?}"),
         }
     }
-    server.push(
-        json!({
-            "jsonrpc": "2.0", "method": "blockchain.headers.subscribe",
-            "params": [{ "height": 101, "hex": crate::testkit::header_at(101) }],
-        })
-        .to_string(),
-    );
+    block(&server, 101);
     assert_eq!(
         next_event(&mut events).await,
         WatchEvent::NewBlock { height: 101 }
@@ -1201,11 +1144,10 @@ async fn electrum_unsubscribes_where_the_server_can() {
     );
     until(&watch, "subscribed", |s| s.pushed_scripts == 2).await;
     watch.set_wallets(vec![wallet("a", &[1], &[], false)]);
-    let started = std::time::Instant::now();
-    while server.state.lock().unwrap().unsubscribed.is_empty() {
-        assert!(started.elapsed() < WAIT, "never unsubscribed");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    within("unsubscribed", WAIT, || {
+        !server.state.lock().unwrap().unsubscribed.is_empty()
+    })
+    .await;
     assert_eq!(
         server.state.lock().unwrap().unsubscribed,
         vec![scripthash(&script(2))]
@@ -1278,11 +1220,7 @@ async fn a_lost_session_keeps_its_server_until_it_cannot_be_reached() {
     assert_eq!(watch.serving(), None);
     assert_eq!(watch.held(), Some(serving));
     // The server does not answer the next session either.
-    let started = std::time::Instant::now();
-    while watch.held().is_some() {
-        assert!(started.elapsed() < WAIT, "still counted on");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    within("dropped", WAIT, || watch.held().is_none()).await;
 }
 
 /// A server of another network is refused before it hears of a script,
@@ -1348,19 +1286,6 @@ fn block(server: &FakeElectrum, height: u32) {
         })
         .to_string(),
     );
-}
-
-/// The automatic backend of the tests: `electrum` in the catalogue, run
-/// by the operator of the one Esplora server of the rotation, all of
-/// them local.
-fn automatic(rotation: &FakeMempool, electrum: &[&FakeElectrum]) -> crate::chain::public::StandIn {
-    crate::chain::public::stand_in(
-        &[format!("http://{}/api", rotation.address)],
-        &electrum
-            .iter()
-            .map(|server| format!("tcp://{}", server.address))
-            .collect::<Vec<_>>(),
-    )
 }
 
 fn electrum_endpoint(server: &FakeElectrum) -> Endpoint {
@@ -1734,12 +1659,7 @@ async fn a_server_that_does_not_say_its_tip_is_compared_on_the_last_one() {
         watch.serving().map(|(_, at)| at) == Some(electrum_endpoint(&other))
     })
     .await;
-    let asked = stuck.state.lock().unwrap().asked.clone();
-    let tips = asked
-        .iter()
-        .filter(|method| *method == "blockchain.headers.subscribe")
-        .count();
-    assert_eq!(tips, 2, "{asked:?}");
+    assert_eq!(asked(&stuck, "blockchain.headers.subscribe"), 2);
 }
 
 /// A server that announces a tip below its last one is compared at
@@ -1793,16 +1713,8 @@ async fn wake_ups_do_not_put_the_look_off() {
     .await;
     // Nothing more from the server: each wake-up finds it idle.
     quiet.state.lock().unwrap().silent = true;
-    let asked_tips = || {
-        let state = quiet.state.lock().unwrap();
-        state
-            .asked
-            .iter()
-            .filter(|method| *method == "blockchain.headers.subscribe")
-            .count()
-    };
     let started = std::time::Instant::now();
-    while asked_tips() < 2 {
+    while asked(&quiet, "blockchain.headers.subscribe") < 2 {
         assert!(started.elapsed() < WAIT, "the look never came");
         tokio::time::sleep(Duration::from_millis(100)).await;
         watch.tick();
@@ -1935,23 +1847,12 @@ async fn a_mempool_websocket_pushes_what_it_tracks_and_polls_the_rest() {
     );
 
     // The scripts the server does not push are polled, and only those.
-    let started = std::time::Instant::now();
-    while !server
-        .state
-        .lock()
-        .unwrap()
-        .looked_up
-        .contains(&FakeMempool::rest_key(&script(3)))
-    {
-        assert!(started.elapsed() < WAIT, "never polled");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    server
-        .state
-        .lock()
-        .unwrap()
-        .counts
-        .insert(FakeMempool::rest_key(&script(3)), 1);
+    let third = FakeMempool::rest_key(&script(3));
+    within("polled", WAIT, || {
+        server.state.lock().unwrap().looked_up.contains(&third)
+    })
+    .await;
+    server.state.lock().unwrap().counts.insert(third, 1);
     assert_eq!(
         next_event(&mut events).await,
         moved("a", ChangeReason::Activity, false, &[3])
@@ -1965,15 +1866,7 @@ async fn a_mempool_websocket_pushes_what_it_tracks_and_polls_the_rest() {
     for socket in &server.state.lock().unwrap().sockets {
         let _ = socket.send(None);
     }
-    let mut reported = vec![next_event(&mut events).await, next_event(&mut events).await];
-    reported.sort_by_key(|event| format!("{event:?}"));
-    assert_eq!(
-        reported,
-        vec![
-            changed("a", ChangeReason::Reconnected, false),
-            changed("b", ChangeReason::Reconnected, false),
-        ]
-    );
+    reported(&mut events, &["a", "b"], ChangeReason::Reconnected).await;
     until(&watch, "tracking again", |s| {
         s.state == WatchState::Connected && s.pushed_scripts == 2
     })
@@ -2207,11 +2100,7 @@ async fn a_new_configuration_moves_the_watch() {
         config(second.backend()),
         vec![wallet("a", &[1], &[], false)],
     );
-    let started = std::time::Instant::now();
-    while second.subscriptions().is_empty() {
-        assert!(started.elapsed() < WAIT, "never moved");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    within("moved", WAIT, || !second.subscriptions().is_empty()).await;
     until(&watch, "subscribed again", |s| s.pushed_scripts == 1).await;
     // Another server, which lists something the wallet does not hold.
     assert_eq!(
@@ -2381,22 +2270,7 @@ fn the_automatic_backend_through_tor_watches_onions_only() {
 #[test]
 fn wallets_the_whole_list_cut_short_are_caught_up_whole() {
     let mut wallets: Vec<WatchedWallet> = (0..15u32)
-        .map(|w| WatchedWallet {
-            wallet_id: format!("w{w}"),
-            scripts: (0..150u32)
-                .map(|n| WatchedScript {
-                    script: format!("0014{:040x}", w * 1_000 + n),
-                    lookahead: false,
-                    status: None,
-                    counts: None,
-                    history: Vec::new(),
-                })
-                .collect(),
-            has_pending: false,
-            pinned: false,
-            holds_coins: false,
-            unlisted: 0,
-        })
+        .map(|w| numbered(&format!("w{w}"), w * 1_000, 150))
         .collect();
     wallets.insert(0, wallet("small", &[1, 2, 3], &[], false));
     let watched = Watched::new(wallets, WatchLimits::DEFAULT);
@@ -2435,7 +2309,7 @@ fn a_list_is_cut_to_what_can_be_watched() {
 }
 
 /// A wallet of `count` distinct scripts, numbered from `first`.
-fn numbered(id: &str, first: u32, count: u32) -> WatchedWallet {
+pub(super) fn numbered(id: &str, first: u32, count: u32) -> WatchedWallet {
     WatchedWallet {
         wallet_id: id.to_owned(),
         scripts: (first..first + count)
@@ -2944,14 +2818,7 @@ async fn the_status_says_how_much_of_each_wallet_is_live() {
         })
     );
 
-    let BackendConfig::CustomElectrum { url, .. } = server.backend() else {
-        unreachable!("the fake server is an Electrum one");
-    };
-    let own = BackendConfig::CustomElectrum {
-        url,
-        own_node: true,
-    };
-    watch.reconfigure(config(own), wallets());
+    watch.reconfigure(config(own_node(&server)), wallets());
     let status = until(&watch, "subscribed whole", |s| s.pushed_scripts == 253).await;
     assert_eq!((status.left_out_wallets, status.left_out_scripts), (0, 0));
     assert_eq!(status.left_out, None);
@@ -3253,14 +3120,10 @@ async fn the_next_polling_session_keeps_the_pace() {
         }),
     );
     let rounds = 4;
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while server.state.lock().unwrap().tips_asked.len() < rounds {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no {rounds} rounds within {WAIT:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    within("polled four rounds", WAIT, || {
+        server.state.lock().unwrap().tips_asked.len() >= rounds
+    })
+    .await;
     watch.stop();
     let asked = server.state.lock().unwrap().tips_asked.clone();
     for (round, pair) in asked.windows(2).enumerate() {
@@ -3343,22 +3206,11 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
 
     let server = FakeMempool::start(false, 0).await;
     let dir = tempfile::tempdir().unwrap();
-    let key = crate::store::VaultKey::Raw([7; 32]);
-    let manager = crate::WalletManager::open(dir.path(), key).unwrap();
-    manager.set_active_network(Network::Signet).await.unwrap();
-    manager
-        .set_backend(Network::Signet, server.backend())
-        .await
-        .unwrap();
-    let parsed = crate::input::parse_input(ADDRESS).unwrap();
-    let wallet = manager
-        .add_wallet("Watched", &parsed, Network::Signet)
-        .await
-        .unwrap();
+    let (manager, wallet) = watching(dir.path(), server.backend()).await;
     assert_eq!(
         manager.watch_list(Network::Signet).await,
         vec![WatchedWallet {
-            wallet_id: wallet.id.clone(),
+            wallet_id: wallet.clone(),
             scripts: vec![WatchedScript {
                 script: ADDRESS_SCRIPT.to_owned(),
                 lookahead: false,
@@ -3374,7 +3226,7 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
             unlisted: 0,
         }]
     );
-    manager.sync_wallet(&wallet.id).await.unwrap();
+    manager.sync_wallet(&wallet).await.unwrap();
 
     let mut events = manager.live_start_with(Some(timings())).await.unwrap();
     let rest_key = FakeMempool::rest_key(ADDRESS_SCRIPT);
@@ -3402,7 +3254,7 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
     }
     let announced = |stage| {
         LiveEvent::Transaction(LiveTx {
-            wallet_id: wallet.id.clone(),
+            wallet_id: wallet.clone(),
             txid: crate::testkit::esplora_txid(0x11),
             net_sats: 50_000,
             stage,
@@ -3436,7 +3288,7 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
     // Anyone else reading the same news is told it was said already,
     // in this process and after a restart.
     let said = crate::wallet::snapshot::SyncReport {
-        wallet_id: wallet.id.clone(),
+        wallet_id: wallet.clone(),
         new_tx_count: 1,
         new_txs: vec![crate::wallet::snapshot::NewTx {
             txid: crate::testkit::esplora_txid(0x11),
@@ -3448,7 +3300,7 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
             net_sats: 50_000,
             confirmed: true,
         }],
-        ..manager.sync_wallet(&wallet.id).await.unwrap()
+        ..manager.sync_wallet(&wallet).await.unwrap()
     };
     assert!(manager.claim_announcements(&said).await.unwrap().is_empty());
     manager.live_stop().await;
@@ -3477,7 +3329,7 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
     let second_txid = crate::testkit::listed_txid(&second);
     second["txid"] = json!(second_txid);
     server.state.lock().unwrap().address_txs = vec![second, payment(true)];
-    let found = reopened.sync_wallet(&wallet.id).await.unwrap();
+    let found = reopened.sync_wallet(&wallet).await.unwrap();
     assert_eq!(found.new_txs.len(), 1);
     let nothing_listed = crate::wallet::snapshot::SyncReport {
         new_tx_count: 0,
@@ -3489,7 +3341,7 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
     assert_eq!(
         claimed,
         vec![LiveTx {
-            wallet_id: wallet.id.clone(),
+            wallet_id: wallet.clone(),
             txid: second_txid,
             net_sats: 50_000,
             stage: TxStage::Mempool,
@@ -3603,18 +3455,7 @@ async fn a_watch_stops_at_once_while_the_server_stalls() {
 async fn live_stop_abandons_a_sync_the_server_stalls() {
     let server = FakeElectrum::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let manager =
-        crate::WalletManager::open(dir.path(), crate::store::VaultKey::Raw([7; 32])).unwrap();
-    manager.set_active_network(Network::Signet).await.unwrap();
-    manager
-        .set_backend(Network::Signet, server.backend())
-        .await
-        .unwrap();
-    let parsed = crate::input::parse_input(ADDRESS).unwrap();
-    let wallet = manager
-        .add_wallet("Watched", &parsed, Network::Signet)
-        .await
-        .unwrap();
+    let (manager, wallet) = watching(dir.path(), server.backend()).await;
     // The sync the watch runs to catch up is the one that stalls.
     server.state.lock().unwrap().stall = Some("blockchain.scripthash.get_history");
     let mut events = manager.live_start_with(Some(timings())).await.unwrap();
@@ -3636,7 +3477,7 @@ async fn live_stop_abandons_a_sync_the_server_stalls() {
     // The watch's connection and the sync's.
     within("closed both connections", SETTLE, || server.closed() == 2).await;
     server.state.lock().unwrap().stall = None;
-    manager.sync_wallet(&wallet.id).await.unwrap();
+    manager.sync_wallet(&wallet).await.unwrap();
 }
 
 // --- live -----------------------------------------------------------------------
@@ -3806,11 +3647,15 @@ fn waiting_on(server: &FakeElectrum, id: &str, n: u8, txid: Txid) -> WatchedWall
     waiting
 }
 
-/// The server's next block takes `txid`, the one transaction of
+/// The server's next block takes `txids`, the transactions of
 /// `script(n)`: the header is pushed, chained to the ones under it,
 /// then the status that history hashes to.
-fn mined(server: &FakeElectrum, n: u8, txid: Txid, height: u32) {
-    server.set_history(&script(n), &[(txid, i64::from(height))]);
+fn mined(server: &FakeElectrum, n: u8, txids: &[Txid], height: u32) {
+    let history: Vec<(Txid, i64)> = txids
+        .iter()
+        .map(|txid| (*txid, i64::from(height)))
+        .collect();
+    server.set_history(&script(n), &history);
     let header = {
         let mut state = server.state.lock().unwrap();
         state.height = height;
@@ -3823,7 +3668,23 @@ fn mined(server: &FakeElectrum, n: u8, txid: Txid, height: u32) {
         })
         .to_string(),
     );
-    server.set_status(&script(n), &status_of(&[(txid, i64::from(height))]));
+    server.set_status(&script(n), &status_of(&history));
+}
+
+/// A watch on a wallet that waits for `txid` on `script(1)`, once it has
+/// heard of the block 101 that takes it.
+async fn foretold(server: &FakeElectrum, txid: Txid, timings: Timings) -> (LiveWatch, WatchEvents) {
+    let waiting = waiting_on(server, "a", 1, txid);
+    let (watch, mut events) =
+        LiveWatch::start_with(config(server.backend()), vec![waiting], Some(timings));
+    until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
+    no_event(&mut events, Duration::from_millis(300)).await;
+    mined(server, 1, &[txid], 101);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 101 }
+    );
+    (watch, events)
 }
 
 /// A status that says the latest block took what a wallet waited for,
@@ -3834,17 +3695,7 @@ fn mined(server: &FakeElectrum, n: u8, txid: Txid, height: u32) {
 async fn a_status_that_foretells_a_confirmation_comes_out_proven() {
     let server = FakeElectrum::start().await;
     let txid = Txid::from_byte_array([5; 32]);
-    let waiting = waiting_on(&server, "a", 1, txid);
-    let (watch, mut events) =
-        LiveWatch::start_with(config(server.backend()), vec![waiting], Some(timings()));
-    until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
-    no_event(&mut events, Duration::from_millis(300)).await;
-
-    mined(&server, 1, txid, 101);
-    assert_eq!(
-        next_event(&mut events).await,
-        WatchEvent::NewBlock { height: 101 }
-    );
+    let (watch, mut events) = foretold(&server, txid, timings()).await;
     let WatchEvent::Confirmed {
         wallet_id, proven, ..
     } = next_event(&mut events).await
@@ -3882,23 +3733,11 @@ async fn a_proof_the_server_never_sends_is_given_up_on() {
     let server = FakeElectrum::start().await;
     server.state.lock().unwrap().unanswered = Some("blockchain.transaction.get_merkle");
     let txid = Txid::from_byte_array([5; 32]);
-    let waiting = waiting_on(&server, "a", 1, txid);
-    let (watch, mut events) = LiveWatch::start_with(
-        config(server.backend()),
-        vec![waiting],
-        Some(Timings {
-            pong: SILENCE,
-            ..timings()
-        }),
-    );
-    until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
-    no_event(&mut events, Duration::from_millis(300)).await;
-
-    mined(&server, 1, txid, 101);
-    assert_eq!(
-        next_event(&mut events).await,
-        WatchEvent::NewBlock { height: 101 }
-    );
+    let silent = Timings {
+        pong: SILENCE,
+        ..timings()
+    };
+    let (_watch, mut events) = foretold(&server, txid, silent).await;
     let asked = std::time::Instant::now();
     assert_eq!(
         next_event(&mut events).await,
@@ -3987,17 +3826,7 @@ async fn a_proof_refused_for_its_cost_leaves_the_session_alone() {
         "excessive resource usage".to_owned(),
     );
     let txid = Txid::from_byte_array([5; 32]);
-    let waiting = waiting_on(&server, "a", 1, txid);
-    let (watch, mut events) =
-        LiveWatch::start_with(config(server.backend()), vec![waiting], Some(timings()));
-    until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
-    no_event(&mut events, Duration::from_millis(300)).await;
-
-    mined(&server, 1, txid, 101);
-    assert_eq!(
-        next_event(&mut events).await,
-        WatchEvent::NewBlock { height: 101 }
-    );
+    let (watch, mut events) = foretold(&server, txid, timings()).await;
     assert_eq!(
         next_event(&mut events).await,
         moved("a", ChangeReason::Activity, false, &[1])
@@ -4033,21 +3862,7 @@ async fn proofs_given_up_on_leave_room_for_the_rest() {
     until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
     no_event(&mut events, Duration::from_millis(300)).await;
 
-    let mined: Vec<(Txid, i64)> = txids.iter().map(|txid| (*txid, 101)).collect();
-    server.set_history(&script(1), &mined);
-    let header = {
-        let mut state = server.state.lock().unwrap();
-        state.height = 101;
-        state.header(101)
-    };
-    server.push(
-        json!({
-            "jsonrpc": "2.0", "method": "blockchain.headers.subscribe",
-            "params": [{ "height": 101, "hex": header }],
-        })
-        .to_string(),
-    );
-    server.set_status(&script(1), &status_of(&mined));
+    mined(&server, 1, &txids, 101);
     assert_eq!(
         next_event(&mut events).await,
         WatchEvent::NewBlock { height: 101 }
@@ -4079,17 +3894,7 @@ async fn a_false_proof_of_a_foretold_confirmation_refuses_the_server() {
         .unwrap()
         .branches
         .insert(txid, (Vec::new(), 1));
-    let waiting = waiting_on(&server, "a", 1, txid);
-    let (watch, mut events) =
-        LiveWatch::start_with(config(server.backend()), vec![waiting], Some(timings()));
-    until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
-    no_event(&mut events, Duration::from_millis(300)).await;
-
-    mined(&server, 1, txid, 101);
-    assert_eq!(
-        next_event(&mut events).await,
-        WatchEvent::NewBlock { height: 101 }
-    );
+    let (watch, mut events) = foretold(&server, txid, timings()).await;
     assert_eq!(
         next_event(&mut events).await,
         moved("a", ChangeReason::Activity, false, &[1])
@@ -4123,7 +3928,7 @@ async fn a_header_without_its_work_foretells_nothing() {
     until(&watch, "subscribed", |s| s.pushed_scripts == 1).await;
     no_event(&mut events, Duration::from_millis(300)).await;
 
-    mined(&server, 1, txid, 101);
+    mined(&server, 1, &[txid], 101);
     assert_eq!(
         next_event(&mut events).await,
         moved("a", ChangeReason::Activity, false, &[1])

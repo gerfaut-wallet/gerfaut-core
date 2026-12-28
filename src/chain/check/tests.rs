@@ -1,11 +1,10 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
 use crate::chain::electrum::Target;
-use crate::testkit::{FakeElectrum, FakeMempool, closed_port};
+use crate::testkit::{FakeElectrum, FakeMempool, answering, closed_port};
 
 fn electrum(url: String) -> Vec<Endpoint> {
     vec![Endpoint::Electrum(Target::new(url, None))]
@@ -20,22 +19,6 @@ async fn failed(endpoints: &[Endpoint], proxy: Option<&str>) -> (BackendProblem,
         } => (problem, server_network),
         reached => panic!("expected a failure, got {reached:?}"),
     }
-}
-
-/// A server that answers whatever it is sent with `reply`, then hangs up.
-async fn answering(reply: &'static [u8]) -> SocketAddr {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buffer = [0u8; 1024];
-                let _ = stream.read(&mut buffer).await;
-                let _ = stream.write_all(reply).await;
-            });
-        }
-    });
-    address
 }
 
 /// In front of `upstream`, a port that hangs up on a TLS handshake and

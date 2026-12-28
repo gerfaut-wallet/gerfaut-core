@@ -155,18 +155,10 @@ mod tests {
 
     use super::*;
     use crate::chain::electrum::rpc::CallError;
-    use crate::testkit::FakeElectrum;
+    use crate::testkit::{FakeElectrum, opened};
 
     fn at(server: &FakeElectrum) -> Target {
         Target::new(format!("tcp://{}", server.address), None)
-    }
-
-    /// The connections opened to `server`, told by the call each starts
-    /// with.
-    fn opened(server: &FakeElectrum) -> usize {
-        let state = server.state.lock().unwrap();
-        let version = |method: &&String| *method == "server.version";
-        state.asked.iter().filter(version).count()
     }
 
     /// The network, the server, its accepted certificate and the
