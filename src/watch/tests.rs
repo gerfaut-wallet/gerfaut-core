@@ -2041,6 +2041,35 @@ async fn a_list_changed_during_a_round_is_tracked_after_it() {
     assert_eq!(server.state.lock().unwrap().sockets.len(), 1);
 }
 
+/// Looking scripts up takes longer than a ping may wait: that time, when
+/// nothing is read of the connection, is not held against the server.
+#[tokio::test]
+async fn a_long_round_is_no_silence_of_the_server() {
+    let server = FakeMempool::start(true, 2).await;
+    let (watch, _events) = LiveWatch::start_with(
+        config(server.backend()),
+        vec![wallet("a", &[1, 2, 3], &[], false)],
+        Some(Timings {
+            pong: Duration::from_secs(2),
+            ..timings()
+        }),
+    );
+    until(&watch, "tracked", |s| s.pushed_scripts == 2).await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.slow = Duration::from_millis(2500);
+        state.pongless = true;
+        state.looked_up.clear();
+    }
+    // A ping goes out before the second round at the latest, and the
+    // third one opens after its second is over.
+    within("a third round", WAIT, || {
+        server.state.lock().unwrap().looked_up.len() >= 3
+    })
+    .await;
+    assert_eq!(server.state.lock().unwrap().sockets.len(), 1);
+}
+
 #[tokio::test]
 async fn an_esplora_without_a_websocket_is_polled() {
     let server = FakeMempool::start(false, 0).await;

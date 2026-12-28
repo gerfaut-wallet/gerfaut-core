@@ -248,6 +248,7 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
             () = tokio::time::sleep_until(next_round) => {
                 // The scripts the server does not push, and only those.
                 let plan = poller.plan(&hub.watched, &mut hub.turns, tracked.scripts.len(), 0);
+                let began = Instant::now();
                 match hub.during(plan.check()).await {
                     Ok(Ok(found)) => poll::apply(hub, found),
                     // The REST side failing does not end a push
@@ -255,6 +256,9 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
                     Ok(Err(_)) => {}
                     Err(exit) => return exit,
                 }
+                // Nothing was read of the socket during the round: a ping
+                // sent before it has the time it took on top of its own.
+                pong_by = pong_by.map(|by| by + began.elapsed());
                 if let Some(pause) = poller.take_rate_limit() {
                     hub.pace(endpoint).limited(pause, Instant::now());
                 }

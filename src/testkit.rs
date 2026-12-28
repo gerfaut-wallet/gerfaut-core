@@ -1092,6 +1092,8 @@ pub(crate) struct MempoolState {
     /// How long the server takes to answer a list of scripts to track,
     /// reading nothing else meanwhile, and a lookup of a script.
     pub slow: std::time::Duration,
+    /// The WebSocket leaves every ping without an answer.
+    pub pongless: bool,
     /// The chain built last, and what it was built from.
     built: std::cell::RefCell<Option<(ChainOf, Arc<Headers>)>>,
 }
@@ -1449,7 +1451,7 @@ impl FakeMempool {
                         } else if request["action"] == "want" {
                             Some(json!({ "blocks": [{ "height": state.tip - 1 }, { "height": state.tip }] }))
                         } else if request["action"] == "ping" {
-                            Some(json!({ "pong": true }))
+                            (!state.pongless).then(|| json!({ "pong": true }))
                         } else {
                             None
                         }
