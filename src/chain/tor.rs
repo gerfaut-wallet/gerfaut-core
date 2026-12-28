@@ -887,11 +887,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-
-    /// A loopback port nothing listens on.
-    fn closed_port() -> String {
-        crate::testkit::closed_port().to_string()
-    }
+    use crate::manager::tests::support::closed_port;
 
     /// A server that answers the SOCKS5 greeting the way Tor does.
     async fn fake_tor() -> String {

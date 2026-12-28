@@ -228,14 +228,7 @@ impl Chain {
     }
 
     fn cli(&self, args: &[&str]) -> String {
-        docker(
-            &[
-                &["exec", &self.node, "bitcoin-cli", "-regtest", "-rpcuser=rt"][..],
-                &["-rpcpassword=rt", "-rpcwallet=node"],
-                args,
-            ]
-            .concat(),
-        )
+        self.cli_in("node", args)
     }
 
     fn pay(&self, address: &str, btc: &str) -> String {
@@ -504,7 +497,13 @@ async fn watching(dir: &std::path::Path, backend: BackendConfig) -> (WalletManag
 
 /// The receive address at `index` of the watched wallet.
 fn receive_address(index: u32) -> String {
-    let descriptor = WALLET.replace("<0;1>", "0");
+    address_on("0", index)
+}
+
+/// The address at `index` of a branch of the watched wallet: "0" for
+/// its receive addresses, "1" for its change.
+fn address_on(branch: &str, index: u32) -> String {
+    let descriptor = WALLET.replace("<0;1>", branch);
     bdk_wallet::Wallet::create_single(descriptor)
         .network(BitcoinNetwork::Regtest)
         .create_wallet_no_persist()
@@ -722,7 +721,6 @@ async fn a_sync_reads_only_what_the_wallet_lacks() {
     assert!(payment.fee_sats.is_some());
 
     // --- over Esplora ---------------------------------------------------------
-    chain.indexed().await;
     let (esplora, esplora_wire) = tap_to(chain.esplora).await;
     let dir = tempfile::tempdir().unwrap();
     let (esplora_manager, esplora_wallet) = watching(
@@ -968,18 +966,6 @@ impl Chain {
     }
 }
 
-/// The change address at `index` of the watched wallet.
-fn change_address(index: u32) -> String {
-    let descriptor = WALLET.replace("<0;1>", "1");
-    bdk_wallet::Wallet::create_single(descriptor)
-        .network(BitcoinNetwork::Regtest)
-        .create_wallet_no_persist()
-        .unwrap()
-        .peek_address(bdk_wallet::KeychainKind::External, index)
-        .address
-        .to_string()
-}
-
 /// Waits, while the watch runs, until the wallet agrees with the node:
 /// the same balance, confirmed and not, and each transaction the wallet
 /// shows as deep in the chain as the node has it.
@@ -1108,7 +1094,7 @@ async fn a_live_wallet_stays_true_to_the_chain() {
     let paid_further = chain.pay(&further, "0.01");
     announced(&mut events, &paid_further, TxStage::Mempool).await;
     // And a change address the wallet never handed out.
-    let change = change_address(4);
+    let change = address_on("1", 4);
     let paid_change = chain.pay(&change, "0.01");
     announced(&mut events, &paid_change, TxStage::Mempool).await;
     agrees(&chain, &manager, &wallet, &mut events, "payments ahead").await;

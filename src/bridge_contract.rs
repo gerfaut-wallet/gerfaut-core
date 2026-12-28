@@ -1265,6 +1265,12 @@ fn wallet() -> Vec<Fixture> {
         truncated: false,
     };
 
+    let refused_sync = SyncFailure {
+        wallet_id: COLD.to_owned(),
+        message: "sync failed via electrum.example.org: connection refused".to_owned(),
+        kind: ErrorCode::Sync,
+    };
+
     vec![
         fixture("WalletKind", kinds),
         fixture(
@@ -1603,15 +1609,7 @@ fn wallet() -> Vec<Fixture> {
         fixture(
             "SyncFailure",
             vec![
-                (
-                    "unreachable",
-                    SyncFailure {
-                        wallet_id: COLD.to_owned(),
-                        message: "sync failed via electrum.example.org: connection refused"
-                            .to_owned(),
-                        kind: ErrorCode::Sync,
-                    },
-                ),
+                ("unreachable", refused_sync.clone()),
                 (
                     "false_proof",
                     SyncFailure {
@@ -1653,12 +1651,7 @@ fn wallet() -> Vec<Fixture> {
                 "one_failed",
                 SyncAllReport {
                     reports: vec![sync_report()],
-                    failures: vec![SyncFailure {
-                        wallet_id: COLD.to_owned(),
-                        message: "sync failed via electrum.example.org: connection refused"
-                            .to_owned(),
-                        kind: ErrorCode::Sync,
-                    }],
+                    failures: vec![refused_sync],
                 },
             )],
         ),
@@ -2069,6 +2062,11 @@ fn files() -> Vec<Fixture> {
     let handed_over_refusal = crate::manager::check_material(&handed_over, Network::Mainnet)
         .expect_err("two wallets in one pair")
         .to_string();
+    let refused_wallet = RefusedWallet {
+        index: 2,
+        name: "Handed over".to_owned(),
+        reason: handed_over_refusal,
+    };
     let previews = vec![
         BackupWalletPreview {
             index: 0,
@@ -2105,7 +2103,7 @@ fn files() -> Vec<Fixture> {
             network: Network::Mainnet,
             kind: handed_over.clone(),
             already_watched: false,
-            refused: Some(handed_over_refusal.clone()),
+            refused: Some(refused_wallet.reason.clone()),
             last_receive_index: None,
             timelock_alerts: None,
             name_taken: false,
@@ -2240,27 +2238,13 @@ fn files() -> Vec<Fixture> {
                     added: vec![fresh()],
                     skipped: 1,
                     settings_applied: true,
-                    refused: vec![RefusedWallet {
-                        index: 2,
-                        name: "Handed over".to_owned(),
-                        reason: handed_over_refusal.clone(),
-                    }],
+                    refused: vec![refused_wallet.clone()],
                     caught_up: vec![caught_up.clone()],
                 },
             )],
         ),
         fixture("CaughtUpWallet", vec![("moved_forward", caught_up)]),
-        fixture(
-            "RefusedWallet",
-            vec![(
-                "handed_over",
-                RefusedWallet {
-                    index: 2,
-                    name: "Handed over".to_owned(),
-                    reason: handed_over_refusal,
-                },
-            )],
-        ),
+        fixture("RefusedWallet", vec![("handed_over", refused_wallet)]),
     ]
 }
 
@@ -2316,7 +2300,6 @@ fn coinbase() -> Transaction {
 /// BDK tpub, with change, as a signed raw transaction or as the
 /// unsigned skeleton of a PSBT.
 fn spend(signed: bool) -> DecodedTx {
-    let script = script_of;
     let witness = if signed {
         Witness::from_slice(&[vec![0x30; 71], vec![0x02; 33]])
     } else {
@@ -2337,11 +2320,11 @@ fn spend(signed: bool) -> DecodedTx {
         output: vec![
             TxOut {
                 value: Amount::from_sat(250_000),
-                script_pubkey: script(TESTNET_ADDRESS),
+                script_pubkey: script_of(TESTNET_ADDRESS),
             },
             TxOut {
                 value: Amount::from_sat(749_660),
-                script_pubkey: script(&address(CHANGE, 0)),
+                script_pubkey: script_of(&address(CHANGE, 0)),
             },
         ],
     };
@@ -3027,7 +3010,7 @@ fn prices() -> Vec<Fixture> {
         (
             "kept",
             PriceReading::Kept {
-                quote,
+                quote: quote.clone(),
                 trouble: quiet.clone(),
             },
         ),
@@ -3081,15 +3064,7 @@ fn prices() -> Vec<Fixture> {
         fixture(
             "PriceQuote",
             vec![
-                (
-                    "mempool_space",
-                    PriceQuote {
-                        rate: 92_034.25,
-                        currency: FiatCurrency::Eur,
-                        source: PriceSource::MempoolSpace,
-                        at: NOW,
-                    },
-                ),
+                ("mempool_space", quote),
                 (
                     "coingecko",
                     PriceQuote {

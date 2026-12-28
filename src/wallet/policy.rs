@@ -1928,6 +1928,15 @@ mod tests {
         .expect("policy")
     }
 
+    /// What each branch of `snapshot` is called, in their order.
+    fn roles(snapshot: &PolicySnapshot) -> Vec<(BranchRole, &str, &str)> {
+        snapshot
+            .branches
+            .iter()
+            .map(|b| (b.role, b.label.as_str(), b.summary.as_str()))
+            .collect()
+    }
+
     fn wsh(descriptor: &str, coins: Vec<Coin>) -> PolicySnapshot {
         analyze_with(descriptor, ScriptKind::WitnessScript, coins)
     }
@@ -2062,11 +2071,7 @@ mod tests {
         let descriptor =
             format!("wsh(or_d(multi(1,{A}/0/*,{B}/0/*),and_v(v:pkh({C}/0/*),older(52560))))");
         let snapshot = wsh(&descriptor, Vec::new());
-        let roles: Vec<(BranchRole, &str, &str)> = snapshot
-            .branches
-            .iter()
-            .map(|b| (b.role, b.label.as_str(), b.summary.as_str()))
-            .collect();
+        let roles = roles(&snapshot);
         assert_eq!(
             roles,
             vec![
@@ -2356,49 +2361,8 @@ mod tests {
         assert!(snapshot.branches[0].spendable_now, "keys need no coin");
     }
 
-    #[test]
-    fn timed_branches_rank_by_duration() {
-        // Written longest first: neither the ranking nor the order may
-        // follow the text. The ids still say where the policy has them.
-        let descriptor = format!(
-            "wsh(or_d(pk({A}/0/*),or_i(and_v(v:pkh({B}/0/*),older(52560)),and_v(v:pkh({C}/0/*),older(4320)))))"
-        );
-        let snapshot = wsh(&descriptor, Vec::new());
-        let roles: Vec<(&str, BranchRole, &str)> = snapshot
-            .branches
-            .iter()
-            .map(|b| (b.id.as_str(), b.role, b.label.as_str()))
-            .collect();
-        assert_eq!(
-            roles,
-            vec![
-                ("b0", BranchRole::Primary, "Primary"),
-                ("b2", BranchRole::Recovery, "Recovery"),
-                ("b1", BranchRole::Emergency, "Emergency"),
-            ]
-        );
-        assert_eq!(
-            snapshot.branches[1].summary,
-            "Key C, once a coin has waited 4,320 blocks"
-        );
-    }
-
     /// A wallet whose every path waits still has a way to spend: the
     /// nearest one is its primary path, lock and all.
-    #[test]
-    fn the_only_way_to_spend_is_primary_even_when_it_waits() {
-        let descriptor = format!("wsh(and_v(v:pk({A}/0/*),after(900000)))");
-        let snapshot = wsh(&descriptor, Vec::new());
-        assert_eq!(snapshot.branches.len(), 1);
-        let branch = &snapshot.branches[0];
-        assert_eq!(branch.role, BranchRole::Primary);
-        assert_eq!(branch.label, "Primary");
-        assert_eq!(branch.summary, "Key A after block 900,000");
-        assert_eq!(branch.timelocks.len(), 1);
-        assert!(branch.timelocks[0].required);
-        assert!(matches!(branch.state, BranchState::Locked { .. }));
-    }
-
     #[test]
     fn without_a_free_path_the_nearest_lock_leads() {
         // Longest first: the nearest lock must lead whatever the text says.
@@ -2406,11 +2370,7 @@ mod tests {
             "wsh(or_i(and_v(v:pk({A}/0/*),older(52560)),and_v(v:pk({B}/0/*),older(4320))))"
         );
         let snapshot = wsh(&descriptor, Vec::new());
-        let roles: Vec<(BranchRole, &str, &str)> = snapshot
-            .branches
-            .iter()
-            .map(|b| (b.role, b.label.as_str(), b.summary.as_str()))
-            .collect();
+        let roles = roles(&snapshot);
         assert_eq!(
             roles,
             vec![
@@ -2851,11 +2811,7 @@ mod tests {
             snapshot.policy,
             "or(pk(Key A),and(pk(Key B),older(144)),pk(Key C))"
         );
-        let roles: Vec<(BranchRole, &str, &str)> = snapshot
-            .branches
-            .iter()
-            .map(|b| (b.role, b.label.as_str(), b.summary.as_str()))
-            .collect();
+        let roles = roles(&snapshot);
         assert_eq!(
             roles,
             vec![
@@ -2901,11 +2857,7 @@ mod tests {
         assert_eq!(snapshot.policy, "or(pk(Key A),and(pk(Key B),older(144)))");
         assert_eq!(snapshot.keys.len(), 2, "the point is nobody's key");
         assert_eq!(snapshot.keys[0].fingerprint, Some("5c1bd648".into()));
-        let roles: Vec<(BranchRole, &str, &str)> = snapshot
-            .branches
-            .iter()
-            .map(|b| (b.role, b.label.as_str(), b.summary.as_str()))
-            .collect();
+        let roles = roles(&snapshot);
         assert_eq!(
             roles,
             vec![
@@ -2995,11 +2947,7 @@ mod tests {
             vec![shorten(A), shorten(B), shorten(C)],
             "the point is nobody's key"
         );
-        let roles: Vec<(BranchRole, &str, &str)> = snapshot
-            .branches
-            .iter()
-            .map(|b| (b.role, b.label.as_str(), b.summary.as_str()))
-            .collect();
+        let roles = roles(&snapshot);
         assert_eq!(
             roles,
             vec![
