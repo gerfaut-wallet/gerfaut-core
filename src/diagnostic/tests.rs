@@ -5,7 +5,7 @@ use super::*;
 use crate::chain::tor::TorSettings;
 use crate::error::CoreError;
 use crate::input::parse_input;
-use crate::manager::tests::support::{MULTIPATH, closed_port, manager};
+use crate::manager::tests::support::{MULTIPATH, closed_port, manager, tor_not_there};
 use crate::wallet::meta::{SyncFailureStamp, SyncStamp};
 
 const XPUB: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
@@ -484,13 +484,7 @@ async fn a_failed_sync_is_kept_by_its_code() {
         .add_wallet("Cold", &parse_input(MULTIPATH).unwrap(), Network::Signet)
         .await
         .unwrap();
-    manager
-        .set_tor_settings(TorSettings {
-            mode: TorMode::System,
-            socks_proxy: Some(closed_port()),
-        })
-        .await
-        .unwrap();
+    tor_not_there(&manager).await;
     manager
         .set_backend(
             Network::Signet,

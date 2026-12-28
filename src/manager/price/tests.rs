@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::chain::BackendConfig;
-use crate::chain::tor::{TorMode, TorSettings, TorUse, socks};
+use crate::chain::tor::{TorUse, socks};
 use crate::error::CoreError;
-use crate::manager::tests::support::{StallingTor, behind_tor, closed_port, manager, until};
+use crate::manager::tests::support::{
+    StallingTor, behind_tor, closed_port, manager, onion_behind, socks_request, tor_not_there,
+    until,
+};
 use crate::network::Network;
 use crate::now_secs;
 use crate::prefs::PreferencesChange;
@@ -20,8 +22,6 @@ use crate::price::{
     FiatCurrency, KEEP_SECS, PriceQuote, PriceRange, PriceReading, PriceSource, PriceTrouble,
     TroubleKind,
 };
-
-const ONION: &str = "tcp://gerfautexample000000000000000000000000000000000000000.onion:50001";
 
 /// The onion mempool.space publishes, spelled out: a wrong one is a
 /// stranger who sets the price.
@@ -39,24 +39,7 @@ async fn refusing_tor() -> (String, Arc<Mutex<Vec<(String, u16)>>>) {
         while let Ok((mut client, _)) = listener.accept().await {
             let seen = seen.clone();
             tokio::spawn(async move {
-                let mut greeting = [0u8; 2];
-                client.read_exact(&mut greeting).await.ok()?;
-                let mut methods = vec![0u8; usize::from(greeting[1])];
-                client.read_exact(&mut methods).await.ok()?;
-                client
-                    .write_all(&[socks::VERSION, socks::NO_AUTH])
-                    .await
-                    .ok()?;
-                // A probe hangs up here; a request names its host.
-                let mut head = [0u8; 5];
-                client.read_exact(&mut head).await.ok()?;
-                let mut name = vec![0u8; usize::from(head[4]) + 2];
-                client.read_exact(&mut name).await.ok()?;
-                let port = u16::from_be_bytes([name[name.len() - 2], name[name.len() - 1]]);
-                name.truncate(name.len() - 2);
-                seen.lock()
-                    .unwrap()
-                    .push((String::from_utf8_lossy(&name).into_owned(), port));
+                socks_request(&mut client, &seen).await?;
                 // Connection refused.
                 client
                     .write_all(&[socks::VERSION, 5, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -73,24 +56,8 @@ async fn refusing_tor() -> (String, Arc<Mutex<Vec<(String, u16)>>>) {
 /// screen is signet, and whose Tor is the system one at `proxy`.
 async fn onion_manager(dir: &std::path::Path, proxy: String) -> crate::WalletManager {
     let manager = manager(dir).await;
-    manager
-        .set_backend(
-            Network::Mainnet,
-            BackendConfig::CustomElectrum {
-                url: ONION.to_owned(),
-                own_node: false,
-            },
-        )
-        .await
-        .unwrap();
+    onion_behind(&manager, proxy).await;
     manager.set_active_network(Network::Signet).await.unwrap();
-    manager
-        .set_tor_settings(TorSettings {
-            mode: TorMode::System,
-            socks_proxy: Some(proxy),
-        })
-        .await
-        .unwrap();
     manager
 }
 
@@ -117,13 +84,7 @@ fn unreached(reading: &PriceReading) -> bool {
 async fn without_an_onion_backend_the_price_goes_straight() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
-    manager
-        .set_tor_settings(TorSettings {
-            mode: TorMode::System,
-            socks_proxy: Some(closed_port()),
-        })
-        .await
-        .unwrap();
+    tor_not_there(&manager).await;
     assert!(!manager.uses_tor().await);
     assert_eq!(
         manager.beside_syncs_proxy(TorUse::Price).await.unwrap(),
@@ -366,12 +327,6 @@ async fn priced_by(dir: &std::path::Path, source: &FakeSource) -> crate::WalletM
     manager
 }
 
-/// Leaves the reuse window behind: the keeper forgets the time a quote
-/// was asked at by moving it back, which is the clock moving forward.
-async fn age_quotes(manager: &crate::WalletManager, secs: u64) {
-    manager.prices.age_by(secs);
-}
-
 /// The user's case: a price on screen, then a source that rate-limits.
 /// The quote stays, the failure is quiet at first, the named wait is
 /// kept, and no ask in between reaches the source.
@@ -390,7 +345,7 @@ async fn a_rate_limit_keeps_the_price_and_its_wait() {
         matches!(&first, PriceReading::Fresh { quote } if quote.rate == 84_000.5),
         "{first:?}"
     );
-    age_quotes(&manager, 60).await;
+    manager.prices.age_by(60);
 
     let limited = manager.fetch_price().await.unwrap();
     let PriceReading::Kept { quote, trouble } = &limited else {
@@ -432,7 +387,7 @@ async fn a_server_error_is_said_on_the_second_try_and_try_again_asks() {
     let dir = tempfile::tempdir().unwrap();
     let manager = priced_by(dir.path(), &source).await;
     manager.fetch_price().await.unwrap();
-    age_quotes(&manager, 60).await;
+    manager.prices.age_by(60);
 
     let first = manager.fetch_price().await.unwrap();
     let quiet = trouble(&first).expect("a trouble");
