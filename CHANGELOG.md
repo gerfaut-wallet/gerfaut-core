@@ -68,6 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A Bitcoin address or an extended public key typed as a server with colons of its own, `ssl://[<address>:50002]:50002` as the settings forms send it, is refused as one. The refusal quoted it back as a wrong host name.
 - `coinbase_height` is only given when it is the height of the block the transaction is in. Before BIP-34, a coinbase starts with whatever its miner wrote, and a transaction of 2012 could show block 486,604,799. What a watched address already holds is read the same way.
 - Live watch on a mempool instance: when the list of scripts changed while the server was refusing the one before, both refusals named the same limit and nothing was pushed anymore. A list that changed while other scripts were polled is now tracked right after, instead of at the next change.
+- Live watch on a mempool instance no longer drops a working connection when a round of lookups outlasts the time a ping may take. The time of the round, when nothing is read of the connection, is not held against the server.
 
 ### Security
 
