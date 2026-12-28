@@ -524,19 +524,9 @@ mod tests {
     use bdk_wallet::chain::{BlockId, ConfirmationBlockTime, TxUpdate};
 
     use super::*;
-    use crate::testkit::{nowhere, script, transaction};
+    use crate::testkit::{EXTERNAL, INTERNAL, new_wallet as engine, nowhere, script, transaction};
     use crate::wallet::snapshot::TxIo;
     use crate::wallet::{AddressTx, AddressUtxo};
-
-    const EXTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
-    const INTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/1/*)";
-
-    fn engine() -> bdk_wallet::Wallet {
-        bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap()
-    }
 
     fn script_of(wallet: &bdk_wallet::Wallet, keychain: bdk_wallet::KeychainKind) -> String {
         wallet

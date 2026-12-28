@@ -29,6 +29,15 @@ pub(crate) const ADDRESS_SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f14
 /// BIP-84 test vector account, on testnet paths: public, and used across
 /// the tests of this crate.
 pub(crate) const EXTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
+pub(crate) const INTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/1/*)";
+
+/// A signet wallet on [`EXTERNAL`] and [`INTERNAL`], never synced.
+pub(crate) fn new_wallet() -> bdk_wallet::Wallet {
+    bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
+        .network(bdk_wallet::bitcoin::Network::Signet)
+        .create_wallet_no_persist()
+        .unwrap()
+}
 
 /// A manager whose signet backend is `backend`, watching [`ADDRESS`],
 /// and the id of that wallet.

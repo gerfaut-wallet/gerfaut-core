@@ -1375,6 +1375,7 @@ pub(crate) fn address_utxos(state: &AddressWatchState, address: &str) -> Vec<Utx
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{EXTERNAL, INTERNAL, new_wallet};
     use crate::wallet::snapshot::NewTx;
 
     /// Before BIP-34 the script of a coinbase starts with whatever the
@@ -1414,10 +1415,7 @@ mod tests {
         };
         use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
         let shown = |mined_at: u32| {
-            let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-                .network(bdk_wallet::bitcoin::Network::Signet)
-                .create_wallet_no_persist()
-                .unwrap();
+            let mut wallet = new_wallet();
             let paid = wallet.peek_address(KeychainKind::External, 0).address;
             let reward = Transaction {
                 version: transaction::Version::ONE,
@@ -1501,40 +1499,19 @@ mod tests {
         assert_eq!(spends(&payment), (Some(spent.txid.to_string()), Some(2)));
     }
 
-    /// BIP-84 test vector account, on testnet paths: public, and used
-    /// across the tests of this crate.
-    const EXTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
-    const INTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/1/*)";
-
     /// Upcoming addresses skip one a payment already reached, stop at
     /// the cap whatever the app asks, and a descriptor without a
     /// wildcard hands out its one address once.
     #[test]
     fn upcoming_receive_addresses_are_unused_bounded_and_distinct() {
-        use bdk_wallet::bitcoin::hashes::Hash;
-        use bdk_wallet::bitcoin::{
-            Amount, OutPoint, Transaction, TxIn, TxOut, absolute, transaction,
-        };
-
-        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
+        let mut wallet = new_wallet();
         // Index 2 is paid while 0 and 1 stay empty: another app handed
         // it out.
         let paid = wallet.peek_address(KeychainKind::External, 2).address;
-        let payment = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
-                ..TxIn::default()
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: paid.script_pubkey(),
-            }],
-        };
+        let payment = crate::testkit::transaction(
+            &[crate::testkit::nowhere(7, 0)],
+            &[(&paid.script_pubkey().to_hex_string(), 50_000)],
+        );
         wallet.apply_unconfirmed_txs([(payment, 1_700_000_000)]);
 
         let entries = receive_addresses(&mut wallet, 3);
@@ -1561,15 +1538,7 @@ mod tests {
     /// told apart, for an address nobody has been given yet.
     #[test]
     fn receive_addresses_tell_the_ones_handed_out_before() {
-        use bdk_wallet::bitcoin::hashes::Hash;
-        use bdk_wallet::bitcoin::{
-            Amount, OutPoint, Transaction, TxIn, TxOut, absolute, transaction,
-        };
-
-        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
+        let mut wallet = new_wallet();
         // A first visit: the address it shows was never shown before.
         let first = receive_addresses(&mut wallet, 1);
         assert_eq!(first[0].index, 0);
@@ -1578,19 +1547,12 @@ mod tests {
         assert!(receive_addresses(&mut wallet, 0)[0].revealed);
 
         // Indexes 1 and 3 are paid, 0 and 2 stay empty.
-        let payments = [1u32, 3].map(|index| Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::new(Txid::from_byte_array([index as u8; 32]), 0),
-                ..TxIn::default()
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: wallet
-                    .peek_address(KeychainKind::External, index)
-                    .script_pubkey(),
-            }],
+        let payments = [1u8, 3].map(|index| {
+            let to = wallet
+                .peek_address(KeychainKind::External, index.into())
+                .script_pubkey()
+                .to_hex_string();
+            crate::testkit::transaction(&[crate::testkit::nowhere(index, 0)], &[(&to, 50_000)])
         });
         wallet.apply_unconfirmed_txs(payments.map(|tx| (tx, 1_700_000_000)));
 
@@ -1604,47 +1566,24 @@ mod tests {
     /// mempool, it is no longer offered at all.
     #[test]
     fn the_address_on_offer_gives_way_to_a_mempool_payment() {
-        use bdk_wallet::bitcoin::hashes::Hash;
-        use bdk_wallet::bitcoin::{
-            Amount, OutPoint, Transaction, TxIn, TxOut, absolute, transaction,
-        };
-
-        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
+        let mut wallet = new_wallet();
         let shown = receive_addresses(&mut wallet, 1);
         reveal_receive_address(&mut wallet, 1).unwrap();
         // Shown before, so told apart, but still the one on offer.
         let again = receive_addresses(&mut wallet, 1);
         assert_eq!((again[0].index, again[0].revealed), (0, true));
 
-        let payment = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::new(Txid::from_byte_array([9; 32]), 0),
-                ..TxIn::default()
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: wallet
-                    .peek_address(KeychainKind::External, 0)
-                    .script_pubkey(),
-            }],
-        };
+        let offered = wallet
+            .peek_address(KeychainKind::External, 0)
+            .script_pubkey()
+            .to_hex_string();
+        let payment =
+            crate::testkit::transaction(&[crate::testkit::nowhere(9, 0)], &[(&offered, 50_000)]);
         wallet.apply_unconfirmed_txs([(payment, 1_700_000_000)]);
 
         let after = receive_addresses(&mut wallet, 3);
         assert_eq!((after[0].index, after[0].revealed), (1, true));
         assert!(after.iter().all(|e| e.address != shown[0].address));
-    }
-
-    fn new_wallet() -> bdk_wallet::Wallet {
-        bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap()
     }
 
     /// A transaction that spends a coin nobody has, `spends` in its id, to
@@ -1918,29 +1857,16 @@ mod tests {
     /// says it twice.
     #[test]
     fn a_sync_tells_an_arrival_from_a_confirmation() {
+        use bdk_wallet::bitcoin::BlockHash;
         use bdk_wallet::bitcoin::hashes::Hash;
-        use bdk_wallet::bitcoin::{
-            Amount, BlockHash, OutPoint, Transaction, TxIn, TxOut, absolute, transaction,
-        };
         use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
 
-        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
+        let mut wallet = new_wallet();
         let address = wallet.reveal_next_address(KeychainKind::External).address;
-        let payment = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
-                ..TxIn::default()
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: address.script_pubkey(),
-            }],
-        };
+        let payment = crate::testkit::transaction(
+            &[crate::testkit::nowhere(7, 0)],
+            &[(&address.script_pubkey().to_hex_string(), 50_000)],
+        );
         let txid = payment.compute_txid();
 
         // It enters the mempool.
@@ -2004,10 +1930,7 @@ mod tests {
     /// there.
     #[test]
     fn a_long_wallet_lists_what_a_watch_takes_and_no_more() {
-        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
+        let mut wallet = new_wallet();
         let _ = wallet
             .reveal_addresses_to(KeychainKind::External, 1_000)
             .count();
@@ -2044,10 +1967,7 @@ mod tests {
     /// than the index looks ahead, then the rest, newest first.
     #[test]
     fn the_listed_scripts_are_the_derived_ones() {
-        let mut wallet = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
+        let mut wallet = new_wallet();
         let _ = wallet
             .reveal_addresses_to(KeychainKind::External, 9)
             .count();
@@ -2098,17 +2018,7 @@ mod tests {
     /// not "confirmed" as well.
     #[test]
     fn a_watched_address_tells_an_arrival_from_a_confirmation() {
-        let tx = |txid: &str, height: Option<u32>| AddressTx {
-            txid: txid.to_owned(),
-            net_sats: 1_000,
-            fee_sats: None,
-            height,
-            timestamp: None,
-            vsize: 100,
-            inputs: vec![],
-            outputs: vec![],
-            extras: None,
-        };
+        let tx = |txid: &str, height: Option<u32>| address_tx(txid, 1_000, height);
         let line = |txid: &str, confirmed: bool| NewTx {
             txid: txid.to_owned(),
             net_sats: 1_000,
@@ -2209,20 +2119,13 @@ mod tests {
 
     #[test]
     fn an_address_coin_counts_its_depth_from_the_tip() {
-        let coin = |txid: &str, value_sats: u64, height: Option<u32>| crate::wallet::AddressUtxo {
-            txid: txid.into(),
-            vout: 0,
-            value_sats,
-            height,
-            timestamp: None,
-        };
         let state = AddressWatchState {
             utxos: vec![
-                coin("tip", 1000, Some(100)),
-                coin("deep", 4000, Some(95)),
-                coin("waiting", 3000, None),
+                address_utxo("tip", 1000, Some(100)),
+                address_utxo("deep", 4000, Some(95)),
+                address_utxo("waiting", 3000, None),
                 // A block the tip of this sync has not reached yet.
-                coin("ahead", 2000, Some(101)),
+                address_utxo("ahead", 2000, Some(101)),
             ],
             tip_height: 100,
             ..Default::default()
@@ -2249,10 +2152,7 @@ mod tests {
         use bdk_wallet::bitcoin::hashes::Hash;
         use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
 
-        let mut engine = bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
-            .network(bdk_wallet::bitcoin::Network::Signet)
-            .create_wallet_no_persist()
-            .unwrap();
+        let mut engine = new_wallet();
         let ours = engine
             .reveal_next_address(KeychainKind::External)
             .script_pubkey();
@@ -2359,20 +2259,8 @@ mod tests {
     fn address_balance_splits_confirmed_and_pending() {
         let state = AddressWatchState {
             utxos: vec![
-                crate::wallet::AddressUtxo {
-                    txid: "aa".into(),
-                    vout: 0,
-                    value_sats: 1000,
-                    height: Some(10),
-                    timestamp: None,
-                },
-                crate::wallet::AddressUtxo {
-                    txid: "bb".into(),
-                    vout: 1,
-                    value_sats: 500,
-                    height: None,
-                    timestamp: None,
-                },
+                address_utxo("aa", 1000, Some(10)),
+                address_utxo("bb", 500, None),
             ],
             ..Default::default()
         };
@@ -2391,13 +2279,6 @@ mod tests {
     /// was.
     #[test]
     fn a_young_coinbase_coin_of_an_address_is_immature() {
-        let coin = |txid: &str, value_sats: u64, height: Option<u32>| crate::wallet::AddressUtxo {
-            txid: txid.into(),
-            vout: 0,
-            value_sats,
-            height,
-            timestamp: None,
-        };
         let reward = |txid: &str, height: u32| AddressTx {
             extras: Some(tx_extras::TxExtras {
                 is_coinbase: true,
@@ -2408,12 +2289,12 @@ mod tests {
         let state = AddressWatchState {
             utxos: vec![
                 // 99 confirmations at a tip of 1000: one block short.
-                coin("young", 5_000, Some(902)),
+                address_utxo("young", 5_000, Some(902)),
                 // 100 confirmations: spendable.
-                coin("ripe", 7_000, Some(901)),
-                coin("plain", 1_000, Some(1000)),
-                coin("unknown", 300, Some(1000)),
-                coin("waiting", 20, None),
+                address_utxo("ripe", 7_000, Some(901)),
+                address_utxo("plain", 1_000, Some(1000)),
+                address_utxo("unknown", 300, Some(1000)),
+                address_utxo("waiting", 20, None),
             ],
             txs: vec![
                 reward("young", 902),
@@ -2435,13 +2316,7 @@ mod tests {
     /// around to a small one.
     #[test]
     fn address_balance_never_overflows() {
-        let coin = |txid: &str, height: Option<u32>| crate::wallet::AddressUtxo {
-            txid: txid.into(),
-            vout: 0,
-            value_sats: u64::MAX,
-            height,
-            timestamp: None,
-        };
+        let coin = |txid: &str, height: Option<u32>| address_utxo(txid, u64::MAX, height);
         let state = AddressWatchState {
             utxos: vec![coin("aa", Some(1)), coin("bb", Some(2)), coin("cc", None)],
             txs: vec![
@@ -2454,6 +2329,20 @@ mod tests {
         assert_eq!(balance.confirmed, u64::MAX);
         assert_eq!(balance.total, u64::MAX);
         assert_eq!(balance.pending_net_sats, Some(i64::MAX));
+    }
+
+    fn address_utxo(
+        txid: &str,
+        value_sats: u64,
+        height: Option<u32>,
+    ) -> crate::wallet::AddressUtxo {
+        crate::wallet::AddressUtxo {
+            txid: txid.into(),
+            vout: 0,
+            value_sats,
+            height,
+            timestamp: None,
+        }
     }
 
     fn address_tx(txid: &str, net_sats: i64, height: Option<u32>) -> AddressTx {
@@ -2565,7 +2454,6 @@ mod tests {
         use bdk_wallet::bitcoin::hashes::Hash;
         use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
 
-        const EXTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
         let mut engine = bdk_wallet::Wallet::create_single(EXTERNAL)
             .network(bdk_wallet::bitcoin::Network::Signet)
             .create_wallet_no_persist()
