@@ -10,120 +10,114 @@
 //! every minute beside the Tor circuits of an onion backend would show
 //! the source this device's address, timed next to them: with an onion
 //! backend configured the request goes through the same Tor proxy, and
-//! when Tor cannot be had it does not go at all. Through Tor,
-//! mempool.space is asked at its onion alone: its site leaves most exit
-//! relays without an answer.
+//! when Tor cannot be had it does not go at all. Through Tor, a source
+//! is asked at its onion alone: the site of mempool.space leaves most
+//! exit relays without an answer.
+//!
+//! Two operators of the same software give the price, one after the
+//! other, in seven currencies. The others are converted from the dollar
+//! at the day's exchange rate ([`rates`]). None of them asks for a key,
+//! or for its name beside the figures.
 
 use serde::{Deserialize, Serialize};
 
-use crate::chain::public::MEMPOOL_ONION;
+use crate::chain::public::{EMZY_ONION, MEMPOOL_ONION};
 use crate::error::{CoreError, CoreResult};
 use crate::now_secs;
 
 mod keeper;
+mod rates;
 
-pub(crate) use keeper::{Failure, PriceKeeper, worth_storing};
+pub(crate) use keeper::{Failure, Plan, PriceKeeper, worth_storing};
 pub use keeper::{
     KEEP_SECS, MAX_BACKOFF_SECS, MAX_RETRY_AFTER_SECS, PriceReading, PriceTrouble, TroubleKind,
     backoff_secs,
 };
+pub(crate) use rates::DollarRates;
 
-/// Where each source answers. The public hosts, except in tests, which
-/// put a server of their own in their place.
+/// Where each source and the exchange rates answer. The public hosts,
+/// except in tests, which put a server of their own in their place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Endpoints {
-    /// Base of CoinGecko's API, up to `/api/v3`.
-    pub coingecko: String,
-    /// Base of mempool.space's API, up to `/api/v1`.
-    pub mempool: String,
-    /// The same API at mempool.space's onion.
-    pub mempool_onion: String,
+    pub mempool: Instance,
+    pub emzy: Instance,
+    /// Base of the exchange rates' API, up to `/v2`.
+    pub rates: String,
+}
+
+/// The two addresses of one mempool instance, each up to `/api/v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Instance {
+    pub site: String,
+    pub onion: String,
 }
 
 impl Default for Endpoints {
     fn default() -> Self {
         Endpoints {
-            coingecko: "https://api.coingecko.com/api/v3".to_owned(),
-            mempool: "https://mempool.space/api/v1".to_owned(),
-            mempool_onion: format!("{MEMPOOL_ONION}/v1"),
+            mempool: Instance {
+                site: "https://mempool.space/api/v1".to_owned(),
+                onion: format!("{MEMPOOL_ONION}/v1"),
+            },
+            emzy: Instance {
+                site: "https://mempool.emzy.de/api/v1".to_owned(),
+                onion: format!("{EMZY_ONION}/v1"),
+            },
+            rates: rates::RATES_BASE.to_owned(),
         }
     }
 }
 
 impl Endpoints {
-    /// Where mempool.space is asked by this route: its onion through a
-    /// Tor `proxy`, its site without one. Never one after the other.
-    fn mempool_by(&self, proxy: Option<&str>) -> &str {
+    /// Where `source` is asked by this route: its onion through a Tor
+    /// `proxy`, its site without one. Never one after the other.
+    fn base(&self, source: PriceSource, proxy: Option<&str>) -> &str {
+        let instance = match source {
+            PriceSource::MempoolSpace => &self.mempool,
+            PriceSource::MempoolEmzy => &self.emzy,
+        };
         match proxy {
-            Some(_) => &self.mempool_onion,
-            None => &self.mempool,
+            Some(_) => &instance.onion,
+            None => &instance.site,
         }
     }
 }
 
-/// Where the quote comes from. All endpoints are public and keyless.
+/// Who quoted a price. Both run mempool, the same software with the same
+/// answers, and both are among the operators the syncs of the automatic
+/// backend may already reach.
 ///
-/// Kraken was a source until its terms were read again: they forbid a
-/// third-party application that reads their data without their written
-/// consent. A vault that stored it reads it as mempool.space, which
-/// quotes the same seven currencies, so its other preferences stand.
+/// CoinGecko was a source, and Kraken before it. The first asks for its
+/// name beside every figure, the second for a written consent. A quote
+/// of theirs that a vault still holds does not read, and is let go: it
+/// could not be shown without the credit it came with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PriceSource {
-    Coingecko,
-    #[serde(alias = "kraken")]
     MempoolSpace,
+    MempoolEmzy,
 }
 
 impl PriceSource {
-    /// Display order: the default first.
-    pub const ALL: [PriceSource; 2] = [PriceSource::MempoolSpace, PriceSource::Coingecko];
+    /// The order they are asked in: the second only when the first gave
+    /// no price.
+    pub const ALL: [PriceSource; 2] = [PriceSource::MempoolSpace, PriceSource::MempoolEmzy];
 
     pub fn label(self) -> &'static str {
         match self {
-            PriceSource::Coingecko => "CoinGecko",
             PriceSource::MempoolSpace => "mempool.space",
+            PriceSource::MempoolEmzy => "mempool.emzy.de",
         }
     }
+}
 
-    /// The credit the source's terms ask for wherever its data is on
-    /// screen; `None` when they ask for none.
-    ///
-    /// CoinGecko's API terms ask for "Powered by CoinGecko", shown
-    /// prominently in a legible font; its attribution guide puts it
-    /// close to the data, above or below it, as a link to its site.
-    /// mempool.space asks for nothing.
-    pub fn credit(self) -> Option<Credit> {
-        match self {
-            PriceSource::Coingecko => Some(Credit {
-                text: "Powered by CoinGecko".to_owned(),
-                url: "https://www.coingecko.com".to_owned(),
-            }),
-            PriceSource::MempoolSpace => None,
-        }
-    }
-
-    /// Whether this source quotes a currency without an API key.
-    ///
-    /// mempool.space publishes seven; CoinGecko publishes them all.
-    pub fn supports_currency(self, currency: FiatCurrency) -> bool {
-        match self {
-            PriceSource::Coingecko => true,
-            PriceSource::MempoolSpace => currency.reach() == CurrencyReach::Every,
-        }
-    }
-
-    /// Chart ranges this source can serve without an API key.
-    ///
-    /// CoinGecko caps keyless history at 365 days. mempool.space serves
-    /// its whole history, a point an hour over the last years and a day
-    /// before: as fine for a day as for a lifetime.
-    pub fn supports(self, range: PriceRange) -> bool {
-        match self {
-            PriceSource::Coingecko => range != PriceRange::Max,
-            PriceSource::MempoolSpace => true,
-        }
-    }
+/// Whoever is asked for something a price needs. Each fails on its own,
+/// and is left alone on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Host {
+    Source(PriceSource),
+    /// The exchange rates.
+    Rates,
 }
 
 /// Time span of a price chart.
@@ -158,27 +152,20 @@ impl PriceRange {
     }
 }
 
-/// How many price sources quote a currency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CurrencyReach {
-    /// Every source quotes it: the seven mempool.space publishes.
-    Every,
-    /// CoinGecko alone quotes it.
-    CoingeckoOnly,
-}
-
 /// The one table behind [`FiatCurrency`]: variant, ISO 4217 code,
-/// English name, and which sources quote it. Order is display order.
+/// English name, and whether the sources quote it or it is converted.
+/// Order is display order.
 macro_rules! fiat_currencies {
-    ($($variant:ident, $code:literal, $name:literal, $reach:ident;)+) => {
+    ($($variant:ident, $code:literal, $name:literal, $converted:literal;)+) => {
         /// Display currencies offered in the settings.
         ///
-        /// The first seven are quoted by every source. The rest are the
+        /// The price sources quote the first seven. The rest are the
         /// currencies of the most populous countries and of the places
-        /// where Bitcoin is most used; CoinGecko is the only keyless
-        /// source that publishes them.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        /// where Bitcoin is most used: their price is the one in dollars
+        /// at the day's exchange rate.
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+        )]
         #[serde(rename_all = "snake_case")]
         pub enum FiatCurrency {
             $($variant,)+
@@ -203,10 +190,21 @@ macro_rules! fiat_currencies {
                 }
             }
 
-            /// Which sources quote this currency.
-            pub fn reach(self) -> CurrencyReach {
+            /// Whether its price is converted from the dollar, no price
+            /// source quoting it.
+            pub fn is_converted(self) -> bool {
                 match self {
-                    $(FiatCurrency::$variant => CurrencyReach::$reach,)+
+                    $(FiatCurrency::$variant => $converted,)+
+                }
+            }
+
+            /// The currency the sources are asked for: itself, or the
+            /// dollar it is converted from.
+            fn quoted_in(self) -> FiatCurrency {
+                if self.is_converted() {
+                    FiatCurrency::Usd
+                } else {
+                    self
                 }
             }
         }
@@ -214,36 +212,36 @@ macro_rules! fiat_currencies {
 }
 
 fiat_currencies! {
-    Eur, "EUR", "Euro", Every;
-    Usd, "USD", "US dollar", Every;
-    Gbp, "GBP", "Pound sterling", Every;
-    Chf, "CHF", "Swiss franc", Every;
-    Jpy, "JPY", "Japanese yen", Every;
-    Cad, "CAD", "Canadian dollar", Every;
-    Aud, "AUD", "Australian dollar", Every;
-    Inr, "INR", "Indian rupee", CoingeckoOnly;
-    Cny, "CNY", "Chinese yuan", CoingeckoOnly;
-    Brl, "BRL", "Brazilian real", CoingeckoOnly;
-    Ngn, "NGN", "Nigerian naira", CoingeckoOnly;
-    Idr, "IDR", "Indonesian rupiah", CoingeckoOnly;
-    Pkr, "PKR", "Pakistani rupee", CoingeckoOnly;
-    Bdt, "BDT", "Bangladeshi taka", CoingeckoOnly;
-    Rub, "RUB", "Russian ruble", CoingeckoOnly;
-    Mxn, "MXN", "Mexican peso", CoingeckoOnly;
-    Php, "PHP", "Philippine peso", CoingeckoOnly;
-    Vnd, "VND", "Vietnamese dong", CoingeckoOnly;
-    Try, "TRY", "Turkish lira", CoingeckoOnly;
-    Ars, "ARS", "Argentine peso", CoingeckoOnly;
-    Krw, "KRW", "South Korean won", CoingeckoOnly;
-    Zar, "ZAR", "South African rand", CoingeckoOnly;
-    Thb, "THB", "Thai baht", CoingeckoOnly;
-    Uah, "UAH", "Ukrainian hryvnia", CoingeckoOnly;
-    Pln, "PLN", "Polish zloty", CoingeckoOnly;
-    Sek, "SEK", "Swedish krona", CoingeckoOnly;
-    Sgd, "SGD", "Singapore dollar", CoingeckoOnly;
-    Hkd, "HKD", "Hong Kong dollar", CoingeckoOnly;
-    Aed, "AED", "UAE dirham", CoingeckoOnly;
-    Nzd, "NZD", "New Zealand dollar", CoingeckoOnly;
+    Eur, "EUR", "Euro", false;
+    Usd, "USD", "US dollar", false;
+    Gbp, "GBP", "Pound sterling", false;
+    Chf, "CHF", "Swiss franc", false;
+    Jpy, "JPY", "Japanese yen", false;
+    Cad, "CAD", "Canadian dollar", false;
+    Aud, "AUD", "Australian dollar", false;
+    Inr, "INR", "Indian rupee", true;
+    Cny, "CNY", "Chinese yuan", true;
+    Brl, "BRL", "Brazilian real", true;
+    Ngn, "NGN", "Nigerian naira", true;
+    Idr, "IDR", "Indonesian rupiah", true;
+    Pkr, "PKR", "Pakistani rupee", true;
+    Bdt, "BDT", "Bangladeshi taka", true;
+    Rub, "RUB", "Russian ruble", true;
+    Mxn, "MXN", "Mexican peso", true;
+    Php, "PHP", "Philippine peso", true;
+    Vnd, "VND", "Vietnamese dong", true;
+    Try, "TRY", "Turkish lira", true;
+    Ars, "ARS", "Argentine peso", true;
+    Krw, "KRW", "South Korean won", true;
+    Zar, "ZAR", "South African rand", true;
+    Thb, "THB", "Thai baht", true;
+    Uah, "UAH", "Ukrainian hryvnia", true;
+    Pln, "PLN", "Polish zloty", true;
+    Sek, "SEK", "Swedish krona", true;
+    Sgd, "SGD", "Singapore dollar", true;
+    Hkd, "HKD", "Hong Kong dollar", true;
+    Aed, "AED", "UAE dirham", true;
+    Nzd, "NZD", "New Zealand dollar", true;
 }
 
 /// How often the price is asked while the fiat value is on, and how
@@ -252,21 +250,24 @@ fiat_currencies! {
 /// that asks for no key.
 pub const REFRESH_SECS: u64 = 60;
 
-/// What the settings offer for the fiat value, and how often its price
-/// is asked: one table for both apps, which offer what it lists, in its
-/// order, and nothing it does not.
+/// What the settings offer for the fiat value, where its price comes
+/// from and how often it is asked: one table for both apps, which offer
+/// what it lists, in its order, and nothing it does not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriceTable {
-    /// Every currency on offer, in display order: the ones every source
-    /// quotes first.
+    /// Every currency on offer, in display order: the ones the sources
+    /// quote first.
     pub currencies: Vec<CurrencyEntry>,
-    /// Every source, in display order.
+    /// Who gives the price, in the order they are asked: the next one
+    /// only when those before it gave none.
     pub sources: Vec<SourceEntry>,
+    /// Who gives the exchange rate of a converted currency, by name.
+    pub rates_label: String,
     /// Seconds from one price to the next while the fiat value is on:
     /// [`REFRESH_SECS`]. A source that fails is asked less often than
     /// that, whatever the apps ask ([`PriceReading`]).
     pub refresh_secs: u64,
-    /// Seconds a price stands in while its source fails
+    /// Seconds a price stands in while no source gives one
     /// ([`KEEP_SECS`]): a chart an app keeps after a failed refresh is
     /// held no longer either.
     pub keep_secs: u64,
@@ -280,11 +281,9 @@ pub struct CurrencyEntry {
     pub code: String,
     /// Its English name.
     pub name: String,
-    /// How many sources quote it, which is how the settings group it.
-    pub reach: CurrencyReach,
-    /// The sources that quote it, in display order: the ones a settings
-    /// screen lets the user pick with it.
-    pub sources: Vec<PriceSource>,
+    /// Whether its price is the one in dollars at the day's exchange
+    /// rate ([`PriceTable::rates_label`]).
+    pub converted: bool,
 }
 
 /// One source of the [`PriceTable`].
@@ -293,25 +292,10 @@ pub struct SourceEntry {
     pub source: PriceSource,
     /// Its name, as it writes it.
     pub label: String,
-    /// The chart ranges it serves without a key, shortest first.
-    pub ranges: Vec<PriceRange>,
-    /// What its terms ask to be shown with its data
-    /// ([`PriceSource::credit`]): each screen that shows a price or an
-    /// amount it priced shows the credit once, under the data. `None`,
-    /// nothing is shown.
-    pub credit: Option<Credit>,
 }
 
-/// The credit a price source asks for beside its data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Credit {
-    /// Word for word, as its terms write it.
-    pub text: String,
-    /// The page the words link to, opened in the browser.
-    pub url: String,
-}
-
-/// The currencies and sources on offer, and how often a price is asked.
+/// The currencies on offer, who prices them, and how often a price is
+/// asked.
 pub fn price_table() -> PriceTable {
     PriceTable {
         currencies: FiatCurrency::ALL
@@ -320,11 +304,7 @@ pub fn price_table() -> PriceTable {
                 currency,
                 code: currency.code().to_owned(),
                 name: currency.name().to_owned(),
-                reach: currency.reach(),
-                sources: PriceSource::ALL
-                    .into_iter()
-                    .filter(|source| source.supports_currency(currency))
-                    .collect(),
+                converted: currency.is_converted(),
             })
             .collect(),
         sources: PriceSource::ALL
@@ -332,13 +312,9 @@ pub fn price_table() -> PriceTable {
             .map(|source| SourceEntry {
                 source,
                 label: source.label().to_owned(),
-                ranges: PriceRange::ALL
-                    .into_iter()
-                    .filter(|&range| source.supports(range))
-                    .collect(),
-                credit: source.credit(),
             })
             .collect(),
+        rates_label: rates::RATES_LABEL.to_owned(),
         refresh_secs: REFRESH_SECS,
         keep_secs: KEEP_SECS,
     }
@@ -350,6 +326,7 @@ pub struct PriceQuote {
     /// Price of 1 BTC in the currency.
     pub rate: f64,
     pub currency: FiatCurrency,
+    /// Who quoted it, in dollars for a converted currency.
     pub source: PriceSource,
     /// Unix timestamp, seconds, when the quote was fetched.
     pub at: u64,
@@ -448,8 +425,17 @@ impl From<Failure> for CoreError {
 const SPOT_MAX: usize = 64 << 10;
 /// Largest answer read for a history: the whole of mempool.space's in
 /// one currency, about 1.5 MiB late in 2026 and growing by some 400 KiB
-/// a year, fits five times over; CoinGecko's year is some 40 KiB.
+/// a year, fits five times over.
 const HISTORY_MAX: usize = 8 << 20;
+/// Largest answer read for a series of exchange rates, under 100 KiB
+/// late in 2026.
+const RATE_SERIES_MAX: usize = 1 << 20;
+
+/// Whether a figure can be a price or an exchange rate: whatever a host
+/// answers, two of them multiplied are still a number, and no zero.
+fn plausible(rate: f64) -> bool {
+    (1e-6..=1e12).contains(&rate)
+}
 
 fn price_error(detail: String) -> CoreError {
     CoreError::Sync {
@@ -458,76 +444,147 @@ fn price_error(detail: String) -> CoreError {
     }
 }
 
-/// A request not sent: the source asked to be left alone `secs` more.
-pub(crate) fn waiting_error(source: PriceSource, secs: u64) -> CoreError {
-    price_error(format!(
-        "{} asked to wait {secs} s more: nothing sent",
-        source.label()
-    ))
+/// A request not sent: whoever it needs asked to be left alone `secs`
+/// more.
+pub(crate) fn waiting_error(secs: u64) -> CoreError {
+    price_error(format!("asked to wait {secs} s more: nothing sent"))
 }
 
-/// Refuses a currency the source does not quote, before anything is
-/// sent or any route resolved.
-pub(crate) fn check_quote(source: PriceSource, currency: FiatCurrency) -> CoreResult<()> {
-    if !source.supports_currency(currency) {
-        return Err(price_error(format!(
-            "{} does not quote {}",
-            source.label(),
-            currency.code()
-        )));
+/// How long a source may keep silent before the next one is asked for the
+/// price, in seconds, in the clear then through Tor, where a first
+/// circuit that leads nowhere takes a quarter of a minute to give up on.
+const TURN_SECS: (u64, u64) = (8, 20);
+
+/// The same for a whole series, a megabyte and a half to read. The
+/// exchange rates have as long: nobody stands in for them, and the price
+/// waits for their answer.
+const LONG_TURN_SECS: (u64, u64) = (15, 45);
+
+/// The seconds of `turn` on the route taken.
+fn turn_secs(turn: (u64, u64), proxy: Option<&str>) -> u64 {
+    if proxy.is_some() { turn.1 } else { turn.0 }
+}
+
+/// What `asking` brings within `secs`, or a host that did not answer.
+async fn within<T>(
+    secs: u64,
+    asking: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    tokio::time::timeout(std::time::Duration::from_secs(secs), asking)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Failure {
+                kind: TroubleKind::Unreachable,
+                retry_after: None,
+                detail: format!("no answer within {secs} s"),
+            })
+        })
+}
+
+/// Asks `sources` in turn until one answers, with whoever failed before
+/// it. One that keeps silent past `secs` leaves its place to the next;
+/// the last has the whole time of a request.
+async fn first_answer<T, F>(
+    sources: &[PriceSource],
+    secs: u64,
+    ask: impl Fn(PriceSource) -> F,
+) -> (Vec<(Host, Failure)>, Option<T>)
+where
+    F: Future<Output = Result<T, Failure>>,
+{
+    let mut failures = Vec::new();
+    for (index, &source) in sources.iter().enumerate() {
+        let answer = if index + 1 == sources.len() {
+            ask(source).await
+        } else {
+            within(secs, ask(source)).await
+        };
+        match answer {
+            Ok(given) => return (failures, Some(given)),
+            Err(failure) => failures.push((Host::Source(source), failure)),
+        }
     }
-    Ok(())
+    (failures, None)
 }
 
-/// Refuses a range or a currency the source cannot serve, before
-/// anything is sent or any route resolved.
-pub(crate) fn check_history(
-    source: PriceSource,
+/// What one round of asks brought.
+#[derive(Debug, Default)]
+pub(crate) struct Round {
+    /// Whoever failed, in the order asked. A price may have come all the
+    /// same, from the next source.
+    pub failures: Vec<(Host, Failure)>,
+    /// The price, in the currency the sources were asked for.
+    pub quote: Option<PriceQuote>,
+    /// The rates of the day, when they were asked for.
+    pub rates: Option<DollarRates>,
+}
+
+impl Round {
+    /// A round that sent nothing: Tor is needed and cannot be had.
+    pub fn without_tor(sources: &[PriceSource], detail: String) -> Self {
+        let failure = Failure {
+            kind: TroubleKind::Tor,
+            retry_after: None,
+            detail,
+        };
+        Round {
+            failures: sources
+                .iter()
+                .map(|&source| (Host::Source(source), failure.clone()))
+                .collect(),
+            ..Round::default()
+        }
+    }
+}
+
+/// Asks for the current BTC price in `currency`, through `proxy` when
+/// the manager resolved one: `sources` in turn until one gives it, and
+/// at the same time the rates of the day when `with_rates`.
+pub(crate) async fn ask(
     currency: FiatCurrency,
-    range: PriceRange,
-) -> CoreResult<()> {
-    if !source.supports(range) {
-        return Err(price_error(format!(
-            "{} cannot serve this range",
-            source.label()
-        )));
+    sources: &[PriceSource],
+    with_rates: bool,
+    proxy: Option<&str>,
+    endpoints: &Endpoints,
+) -> Round {
+    let quoting = first_answer(sources, turn_secs(TURN_SECS, proxy), |source| {
+        quote_from(source, currency.quoted_in(), proxy, endpoints)
+    });
+    let rating = async {
+        if with_rates {
+            let asking = rates_of_the_day(currency, proxy, endpoints);
+            Some(within(turn_secs(LONG_TURN_SECS, proxy), asking).await)
+        } else {
+            None
+        }
+    };
+    let ((mut failures, quote), rated) = tokio::join!(quoting, rating);
+    let rates = match rated {
+        Some(Err(failure)) => {
+            failures.push((Host::Rates, failure));
+            None
+        }
+        Some(Ok(rates)) => Some(rates),
+        None => None,
+    };
+    Round {
+        failures,
+        quote,
+        rates,
     }
-    check_quote(source, currency)
 }
 
-/// Fetches the current BTC price from one source, through `proxy` when
-/// the manager resolved one. The source must quote the currency
-/// ([`PriceSource::supports_currency`]); the preferences never hold a
-/// pair that does not.
-pub(crate) async fn fetch_price(
+/// The price `source` gives in `currency`, one it quotes.
+async fn quote_from(
     source: PriceSource,
     currency: FiatCurrency,
     proxy: Option<&str>,
     endpoints: &Endpoints,
 ) -> Result<PriceQuote, Failure> {
-    check_quote(source, currency).map_err(|e| refused(e.to_string()))?;
-    let shape = || refused("unexpected response shape".to_owned());
-    let rate = match source {
-        PriceSource::Coingecko => {
-            let code = currency.code().to_lowercase();
-            let value = get_json(
-                &format!(
-                    "{}/simple/price?ids=bitcoin&vs_currencies={code}",
-                    endpoints.coingecko
-                ),
-                proxy,
-                SPOT_MAX,
-            )
-            .await?;
-            value["bitcoin"][&code].as_f64().ok_or_else(shape)?
-        }
-        PriceSource::MempoolSpace => {
-            let base = endpoints.mempool_by(proxy);
-            let value = get_json(&format!("{base}/prices"), proxy, SPOT_MAX).await?;
-            value[currency.code()].as_f64().ok_or_else(shape)?
-        }
-    };
-    if !rate.is_finite() || rate <= 0.0 {
+    let base = endpoints.base(source, proxy);
+    let value = get_json(&format!("{base}/prices"), proxy, SPOT_MAX).await?;
+    let rate = value[currency.code()].as_f64().ok_or_else(misshapen)?;
+    if !plausible(rate) {
         return Err(refused(format!("implausible rate {rate}")));
     }
     Ok(PriceQuote {
@@ -536,6 +593,23 @@ pub(crate) async fn fetch_price(
         source,
         at: now_secs(),
     })
+}
+
+/// The exchange rates of the day, `currency`'s among them: an answer
+/// without it is none, and the rates had before stand in.
+async fn rates_of_the_day(
+    currency: FiatCurrency,
+    proxy: Option<&str>,
+    endpoints: &Endpoints,
+) -> Result<DollarRates, Failure> {
+    let value = get_json(&rates::latest_url(&endpoints.rates), proxy, SPOT_MAX).await?;
+    rates::parse_latest(&value, now_secs())
+        .filter(|rates| rates.rates.contains_key(&currency))
+        .ok_or_else(misshapen)
+}
+
+fn misshapen() -> Failure {
+    refused("unexpected response shape".to_owned())
 }
 
 // --- history -----------------------------------------------------------
@@ -554,7 +628,6 @@ pub struct PricePoint {
 pub struct PriceHistory {
     pub points: Vec<PricePoint>,
     pub currency: FiatCurrency,
-    pub source: PriceSource,
     pub range: PriceRange,
     /// Unix timestamp, seconds, when the series was fetched.
     pub at: u64,
@@ -563,45 +636,52 @@ pub struct PriceHistory {
 /// Enough for a chart at any width; series are thinned above this.
 const MAX_POINTS: usize = 480;
 
-/// Fetches a BTC price series from one source, through `proxy` when
-/// the manager resolved one. The source must support the range
-/// (`PriceSource::supports`); callers hide unsupported ranges.
-/// `closing`, the last quote of the pair, closes mempool.space's hourly
-/// series (see [`closed_by`]).
-pub(crate) async fn fetch_price_history(
-    source: PriceSource,
+/// Asks for a BTC price series, through `proxy` when the manager
+/// resolved one: `sources` in turn until one gives it, and the series of
+/// the rates at the same time for a converted currency. `closing`, the
+/// last quote in the currency, ends the hourly series (see
+/// [`closed_by`]). Whoever failed on the way comes beside the outcome.
+pub(crate) async fn ask_history(
     currency: FiatCurrency,
     range: PriceRange,
+    sources: &[PriceSource],
+    closing: Option<&PriceQuote>,
     proxy: Option<&str>,
     endpoints: &Endpoints,
-    closing: Option<&PriceQuote>,
-) -> Result<PriceHistory, Failure> {
-    check_history(source, currency, range).map_err(|e| refused(e.to_string()))?;
-    let mut points = match source {
-        PriceSource::Coingecko => {
-            let days = match range {
-                PriceRange::Day => "1",
-                PriceRange::Week => "7",
-                PriceRange::Month => "30",
-                PriceRange::Year | PriceRange::Max => "365",
-            };
-            let code = currency.code().to_lowercase();
-            let value = get_json(
-                &format!(
-                    "{}/coins/bitcoin/market_chart?vs_currency={code}&days={days}",
-                    endpoints.coingecko
-                ),
-                proxy,
-                HISTORY_MAX,
-            )
-            .await?;
-            parse_coingecko_history(&value).map_err(|e| refused(e.to_string()))?
-        }
-        PriceSource::MempoolSpace => {
-            let series = mempool_series(currency, proxy, endpoints).await?;
-            closed_by(&series, closing)
+    archive: &Archive,
+) -> (Vec<(Host, Failure)>, Result<PriceHistory, Failure>) {
+    let pricing = first_answer(sources, turn_secs(LONG_TURN_SECS, proxy), |source| {
+        price_series(source, currency.quoted_in(), proxy, endpoints, archive)
+    });
+    let rating = async {
+        if currency.is_converted() {
+            Some(rate_series(currency, range, proxy, endpoints, archive).await)
+        } else {
+            None
         }
     };
+    let ((mut failures, prices), rated) = tokio::join!(pricing, rating);
+    let points = match (prices, rated) {
+        (Some(prices), None) => prices.to_vec(),
+        (Some(prices), Some(Ok(rates))) => rates::converted(&prices, &rates),
+        (_, rated) => {
+            if let Some(Err(failure)) = rated {
+                failures.push((Host::Rates, failure));
+            }
+            let last = failures.last().map(|(_, failure)| failure.clone());
+            return (failures, Err(last.unwrap_or_else(misshapen)));
+        }
+    };
+    let history = charted(closed_by(points, closing), currency, range);
+    (failures, history)
+}
+
+/// The points of `range`, thinned to what a chart shows.
+fn charted(
+    mut points: Vec<PricePoint>,
+    currency: FiatCurrency,
+    range: PriceRange,
+) -> Result<PriceHistory, Failure> {
     points.retain(|p| p.rate.is_finite() && p.rate > 0.0);
     points.sort_by_key(|p| p.t);
     points.dedup_by_key(|p| p.t);
@@ -617,104 +697,113 @@ pub(crate) async fn fetch_price_history(
     Ok(PriceHistory {
         points,
         currency,
-        source,
         range,
         at: now,
     })
 }
 
-/// CoinGecko market_chart: `{"prices": [[ms, price], ...]}`.
-fn parse_coingecko_history(value: &serde_json::Value) -> CoreResult<Vec<PricePoint>> {
-    let rows = value["prices"]
-        .as_array()
-        .ok_or_else(|| price_error("unexpected response shape".to_owned()))?;
-    Ok(rows
-        .iter()
-        .filter_map(|row| {
-            let ms = row.get(0)?.as_f64()?;
-            let rate = row.get(1)?.as_f64()?;
-            Some(PricePoint {
-                t: (ms / 1000.0) as u64,
-                rate,
-            })
-        })
-        .collect())
-}
+/// How long a whole series of prices is kept: it gains a point an hour,
+/// and its API has no parameter that bounds the period, so a day or a
+/// week of it would otherwise cost the whole series, near 1.5 MB, at
+/// each ask.
+const PRICE_SERIES_SECS: u64 = 3600;
 
-/// How long mempool.space's whole series of a currency is kept: it gains
-/// a point an hour, and its API has no parameter that bounds the period,
-/// so a day or a week of it would otherwise cost the whole series, near
-/// 1.5 MB, at each ask.
-const MEMPOOL_SERIES_SECS: u64 = 3600;
-
-/// The series last read of each currency, with when it was read. In
-/// memory only: what a public endpoint answers everyone.
-static MEMPOOL_SERIES: SeriesCache = SeriesCache::new();
-
-/// A whole series, shared between the cache and its readers.
+/// A whole series, shared between the archive and its readers.
 type Series = std::sync::Arc<Vec<PricePoint>>;
 
-/// A series per currency, kept [`MEMPOOL_SERIES_SECS`].
-struct SeriesCache(std::sync::Mutex<Vec<(FiatCurrency, u64, Series)>>);
+/// What a kept series is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Prices in a quoted currency, whoever gave them.
+    Prices(FiatCurrency),
+    /// Rates of a converted one.
+    Rates(FiatCurrency, rates::Span),
+}
 
-impl SeriesCache {
-    const fn new() -> Self {
-        SeriesCache(std::sync::Mutex::new(Vec::new()))
+impl Kept {
+    /// How long the series serves before it is asked again.
+    fn secs(self) -> u64 {
+        match self {
+            Kept::Prices(_) => PRICE_SERIES_SECS,
+            Kept::Rates(..) => rates::RATES_REFRESH_SECS,
+        }
+    }
+}
+
+/// The series last read, each with when it was read. In memory only:
+/// what a public endpoint answers everyone.
+#[derive(Debug, Default)]
+pub(crate) struct Archive(std::sync::Mutex<Vec<(Kept, u64, Series)>>);
+
+impl Archive {
+    fn held(&self) -> std::sync::MutexGuard<'_, Vec<(Kept, u64, Series)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The series of `currency`, if read less than the time it is kept
+    /// The series of `what`, if read less than the time it is kept
     /// before `now`.
-    fn fresh(&self, currency: FiatCurrency, now: u64) -> Option<Series> {
-        let held = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.iter()
-            .find(|(kept, at, _)| {
-                *kept == currency && now.saturating_sub(*at) < MEMPOOL_SERIES_SECS
-            })
+    fn fresh(&self, what: Kept, now: u64) -> Option<Series> {
+        self.held()
+            .iter()
+            .find(|(kept, at, _)| *kept == what && now.saturating_sub(*at) < what.secs())
             .map(|(_, _, series)| series.clone())
     }
 
-    fn keep(&self, currency: FiatCurrency, now: u64, series: Series) {
-        let mut held = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.retain(|(kept, _, _)| *kept != currency);
-        held.push((currency, now, series));
+    fn keep(&self, what: Kept, now: u64, series: Series) {
+        let mut held = self.held();
+        held.retain(|(kept, _, _)| *kept != what);
+        held.push((what, now, series));
     }
 }
 
-/// mempool.space's whole series in `currency`, from the cache while it
-/// holds, else asked and kept.
-async fn mempool_series(
+/// The whole series of prices in `currency`, one `source` quotes, from
+/// the archive while it holds, else asked and kept.
+async fn price_series(
+    source: PriceSource,
     currency: FiatCurrency,
     proxy: Option<&str>,
     endpoints: &Endpoints,
+    archive: &Archive,
 ) -> Result<Series, Failure> {
-    let now = now_secs();
-    if let Some(series) = MEMPOOL_SERIES.fresh(currency, now) {
+    let (what, now) = (Kept::Prices(currency), now_secs());
+    if let Some(series) = archive.fresh(what, now) {
         return Ok(series);
     }
-    let value = get_json(
-        &mempool_history_url(endpoints.mempool_by(proxy), currency),
-        proxy,
-        HISTORY_MAX,
-    )
-    .await?;
-    let series = std::sync::Arc::new(
-        parse_mempool_history(&value, currency).map_err(|e| refused(e.to_string()))?,
-    );
-    MEMPOOL_SERIES.keep(currency, now, series.clone());
+    let url = history_url(endpoints.base(source, proxy), currency);
+    let value = get_json(&url, proxy, HISTORY_MAX).await?;
+    let series = parse_history(&value, currency).ok_or_else(misshapen)?;
+    let series = std::sync::Arc::new(series);
+    archive.keep(what, now, series.clone());
     Ok(series)
 }
 
-/// The series with the last quote as its last point: mempool.space's
-/// hourly series ends up to an hour before the price shown beside the
-/// chart. With no quote kept, the series stays as it is.
-fn closed_by(series: &[PricePoint], now: Option<&PriceQuote>) -> Vec<PricePoint> {
-    let mut points = series.to_vec();
+/// The rates of a converted currency over what `range` needs, from the
+/// archive while it holds, else asked and kept.
+async fn rate_series(
+    currency: FiatCurrency,
+    range: PriceRange,
+    proxy: Option<&str>,
+    endpoints: &Endpoints,
+    archive: &Archive,
+) -> Result<Series, Failure> {
+    let span = rates::Span::of(range);
+    let (what, now) = (Kept::Rates(currency, span), now_secs());
+    if let Some(series) = archive.fresh(what, now) {
+        return Ok(series);
+    }
+    let url = rates::series_url(&endpoints.rates, currency, span, now);
+    let value = get_json(&url, proxy, RATE_SERIES_MAX).await?;
+    let series = std::sync::Arc::new(rates::parse_series(&value).ok_or_else(misshapen)?);
+    archive.keep(what, now, series.clone());
+    Ok(series)
+}
+
+/// The series with the last quote as its last point: the hourly series
+/// ends up to an hour before the price shown beside the chart. With no
+/// quote kept, the series stays as it is.
+fn closed_by(mut points: Vec<PricePoint>, now: Option<&PriceQuote>) -> Vec<PricePoint> {
     if let Some(now) = now {
         points.push(PricePoint {
             t: now.at,
@@ -724,29 +813,26 @@ fn closed_by(series: &[PricePoint], now: Option<&PriceQuote>) -> Vec<PricePoint>
     points
 }
 
-/// mempool.space's whole history in the one currency on screen. With no
-/// `currency`, a documented parameter, it answers every currency it
-/// serves; with one, that currency and the dollar.
-fn mempool_history_url(base: &str, currency: FiatCurrency) -> String {
+/// The whole history in one currency. With no `currency`, a documented
+/// parameter, a source answers every currency it serves; with one, that
+/// currency and the dollar.
+fn history_url(base: &str, currency: FiatCurrency) -> String {
     format!("{base}/historical-price?currency={}", currency.code())
 }
 
-/// mempool.space historical prices: `{"prices": [{"time": s, "USD": n, ...}]}`.
-fn parse_mempool_history(
-    value: &serde_json::Value,
-    currency: FiatCurrency,
-) -> CoreResult<Vec<PricePoint>> {
-    let rows = value["prices"]
-        .as_array()
-        .ok_or_else(|| price_error("unexpected response shape".to_owned()))?;
-    Ok(rows
+/// A source's historical prices: `{"prices": [{"time": s, "USD": n, ...}]}`,
+/// with -1 where it has none.
+fn parse_history(value: &serde_json::Value, currency: FiatCurrency) -> Option<Vec<PricePoint>> {
+    let points: Vec<PricePoint> = value["prices"]
+        .as_array()?
         .iter()
         .filter_map(|row| {
             let t = row["time"].as_u64()?;
-            let rate = row[currency.code()].as_f64()?;
+            let rate = row[currency.code()].as_f64().filter(|rate| *rate > 0.0)?;
             Some(PricePoint { t, rate })
         })
-        .collect())
+        .collect();
+    (!points.is_empty()).then_some(points)
 }
 
 /// Thins a sorted series to at most `max` points, keeping both ends.
@@ -817,34 +903,12 @@ mod tests {
         assert_eq!(serde_json::to_string(&PriceRange::Day).unwrap(), "\"day\"");
     }
 
-    /// CoinGecko's terms ask for its credit beside its data, word for
-    /// word, linked to its site; mempool.space asks for none. The table
-    /// carries it with each source.
+    /// CoinGecko and Kraken left the sources: neither reads as one.
     #[test]
-    fn a_source_gives_the_credit_its_terms_ask_for() {
-        let credit = PriceSource::Coingecko.credit().unwrap();
-        assert_eq!(credit.text, "Powered by CoinGecko");
-        assert_eq!(credit.url, "https://www.coingecko.com");
-        assert_eq!(PriceSource::MempoolSpace.credit(), None);
-        for entry in price_table().sources {
-            assert_eq!(entry.credit, entry.source.credit());
+    fn a_source_that_left_reads_as_none() {
+        for gone in ["\"coingecko\"", "\"kraken\""] {
+            assert!(serde_json::from_str::<PriceSource>(gone).is_err(), "{gone}");
         }
-        assert_eq!(
-            serde_json::to_value(price_table().sources[1].credit.clone()).unwrap(),
-            serde_json::json!({"text": "Powered by CoinGecko", "url": "https://www.coingecko.com"})
-        );
-    }
-
-    /// Kraken left the sources: a vault or an app that still spells it
-    /// reads mempool.space, which quotes the same seven currencies, and
-    /// nothing writes it again.
-    #[test]
-    fn kraken_reads_as_mempool_space() {
-        assert_eq!(
-            serde_json::from_str::<PriceSource>("\"kraken\"").unwrap(),
-            PriceSource::MempoolSpace
-        );
-        assert!(serde_json::from_str::<PriceSource>("\"bitstamp\"").is_err());
     }
 
     #[test]
@@ -869,9 +933,8 @@ mod tests {
         }
     }
 
-    /// The table lists every currency and every source in display
-    /// order, each currency with the sources that quote it and each
-    /// source with the ranges it serves.
+    /// The table lists every currency in display order, the quoted ones
+    /// first, and who prices them in the order they are asked.
     #[test]
     fn the_table_is_the_one_behind_the_types() {
         let table = price_table();
@@ -883,156 +946,72 @@ mod tests {
             .map(|entry| entry.currency)
             .collect();
         assert_eq!(currencies, FiatCurrency::ALL);
-        for entry in &table.currencies {
-            assert_eq!(entry.code, entry.currency.code());
-            assert!(!entry.name.is_empty());
-            assert_eq!(entry.reach, entry.currency.reach());
-            for source in PriceSource::ALL {
-                assert_eq!(
-                    entry.sources.contains(&source),
-                    source.supports_currency(entry.currency),
-                    "{} from {source:?}",
-                    entry.code
-                );
-            }
-        }
-        let sources: Vec<PriceSource> = table.sources.iter().map(|entry| entry.source).collect();
-        assert_eq!(sources, PriceSource::ALL);
-        let mempool = &table.sources[0];
-        assert_eq!(mempool.label, "mempool.space");
-        assert_eq!(mempool.ranges, PriceRange::ALL);
+        let quoted: Vec<&str> = table
+            .currencies
+            .iter()
+            .take_while(|entry| !entry.converted)
+            .map(|entry| entry.code.as_str())
+            .collect();
+        assert_eq!(quoted, ["EUR", "USD", "GBP", "CHF", "JPY", "CAD", "AUD"]);
+        assert!(table.currencies[7..].iter().all(|entry| entry.converted));
         assert_eq!(
-            serde_json::to_value(&table.currencies[0]).unwrap(),
+            serde_json::to_value(&table.sources).unwrap(),
+            serde_json::json!([
+                {"source": "mempool_space", "label": "mempool.space"},
+                {"source": "mempool_emzy", "label": "mempool.emzy.de"},
+            ])
+        );
+        assert_eq!(table.rates_label, "Frankfurter");
+        assert_eq!(
+            serde_json::to_value(&table.currencies[7]).unwrap(),
             serde_json::json!({
-                "currency": "eur",
-                "code": "EUR",
-                "name": "Euro",
-                "reach": "every",
-                "sources": ["mempool_space", "coingecko"],
+                "currency": "inr",
+                "code": "INR",
+                "name": "Indian rupee",
+                "converted": true,
             })
         );
     }
 
+    /// A series of prices is kept an hour, one of rates half a day, each
+    /// apart from the others.
     #[test]
-    fn every_source_quotes_the_seven_shared_currencies() {
-        let shared: Vec<&FiatCurrency> = FiatCurrency::ALL
-            .iter()
-            .filter(|c| c.reach() == CurrencyReach::Every)
-            .collect();
-        assert_eq!(shared.len(), 7);
-        for currency in &shared {
-            for source in PriceSource::ALL {
-                assert!(
-                    source.supports_currency(**currency),
-                    "{source:?} misses {}",
-                    currency.code()
-                );
-            }
-        }
-        // The shared seven come first: the settings list them before the
-        // ones only one source can serve.
-        assert!(
-            FiatCurrency::ALL[..7]
-                .iter()
-                .all(|c| c.reach() == CurrencyReach::Every)
-        );
-    }
-
-    #[test]
-    fn the_wider_list_is_coingecko_alone() {
-        let wide: Vec<&FiatCurrency> = FiatCurrency::ALL
-            .iter()
-            .filter(|c| c.reach() == CurrencyReach::CoingeckoOnly)
-            .collect();
-        assert!(wide.len() >= 20, "the wider list is too thin");
-        for currency in wide {
-            assert!(PriceSource::Coingecko.supports_currency(*currency));
-            assert!(!PriceSource::MempoolSpace.supports_currency(*currency));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_source_refuses_a_currency_it_does_not_quote() {
-        // Refused before any request goes out.
-        let public = Endpoints::default();
-        let error = fetch_price(PriceSource::MempoolSpace, FiatCurrency::Inr, None, &public)
-            .await
-            .unwrap_err()
-            .detail;
-        assert!(error.contains("INR"), "{error}");
-        assert!(
-            fetch_price_history(
-                PriceSource::MempoolSpace,
-                FiatCurrency::Ngn,
-                PriceRange::Year,
-                None,
-                &public,
-                None,
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn range_support_matches_keyless_capabilities() {
-        assert!(PriceSource::Coingecko.supports(PriceRange::Day));
-        assert!(!PriceSource::Coingecko.supports(PriceRange::Max));
-        // Every range has a source.
-        for range in PriceRange::ALL {
-            assert!(PriceSource::MempoolSpace.supports(range), "{range:?}");
-        }
-    }
-
-    #[test]
-    fn coingecko_history_parses() {
-        let value = serde_json::json!({
-            "prices": [[1700000000000.0_f64, 35000.5], [1700003600000.0_f64, 35100.0]],
-            "market_caps": [], "total_volumes": []
-        });
-        let points = parse_coingecko_history(&value).unwrap();
-        assert_eq!(points.len(), 2);
-        assert_eq!(points[0].t, 1_700_000_000);
-        assert_eq!(points[0].rate, 35000.5);
-    }
-
-    /// A currency's series is kept an hour, then asked again; another
-    /// currency's is its own.
-    #[test]
-    fn a_series_is_kept_an_hour() {
-        let cache = SeriesCache::new();
+    fn a_series_is_kept_for_its_time() {
+        let archive = Archive::default();
         let series = std::sync::Arc::new(vec![PricePoint { t: 1, rate: 2.0 }]);
-        cache.keep(FiatCurrency::Eur, 1_000, series.clone());
-        assert_eq!(cache.fresh(FiatCurrency::Eur, 1_000 + 3_599), Some(series));
-        assert_eq!(cache.fresh(FiatCurrency::Eur, 1_000 + 3_600), None);
-        assert_eq!(cache.fresh(FiatCurrency::Usd, 1_000), None);
+        let euros = Kept::Prices(FiatCurrency::Eur);
+        archive.keep(euros, 1_000, series.clone());
+        assert_eq!(archive.fresh(euros, 1_000 + 3_599), Some(series.clone()));
+        assert_eq!(archive.fresh(euros, 1_000 + 3_600), None);
+        assert_eq!(archive.fresh(Kept::Prices(FiatCurrency::Usd), 1_000), None);
+
+        let year = Kept::Rates(FiatCurrency::Inr, rates::Span::Year);
+        archive.keep(year, 1_000, series.clone());
+        assert_eq!(archive.fresh(year, 1_000 + 12 * 3_600 - 1), Some(series));
+        let whole = Kept::Rates(FiatCurrency::Inr, rates::Span::Whole);
+        assert_eq!(archive.fresh(whole, 1_000), None);
+
         // Kept again, the new one stands alone.
         let newer = std::sync::Arc::new(vec![PricePoint { t: 2, rate: 3.0 }]);
-        cache.keep(FiatCurrency::Eur, 5_000, newer.clone());
-        assert_eq!(cache.fresh(FiatCurrency::Eur, 5_001), Some(newer));
-        assert_eq!(cache.0.lock().unwrap().len(), 1);
+        archive.keep(euros, 5_000, newer.clone());
+        assert_eq!(archive.fresh(euros, 5_001), Some(newer));
+        assert_eq!(archive.held().len(), 2);
     }
 
     /// The price now closes the series, after its last hourly point.
     #[test]
     fn the_price_now_closes_the_series() {
-        let series = [
-            PricePoint {
-                t: 3_600,
-                rate: 1.0,
-            },
-            PricePoint {
-                t: 7_200,
-                rate: 2.0,
-            },
-        ];
+        let series = vec![PricePoint {
+            t: 7_200,
+            rate: 2.0,
+        }];
         let now = PriceQuote {
             rate: 2.5,
             currency: FiatCurrency::Eur,
             source: PriceSource::MempoolSpace,
             at: 9_000,
         };
-        let closed = closed_by(&series, Some(&now));
+        let closed = closed_by(series.clone(), Some(&now));
         assert_eq!(
             closed.last(),
             Some(&PricePoint {
@@ -1040,39 +1019,35 @@ mod tests {
                 rate: 2.5
             })
         );
-        assert_eq!(closed.len(), 3);
-        assert_eq!(closed_by(&series, None), series);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed_by(series.clone(), None), series);
     }
 
     /// The history is asked in the currency on screen alone.
     #[test]
-    fn mempool_history_asks_for_one_currency() {
-        let base = Endpoints::default().mempool;
+    fn a_history_asks_for_one_currency() {
         assert_eq!(
-            mempool_history_url(&base, FiatCurrency::Eur),
+            history_url(&Endpoints::default().mempool.site, FiatCurrency::Eur),
             "https://mempool.space/api/v1/historical-price?currency=EUR"
         );
-        for currency in FiatCurrency::ALL {
-            if PriceSource::MempoolSpace.supports_currency(*currency) {
-                assert!(mempool_history_url(&base, *currency).ends_with(currency.code()));
-            }
-        }
     }
 
+    /// A point without the currency, which a source writes -1, is none.
     #[test]
-    fn mempool_history_reads_the_requested_currency() {
+    fn a_history_reads_the_requested_currency() {
         let value = serde_json::json!({
             "prices": [
-                {"time": 1700000000, "USD": 35000.0, "EUR": 32000.0},
-                {"time": 1700086400, "USD": 35500.0, "EUR": 32400.0}
+                {"time": 1700086400, "USD": 35500.0, "EUR": 32400.0},
+                {"time": 1279497600, "USD": 0.08, "EUR": -1}
             ],
             "exchangeRates": {}
         });
-        let points = parse_mempool_history(&value, FiatCurrency::Eur).unwrap();
-        assert_eq!(points.len(), 2);
-        assert_eq!(points[0].rate, 32000.0);
-        let usd = parse_mempool_history(&value, FiatCurrency::Usd).unwrap();
-        assert_eq!(usd[1].rate, 35500.0);
+        let points = parse_history(&value, FiatCurrency::Eur).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].rate, 32400.0);
+        let usd = parse_history(&value, FiatCurrency::Usd).unwrap();
+        assert_eq!(usd.len(), 2);
+        assert_eq!(parse_history(&value, FiatCurrency::Jpy), None);
     }
 
     #[test]
@@ -1091,102 +1066,55 @@ mod tests {
         assert_eq!(thin_series(points[..10].to_vec(), 480).len(), 10);
     }
 
+    /// Both sources and the rates answer today, in every currency on
+    /// offer, and the two sources agree.
     #[tokio::test]
     #[ignore = "talks to public price APIs"]
-    async fn sources_answer_with_plausible_rates() {
-        // Some networks block individual providers; require that every
-        // reachable source gives a plausible rate and at least one is
-        // reachable at all.
-        let mut reachable = 0;
-        for source in PriceSource::ALL {
-            match fetch_price(source, FiatCurrency::Eur, None, &Endpoints::default()).await {
-                Ok(quote) => {
-                    reachable += 1;
-                    assert!(quote.rate > 1_000.0, "{source:?} gave {}", quote.rate);
-                }
-                Err(error) => eprintln!("{source:?} unreachable: {error:?}"),
+    async fn every_listed_currency_is_really_priced() {
+        let endpoints = Endpoints::default();
+        for quoted in FiatCurrency::ALL.iter().filter(|c| !c.is_converted()) {
+            let mut given = Vec::new();
+            for source in PriceSource::ALL {
+                let quote = quote_from(source, *quoted, None, &endpoints).await;
+                given.push(quote.unwrap_or_else(|e| panic!("{source:?} {quoted:?}: {e:?}")));
             }
+            let apart = (given[0].rate - given[1].rate).abs() / given[0].rate;
+            assert!(apart < 0.03, "{quoted:?}: {given:?}");
         }
-        assert!(reachable >= 1, "no price source reachable");
-    }
-
-    /// Cross-checks the table against the live APIs: every currency
-    /// listed must actually come back with a rate.
-    ///
-    /// One request per source, never one per currency: the keyless
-    /// CoinGecko endpoint rate-limits a burst within seconds, and
-    /// sweeping thirty codes one by one would test the limiter instead
-    /// of the table.
-    #[tokio::test]
-    #[ignore = "talks to public price APIs"]
-    async fn every_listed_currency_is_really_quoted() {
-        let codes: Vec<String> = FiatCurrency::ALL
-            .iter()
-            .map(|c| c.code().to_lowercase())
-            .collect();
-        let value = get_json(
-            &format!(
-                "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies={}",
-                codes.join(",")
-            ),
-            None,
-            SPOT_MAX,
-        )
-        .await
-        .expect("CoinGecko unreachable");
-        for code in &codes {
-            let rate = value["bitcoin"][code].as_f64();
-            assert!(rate.is_some_and(|r| r > 100.0), "CoinGecko misses {code}");
-        }
-
-        // The seven shared ones, from mempool.space.
-        let mempool = get_json("https://mempool.space/api/v1/prices", None, SPOT_MAX)
+        let rates = rates_of_the_day(FiatCurrency::Inr, None, &endpoints)
             .await
-            .expect("mempool.space unreachable");
-        for currency in FiatCurrency::ALL {
-            if currency.reach() != CurrencyReach::Every {
-                continue;
-            }
+            .unwrap();
+        for converted in FiatCurrency::ALL.iter().filter(|c| c.is_converted()) {
             assert!(
-                mempool[currency.code()].as_f64().is_some_and(|r| r > 100.0),
-                "mempool.space misses {}",
-                currency.code()
+                rates.rate(*converted, now_secs()).is_some(),
+                "{} has no rate",
+                converted.code()
             );
         }
     }
 
+    /// Every range answers, in a quoted currency from each source and in
+    /// a converted one.
     #[tokio::test]
     #[ignore = "talks to public price APIs"]
     async fn histories_answer_with_plausible_series() {
-        let mut reachable = 0;
-        for source in PriceSource::ALL {
+        let endpoints = Endpoints::default();
+        let asks = [
+            (FiatCurrency::Eur, PriceSource::MempoolSpace),
+            (FiatCurrency::Eur, PriceSource::MempoolEmzy),
+            (FiatCurrency::Ars, PriceSource::MempoolSpace),
+        ];
+        for (currency, source) in asks {
+            let archive = Archive::default();
             for range in PriceRange::ALL {
-                if !source.supports(range) {
-                    continue;
-                }
-                match fetch_price_history(
-                    source,
-                    FiatCurrency::Usd,
-                    range,
-                    None,
-                    &Endpoints::default(),
-                    None,
-                )
-                .await
-                {
-                    Ok(history) => {
-                        reachable += 1;
-                        assert!(history.points.len() >= 2, "{source:?} {range:?} too short");
-                        assert!(history.points.len() <= MAX_POINTS);
-                        assert!(
-                            history.points.windows(2).all(|w| w[0].t < w[1].t),
-                            "{source:?} {range:?} not sorted"
-                        );
-                    }
-                    Err(error) => eprintln!("{source:?} {range:?} unreachable: {error:?}"),
-                }
+                let (_, history) =
+                    ask_history(currency, range, &[source], None, None, &endpoints, &archive).await;
+                let points = history
+                    .unwrap_or_else(|e| panic!("{currency:?} {source:?} {range:?}: {e:?}"))
+                    .points;
+                assert!((2..=MAX_POINTS).contains(&points.len()), "{range:?}");
+                assert!(points.windows(2).all(|w| w[0].t < w[1].t), "{range:?}");
             }
         }
-        assert!(reachable >= 1, "no history source reachable");
     }
 }

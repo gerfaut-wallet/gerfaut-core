@@ -4,7 +4,6 @@
     "masked": false,
     "fiat": false,
     "fiat_currency": "eur",
-    "price_source": "mempool_space",
     "notify_new_tx": false,
     "notify_timelocks": false,
     "explorer_ack": false
@@ -14,7 +13,6 @@
     "masked": true,
     "fiat": true,
     "fiat_currency": "chf",
-    "price_source": "mempool_space",
     "notify_new_tx": true,
     "notify_timelocks": true,
     "explorer_ack": true

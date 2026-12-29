@@ -14,7 +14,7 @@ use gerfaut_core::input::qr;
 use gerfaut_core::input::{RecognizedKind, ScriptKind};
 use gerfaut_core::lock::LockKind;
 use gerfaut_core::prefs::{Preferences, Unit};
-use gerfaut_core::price::{FiatCurrency, PriceSource};
+use gerfaut_core::price::FiatCurrency;
 use gerfaut_core::store::VaultKey;
 use gerfaut_core::wallet::meta::{CachedTotals, WalletIcon, WalletKind, WalletMeta};
 use gerfaut_core::{ErrorCode, Network, WalletManager};
@@ -235,7 +235,6 @@ async fn assert_v0_1_0_vault(manager: &WalletManager) {
             masked: true,
             fiat: true,
             fiat_currency: FiatCurrency::Usd,
-            price_source: PriceSource::Coingecko,
             notify_new_tx: true,
             notify_timelocks: false,
             explorer_ack: true,

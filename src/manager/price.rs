@@ -5,8 +5,8 @@ use crate::chain::tor::TorUse;
 use crate::error::{CoreError, CoreResult};
 use crate::now_secs;
 use crate::price::{
-    self, Endpoints, Failure, PriceHistory, PriceKeeper, PriceQuote, PriceRange, PriceReading,
-    TroubleKind,
+    self, Archive, DollarRates, Endpoints, Plan, PriceHistory, PriceKeeper, PriceQuote, PriceRange,
+    PriceReading, Round,
 };
 
 use super::WalletManager;
@@ -14,10 +14,12 @@ use super::WalletManager;
 /// What the manager keeps of the price.
 #[derive(Debug, Default)]
 pub(crate) struct PriceDesk {
-    /// The last quotes and the holds of failing sources, and where the
-    /// sources answer. Held for a few instructions, never across an
-    /// await: a chart never waits on a price request under way.
+    /// The last quotes, the rates and the holds of failing hosts, and
+    /// where each of them answers. Held for a few instructions, never
+    /// across an await: a chart never waits on a price request under way.
     books: std::sync::Mutex<Books>,
+    /// The series the charts were last drawn from.
+    archive: Archive,
     /// Held by the one price request under way, across it: asks that
     /// come together wait for it, then read what it brought.
     asking: tokio::sync::Mutex<()>,
@@ -27,6 +29,8 @@ pub(crate) struct PriceDesk {
 struct Books {
     keeper: PriceKeeper,
     endpoints: Endpoints,
+    /// Whether the keeper was given what the vault kept.
+    restored: bool,
 }
 
 impl PriceDesk {
@@ -39,12 +43,12 @@ impl PriceDesk {
 
 #[cfg(test)]
 impl PriceDesk {
-    /// Puts a source of the test's own in place of a public one.
+    /// Puts a host of the test's own in place of a public one.
     pub(crate) fn point(&self, change: impl FnOnce(&mut Endpoints)) {
         change(&mut self.books().endpoints);
     }
 
-    /// The clock moving on for the quotes kept: see
+    /// The clock moving on for what is kept: see
     /// [`PriceKeeper::age_by`].
     pub(crate) fn age_by(&self, secs: u64) {
         self.books().keeper.age_by(secs);
@@ -52,33 +56,38 @@ impl PriceDesk {
 }
 
 impl WalletManager {
-    /// The BTC price, in the currency and from the source the
-    /// preferences name ([`crate::prefs::Preferences`]), as the screens
-    /// should show it. The apps ask every [`price::REFRESH_SECS`], and
-    /// only while something on screen shows it: the fiat value, or a
-    /// widget placed for it.
+    /// The BTC price in the currency the preferences name
+    /// ([`crate::prefs::Preferences`]), as the screens should show it.
+    /// The apps ask every [`price::REFRESH_SECS`], and only while
+    /// something on screen shows it: the fiat value, or a widget placed
+    /// for it.
     ///
-    /// The source is not asked at each call. A quote seconds old is
-    /// answered again, and a source that failed is left alone for a
-    /// wait that doubles at each failure, or the one it named: the
-    /// reading then says why, and keeps the last quote for a while
+    /// The sources are asked in turn until one gives it. A currency none
+    /// of them quotes is converted from the dollar, at the exchange rate
+    /// of the day.
+    ///
+    /// They are not asked at each call. A quote seconds old is answered
+    /// again, and a source that failed is left alone for a wait that
+    /// doubles at each failure, or the one it named. When none is left to
+    /// ask, the reading says why, and keeps the last quote for a while
     /// ([`PriceReading::Kept`]). Calls that come together share one
-    /// request. The vault keeps the last quote across restarts, so the
-    /// first ask after one that fails still has it to show.
+    /// round. The vault keeps the last quote and the last rates across
+    /// restarts, so the first ask after one that fails still has a price
+    /// to show.
     ///
     /// It takes the route the update check takes: through the Tor proxy
     /// a sync would resolve when [`Self::uses_tor`] says so; when that
     /// proxy cannot be had nothing is sent, and the reading says
-    /// [`TroubleKind::Tor`]. A change of that route while a source is
+    /// [`price::TroubleKind::Tor`]. A change of that route while a source is
     /// asked drops the request, which goes again on the new one.
     pub async fn fetch_price(&self) -> CoreResult<PriceReading> {
         self.read_price(false).await
     }
 
     /// [`Self::fetch_price`] at a person's request, the "Try again" of
-    /// the settings: the source is asked now, however long it was left
-    /// alone, unless it asked for the wait itself (a rate limit), which
-    /// is kept.
+    /// the settings: the sources are asked now, however long they were
+    /// left alone, but for one that asked for the wait itself (a rate
+    /// limit), which is kept.
     pub async fn retry_price(&self) -> CoreResult<PriceReading> {
         self.read_price(true).await
     }
@@ -88,135 +97,138 @@ impl WalletManager {
         // Read once the turn is ours: an ask that waited on another
         // prices what the preferences say now, not what they said when
         // it began to wait.
-        let preferences = self.preferences().await;
-        let (source, currency) = (preferences.price_source, preferences.fiat_currency);
-        price::check_quote(source, currency)?;
-        if !self.prices.books().keeper.knows(source, currency) {
-            self.restore_price().await;
-        }
-        let endpoints = {
+        let currency = self.preferences().await.fiat_currency;
+        self.restore_price().await;
+        let (sources, rates, endpoints) = {
             let books = self.prices.books();
-            if let Some(reading) =
-                books
-                    .keeper
-                    .answer_without_asking(source, currency, now_secs(), forced)
-            {
-                return Ok(reading);
+            match books.keeper.plan(currency, now_secs(), forced) {
+                Plan::Answer(reading) => return Ok(reading),
+                Plan::Ask { sources, rates } => (sources, rates, books.endpoints.clone()),
             }
-            books.endpoints.clone()
         };
-        let endpoints = &endpoints;
-        let asked = self
+        let (sources, endpoints) = (&sources, &endpoints);
+        let round = self
             .on_current_side_route(|| async move {
                 match self.beside_syncs_proxy(TorUse::Price).await {
                     Ok(proxy) => {
-                        Ok(price::fetch_price(source, currency, proxy.as_deref(), endpoints).await)
+                        let proxy = proxy.as_deref();
+                        Ok(price::ask(currency, sources, rates, proxy, endpoints).await)
                     }
-                    Err(CoreError::Tor(detail)) => Ok(Err(Failure {
-                        kind: TroubleKind::Tor,
-                        retry_after: None,
-                        detail,
-                    })),
+                    Err(CoreError::Tor(detail)) => Ok(Round::without_tor(sources, detail)),
                     Err(other) => Err(other),
                 }
             })
             .await?;
-        match asked {
-            Ok(quote) => {
-                let reading = self.prices.books().keeper.answered(quote.clone());
-                self.store_price(quote).await;
-                Ok(reading)
-            }
-            Err(failure) => {
-                Ok(self
-                    .prices
-                    .books()
-                    .keeper
-                    .failed(source, currency, &failure, now_secs()))
-            }
-        }
+        let rates = round.rates.clone();
+        let reading = self
+            .prices
+            .books()
+            .keeper
+            .settle(currency, round, now_secs());
+        let quote = match &reading {
+            PriceReading::Fresh { quote } => Some(quote.clone()),
+            PriceReading::Kept { .. } | PriceReading::Missing { .. } => None,
+        };
+        self.store_price(quote, rates).await;
+        Ok(reading)
     }
 
-    /// Hands the keeper the quote the vault kept from an earlier run: a
+    /// Hands the keeper, once, what the vault kept from an earlier run: a
     /// restart without network still has a price to show, with its age,
-    /// while the source is asked. The keeper files it under its own
-    /// pair, so a quote of another pair shows nowhere else.
+    /// while the sources are asked. The quote is filed under its own
+    /// currency, so it shows in no other.
     async fn restore_price(&self) {
-        let stored = self.state.lock().await.payload.price.clone();
-        if let Some(quote) = stored {
-            self.prices.books().keeper.restore(quote);
+        if self.prices.books().restored {
+            return;
         }
+        let (quote, rates) = {
+            let state = self.state.lock().await;
+            (
+                state.payload.price.clone(),
+                state.payload.dollar_rates.clone(),
+            )
+        };
+        let mut books = self.prices.books();
+        books.keeper.restore(quote, rates);
+        books.restored = true;
     }
 
-    /// Keeps `quote` in the vault for the next run, when it is worth a
-    /// rewrite ([`price::worth_storing`]). A vault that cannot be
-    /// written costs the next restart its price, nothing more.
-    async fn store_price(&self, quote: PriceQuote) {
+    /// Keeps what was just answered in the vault for the next run: the
+    /// rates, had twice a day, and the quote when it is worth a rewrite
+    /// ([`price::worth_storing`]). A vault that cannot be written costs
+    /// the next restart its price, nothing more.
+    async fn store_price(&self, quote: Option<PriceQuote>, rates: Option<DollarRates>) {
         let mut state = self.state.lock().await;
-        if !price::worth_storing(state.payload.price.as_ref(), &quote) {
+        let quote = quote.filter(|quote| price::worth_storing(state.payload.price.as_ref(), quote));
+        if quote.is_none() && rates.is_none() {
             return;
         }
         if let Err(error) = state.commit(|payload| {
-            payload.price = Some(quote);
+            if let Some(quote) = quote {
+                payload.price = Some(quote);
+            }
+            if let Some(rates) = rates {
+                payload.dollar_rates = Some(rates);
+            }
             Ok(())
         }) {
             log::warn!("the last price could not be kept for the next run: {error}");
         }
     }
 
-    /// A BTC price series over `range`, by the same preferences and the
-    /// same route as [`Self::fetch_price`]. A range the source cannot
-    /// serve is refused first, with nothing resolved and nothing sent;
-    /// so is a series from a source that asked to be left alone, until
-    /// its wait is over. A rate limit met here holds the price too.
+    /// A BTC price series over `range`, in the same currency and by the
+    /// same route as [`Self::fetch_price`]. In a converted one, each
+    /// point takes the exchange rate of its own day.
     ///
-    /// mempool.space's hourly series is closed by the last quote the
-    /// price kept, at its own time, rather than by a request of its own
-    /// that nothing would hold back.
+    /// A source that asked to be left alone is not asked, and with none
+    /// left to ask the series is refused, with nothing resolved and
+    /// nothing sent. A wait asked for here holds the price too.
+    ///
+    /// The hourly series is closed by the last quote the price kept, at
+    /// its own time, rather than by a request of its own that nothing
+    /// would hold back.
     pub async fn fetch_price_history(&self, range: PriceRange) -> CoreResult<PriceHistory> {
-        let preferences = self.preferences().await;
-        let (source, currency) = (preferences.price_source, preferences.fiat_currency);
-        price::check_history(source, currency, range)?;
-        let (endpoints, closing) = {
+        let currency = self.preferences().await.fiat_currency;
+        let (sources, endpoints, closing) = {
             let books = self.prices.books();
             let now = now_secs();
-            if let Some(until) = books.keeper.source_wait(source, now) {
-                return Err(price::waiting_error(source, until.saturating_sub(now)));
-            }
+            let sources = books
+                .keeper
+                .sources_for_a_chart(currency, now)
+                .map_err(|until| price::waiting_error(until.saturating_sub(now)))?;
             (
+                sources,
                 books.endpoints.clone(),
-                books.keeper.latest(source, currency, now),
+                books.keeper.latest(currency, now),
             )
         };
-        let (endpoints, closing) = (&endpoints, closing.as_ref());
-        let asked = self
+        let (sources, endpoints, closing) = (&sources, &endpoints, closing.as_ref());
+        let (failures, history) = self
             .on_current_side_route(|| async move {
                 let proxy = self.beside_syncs_proxy(TorUse::Price).await?;
                 Ok::<_, CoreError>(
-                    price::fetch_price_history(
-                        source,
+                    price::ask_history(
                         currency,
                         range,
+                        sources,
+                        closing,
                         proxy.as_deref(),
                         endpoints,
-                        closing,
+                        &self.prices.archive,
                     )
                     .await,
                 )
             })
             .await?;
-        match asked {
-            Ok(history) => Ok(history),
-            Err(failure) => {
-                if failure.kind == TroubleKind::RateLimited {
-                    self.prices
-                        .books()
-                        .keeper
-                        .note_wait(source, &failure, now_secs());
-                }
-                Err(failure.into())
+        for (host, failure) in &failures {
+            if failure.asks_to_wait() {
+                self.prices
+                    .books()
+                    .keeper
+                    .note_wait(*host, failure, now_secs());
             }
         }
+        Ok(history?)
     }
 }
 

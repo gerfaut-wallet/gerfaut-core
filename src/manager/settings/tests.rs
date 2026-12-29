@@ -1225,12 +1225,12 @@ async fn a_secret_typed_as_a_host_is_refused_by_every_call() {
     assert!(settings.electrum_certs.is_empty());
 }
 
-/// The preferences both apps keep are changed one field at a time, kept
-/// across a restart, and never left on a pair no source quotes.
+/// The preferences both apps keep are changed one field at a time, and
+/// kept across a restart.
 #[tokio::test]
 async fn the_shared_preferences_are_typed_and_persisted() {
     use crate::prefs::{Preferences, PreferencesChange, Unit};
-    use crate::price::{FiatCurrency, PriceSource};
+    use crate::price::FiatCurrency;
 
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -1246,7 +1246,7 @@ async fn the_shared_preferences_are_typed_and_persisted() {
     assert_eq!(stored.unit, Unit::Sats);
     let stored = manager
         .set_preferences(PreferencesChange {
-            price_source: Some(PriceSource::MempoolSpace),
+            fiat: Some(true),
             masked: Some(true),
             ..PreferencesChange::default()
         })
@@ -1256,8 +1256,6 @@ async fn the_shared_preferences_are_typed_and_persisted() {
     assert_eq!(stored.unit, Unit::Sats);
     assert!(stored.masked);
 
-    // The currency wins, the source follows, in what is stored and in
-    // what is answered.
     let stored = manager
         .set_preferences(PreferencesChange {
             fiat_currency: Some(FiatCurrency::Brl),
@@ -1266,7 +1264,7 @@ async fn the_shared_preferences_are_typed_and_persisted() {
         .await
         .unwrap();
     assert_eq!(stored.fiat_currency, FiatCurrency::Brl);
-    assert_eq!(stored.price_source, PriceSource::Coingecko);
+    assert!(stored.fiat);
     assert_eq!(manager.preferences().await, stored);
     assert_eq!(manager.settings().await.preferences, stored);
 

@@ -22,7 +22,7 @@ use crate::error::VaultError;
 use crate::lock::AppLock;
 use crate::network::Network;
 use crate::prefs::Preferences;
-use crate::price::PriceQuote;
+use crate::price::{DollarRates, PriceQuote};
 use crate::timelock::{TimelockAlerts, TimelockMarks};
 use crate::updates::UpdateRecord;
 use crate::wallet::AddressWatchState;
@@ -339,16 +339,24 @@ pub struct VaultPayload {
     /// and from vaults written before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) broadcasts: Vec<RecentBroadcast>,
-    /// The last fiat price the source gave, for the pair in use, so a
+    /// The last fiat price a source gave, in the currency in use, so a
     /// restart without network still has one to show. Absent until a
     /// price was had, and from vaults written before; one this version
-    /// cannot read (a newer currency or source) is let go.
+    /// cannot read (a newer currency, a source that left) is let go.
     #[serde(
         default,
         deserialize_with = "readable_quote",
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) price: Option<PriceQuote>,
+    /// The exchange rates last had, for a price in a currency converted
+    /// from the dollar. Absent and let go like the price above.
+    #[serde(
+        default,
+        deserialize_with = "readable_rates",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) dollar_rates: Option<DollarRates>,
 }
 
 /// A stored quote, or none when it cannot be read: losing it costs a
@@ -360,6 +368,17 @@ fn readable_quote<'de, D: serde::Deserializer<'de>>(
     Ok(stored
         .and_then(|value| serde_json::from_value::<PriceQuote>(value).ok())
         .filter(|quote| quote.rate.is_finite() && quote.rate > 0.0))
+}
+
+/// The stored rates, or none when they cannot be read, as with
+/// [`readable_quote`].
+fn readable_rates<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DollarRates>, D::Error> {
+    let stored = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(stored
+        .and_then(|value| serde_json::from_value::<DollarRates>(value).ok())
+        .filter(DollarRates::is_sound))
 }
 
 impl Default for VaultPayload {
@@ -374,6 +393,7 @@ impl Default for VaultPayload {
             updates: UpdateRecord::default(),
             broadcasts: Vec::new(),
             price: None,
+            dollar_rates: None,
         }
     }
 }
@@ -1218,14 +1238,14 @@ mod tests {
     }
 
     /// The last price is read back with its currency, source and time;
-    /// one this version cannot read (a newer currency, a broken rate) is
-    /// let go, and the vault opens all the same.
+    /// one this version cannot read (a newer currency, a source that
+    /// left, a broken rate) is let go, and the vault opens all the same.
     #[test]
     fn a_stored_price_is_read_back_or_let_go() {
         let quote = PriceQuote {
             rate: 84_000.5,
             currency: crate::price::FiatCurrency::Eur,
-            source: crate::price::PriceSource::Coingecko,
+            source: crate::price::PriceSource::MempoolSpace,
             at: 1_800_000_000,
         };
         let opened = |price: serde_json::Value| {
@@ -1247,11 +1267,46 @@ mod tests {
         let mut newer = serde_json::to_value(&quote).unwrap();
         newer["currency"] = "ZZZ".into();
         assert_eq!(opened(newer), None);
+        // What a version that asked CoinGecko kept: its price is not
+        // shown without the credit it came with.
+        let mut left = serde_json::to_value(&quote).unwrap();
+        left["source"] = "coingecko".into();
+        assert_eq!(opened(left), None);
         let mut broken = serde_json::to_value(&quote).unwrap();
         broken["rate"] = (-1.0).into();
         assert_eq!(opened(broken), None);
         assert_eq!(opened(serde_json::json!("84000")), None);
         assert_eq!(opened(serde_json::Value::Null), None);
+    }
+
+    /// The exchange rates are read back the same way, or let go whole:
+    /// a rate that is no rate, or a currency only a later version knows.
+    #[test]
+    fn stored_rates_are_read_back_or_let_go() {
+        let opened = |rates: serde_json::Value| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gerfaut.vault");
+            let mut stored: serde_json::Value = serde_json::from_str(VAULT_WITH_PREMIUM).unwrap();
+            stored["dollar_rates"] = rates;
+            let sealed = cipher::seal(stored.to_string().as_bytes(), &key()).unwrap();
+            std::fs::write(&path, sealed).unwrap();
+            let (vault, payload) = Vault::open_or_create(&path, key()).unwrap();
+            assert_eq!(payload.wallets[0].meta.id, "0000-test");
+            vault.save(&payload).unwrap();
+            assert_eq!(vault.load().unwrap().dollar_rates, payload.dollar_rates);
+            payload.dollar_rates
+        };
+        let kept = opened(serde_json::json!({"at": 1_800_000_000, "rates": {"inr": 93.4}}));
+        let inr = crate::price::FiatCurrency::Inr;
+        assert_eq!(kept.unwrap().rate(inr, 1_800_000_000), Some(93.4));
+        for unread in [
+            serde_json::json!({"at": 1_800_000_000, "rates": {"inr": 0.0}}),
+            serde_json::json!({"at": 1_800_000_000, "rates": {"zzz": 2.0}}),
+            serde_json::json!([]),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(opened(unread.clone()), None, "{unread}");
+        }
     }
 
     /// A vault with a Premium account that cannot be written back at the
@@ -1793,7 +1848,7 @@ mod tests {
     #[test]
     fn a_vault_before_the_preferences_record_keeps_them() {
         use crate::prefs::Unit;
-        use crate::price::{FiatCurrency, PriceSource};
+        use crate::price::FiatCurrency;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gerfaut.vault");
@@ -1804,8 +1859,6 @@ mod tests {
             masked: true,
             fiat: true,
             fiat_currency: FiatCurrency::Chf,
-            // Kraken left the sources: mempool.space quotes the same.
-            price_source: PriceSource::MempoolSpace,
             notify_new_tx: true,
             notify_timelocks: false,
             explorer_ack: true,
@@ -1861,39 +1914,13 @@ mod tests {
         assert_eq!(vault.load().unwrap().settings.preferences.unit, Unit::Btc);
     }
 
-    /// A vault whose preferences hold a currency and no source, as a
-    /// record written by hand or by a build that kept no source would,
-    /// opens on a source that quotes it.
+    /// A vault from when the source of the price was a choice opens with
+    /// every setting it holds, its currency first, and the source is not
+    /// written back.
     #[test]
-    fn a_vault_on_a_currency_alone_opens_on_a_source_that_quotes_it() {
-        use crate::price::{FiatCurrency, PriceSource};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gerfaut.vault");
-        let (vault, payload) = Vault::open_or_create(&path, key()).unwrap();
-        vault.save(&payload).unwrap();
-        drop(vault);
-        let plaintext = cipher::unseal(&std::fs::read(&path).unwrap(), &key()).unwrap();
-        let mut written: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
-        written["settings"]["preferences"] =
-            serde_json::json!({"fiat": true, "fiat_currency": "inr"});
-        let sealed = cipher::seal(&serde_json::to_vec(&written).unwrap(), &key()).unwrap();
-        std::fs::write(&path, sealed).unwrap();
-
-        let (_, reopened) = Vault::open_or_create(&path, key()).unwrap();
-        let preferences = reopened.settings.preferences;
-        assert!(preferences.fiat);
-        assert_eq!(preferences.fiat_currency, FiatCurrency::Inr);
-        assert_eq!(preferences.price_source, PriceSource::Coingecko);
-    }
-
-    /// A vault whose preferences record names Kraken, which left the
-    /// price sources, opens: the source reads as mempool.space, and
-    /// every other setting it holds stands.
-    #[test]
-    fn a_vault_on_kraken_opens_on_mempool_space() {
+    fn a_vault_that_names_a_price_source_keeps_its_settings() {
         use crate::prefs::Unit;
-        use crate::price::{FiatCurrency, PriceSource};
+        use crate::price::FiatCurrency;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gerfaut.vault");
@@ -1903,8 +1930,7 @@ mod tests {
             unit: Unit::Sats,
             masked: true,
             fiat: true,
-            fiat_currency: FiatCurrency::Gbp,
-            price_source: PriceSource::MempoolSpace,
+            fiat_currency: FiatCurrency::Inr,
             notify_new_tx: true,
             notify_timelocks: false,
             explorer_ack: true,
@@ -1916,17 +1942,23 @@ mod tests {
         vault.save(&payload).unwrap();
         drop(vault);
 
-        // What an earlier build wrote: the same record, on Kraken.
-        let plaintext = cipher::unseal(&std::fs::read(&path).unwrap(), &key()).unwrap();
-        let mut written: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
-        written["settings"]["preferences"]["price_source"] = "kraken".into();
-        let sealed = cipher::seal(&serde_json::to_vec(&written).unwrap(), &key()).unwrap();
-        std::fs::write(&path, sealed).unwrap();
+        let read = || -> serde_json::Value {
+            let plaintext = cipher::unseal(&std::fs::read(&path).unwrap(), &key()).unwrap();
+            serde_json::from_slice(&plaintext).unwrap()
+        };
+        for source in ["coingecko", "kraken"] {
+            let mut written = read();
+            written["settings"]["preferences"]["price_source"] = source.into();
+            let sealed = cipher::seal(&serde_json::to_vec(&written).unwrap(), &key()).unwrap();
+            std::fs::write(&path, sealed).unwrap();
 
-        let (_, reopened) = Vault::open_or_create(&path, key()).unwrap();
-        assert_eq!(reopened.settings.preferences, payload.settings.preferences);
-        assert_eq!(reopened.settings.app_prefs, payload.settings.app_prefs);
-        assert_eq!(reopened.settings.active_network, Network::Signet);
+            let (vault, reopened) = Vault::open_or_create(&path, key()).unwrap();
+            assert_eq!(reopened.settings.preferences, payload.settings.preferences);
+            assert_eq!(reopened.settings.app_prefs, payload.settings.app_prefs);
+            assert_eq!(reopened.settings.active_network, Network::Signet);
+            vault.save(&reopened).unwrap();
+            assert_eq!(read()["settings"]["preferences"].get("price_source"), None);
+        }
     }
 
     #[test]
