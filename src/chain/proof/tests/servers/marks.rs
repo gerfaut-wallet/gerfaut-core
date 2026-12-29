@@ -156,10 +156,11 @@ fn a_block_chains_to_the_first_mark_from_it() {
             "{height}"
         );
     }
-    let last = (963_647, last_checkpoint().block_hash());
-    assert_eq!(mark_for(Network::Mainnet, 963_585), Some(last));
-    assert_eq!(mark_for(Network::Mainnet, 963_647), Some(last));
-    assert_eq!(mark_for(Network::Mainnet, 963_648), None);
+    let (top, newest) = last_checkpoint();
+    let last = (top, newest.block_hash());
+    assert_eq!(mark_for(Network::Mainnet, top - 62), Some(last));
+    assert_eq!(mark_for(Network::Mainnet, top), Some(last));
+    assert_eq!(mark_for(Network::Mainnet, top + 1), None);
     assert_eq!(mark_for(Network::Mainnet, u32::MAX), None);
     for network in [Network::Testnet4, Network::Signet, Network::Regtest] {
         assert_eq!(mark_for(network, 1), None);
@@ -171,10 +172,10 @@ fn a_block_chains_to_the_first_mark_from_it() {
     // lowest block, and the block past the table alone.
     let reads = HeaderReads::of(
         Network::Mainnet,
-        [500_050, 500_031, 500_030, 500_050, 963_648],
+        [500_050, 500_031, 500_030, 500_050, top + 1],
     );
     assert_eq!(reads.runs, [(500_030, 1), (500_031, 63)]);
-    assert_eq!(reads.alone, [963_648]);
+    assert_eq!(reads.alone, [top + 1]);
 }
 
 /// The real run of an old block confirms it: one request of 63 headers
