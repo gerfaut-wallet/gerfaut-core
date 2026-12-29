@@ -243,15 +243,16 @@ impl WalletManager {
     /// are tried in order until one answers, the server of a running
     /// live watch first: see `sync_wallet_read`.
     ///
-    /// Every revealed script is looked at, and nothing the wallet holds
-    /// is fetched again. An Electrum server is asked for the history of
-    /// each script, a list of txids cheaper than any check. An Esplora
-    /// server is asked for the counters of each script first, and for
-    /// its history only when they moved; the first sync of a wallet
-    /// since the vault was opened, and one a day after that, also lists
-    /// the unconfirmed transactions of each script that has some, since
-    /// a replacement paying the same amount leaves the counters as they
-    /// were.
+    /// Every revealed script is looked at, and those a transaction found
+    /// on the way pays, change spent again on another device among them;
+    /// nothing the wallet holds is fetched again. An Electrum server is
+    /// asked for the history of each script, a list of txids cheaper than
+    /// any check. An Esplora server is asked for the counters of each
+    /// script first, and for its history only when they moved; the first
+    /// sync of a wallet since the vault was opened, and one a day after
+    /// that, also lists the unconfirmed transactions of each script that
+    /// has some, since a replacement paying the same amount leaves the
+    /// counters as they were.
     pub async fn sync_wallet(&self, id: &str) -> CoreResult<SyncReport> {
         self.sync_wallet_with(id, &Spare::default()).await
     }
@@ -1400,6 +1401,8 @@ fn finish_sync(
     Ok(())
 }
 
+#[cfg(test)]
+mod chained;
 mod foretold;
 mod state;
 #[cfg(test)]

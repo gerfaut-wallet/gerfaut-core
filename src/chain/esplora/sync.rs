@@ -23,7 +23,10 @@
 //!
 //! A transaction the wallet holds is not taken again, only where it now
 //! stands. The keychains walked past what the wallet knows are read
-//! whole, as before: those scripts are empty, or new to the wallet.
+//! whole, as before: those scripts are empty, or new to the wallet. So
+//! is a script of the wallet's that a transaction read here pays, and
+//! that the plan left out ([`crate::chain::ours`]): change spent since
+//! the last sync leads to the transaction spending it.
 //!
 //! A confirmation the wallet does not hold in the same block is proven
 //! before it is taken ([`prove`]): its merkle branch, and the header of
@@ -48,6 +51,7 @@ use futures_util::future::try_join_all;
 
 use super::page::PageTx;
 use super::{Client, Counts, PAGE, PARALLEL_REQUESTS};
+use crate::chain::ours::Ours;
 use crate::chain::proof::{
     Branch, HeaderReads, Proof, above_the_tip, chain_to_mark, chained, chains_up_to,
     check_confirmation, esplora_chains, height, recheck, work_proves,
@@ -190,10 +194,11 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
         scans,
         stop_gap,
         reading,
-        held,
+        mut held,
         // Esplora gives no status to check a history against.
         told: _,
     } = plan;
+    let mut ours = std::mem::take(&mut held.ours);
     // Before any history, and so never past it: the tip of the answer
     // is what the wallet counts itself synced up to.
     let limit = height_limit(network, start_time);
@@ -312,9 +317,30 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
             found.take(read);
         }
     }
+    covered.extend(moved);
+
+    // Then the scripts the transactions read pay, and what those lead
+    // to: each is read once, and the last link pays none unread.
+    loop {
+        let mut paid = ours.paid_by(&found.update.txs);
+        paid.retain(|script| covered.insert(script.clone()));
+        if paid.is_empty() {
+            break;
+        }
+        for batch in paid.chunks(PARALLEL_REQUESTS) {
+            let mut reads = Vec::with_capacity(batch.len());
+            for script in batch {
+                reads.push(read_scanned(client, script, &held, meeting.height));
+            }
+            for read in try_join_all(reads).await? {
+                found.take(read);
+            }
+        }
+    }
+    ours.reveal(&mut last_active);
 
     let mut update = found.update;
-    check_spent(client, &held, &covered, &update).await?;
+    check_spent(client, &held, &ours, &covered, &update).await?;
     prove(client, network, server_tip, &held, start_time, &mut update).await?;
     let chain = meeting.chain(&latest, &update.anchors)?;
     Ok(Synced {
@@ -379,9 +405,10 @@ async fn read_script(
     Ok(read)
 }
 
-/// A script of a keychain walked past what the wallet knows: one the
-/// wallet already holds, in a rescan, as a script of the plan is read;
-/// any other, every page, it being empty or new to the wallet.
+/// A script of a keychain walked past what the wallet knows, or found
+/// paid outside the plan: one the wallet already holds, in a rescan, as
+/// a script of the plan is read; any other, every page, it being empty
+/// or new to the wallet.
 async fn read_scanned(
     client: &Client,
     script: &ScriptBuf,
@@ -543,6 +570,7 @@ fn enough(txs: &[Listed], facts: &ScriptFacts, held: &Held, stats: &ScriptHashSt
 async fn check_spent(
     client: &Client,
     held: &Held,
+    ours: &Ours,
     covered: &HashSet<ScriptBuf>,
     update: &TxUpdate<ConfirmationBlockTime>,
 ) -> Result<(), Fault> {
@@ -565,7 +593,7 @@ async fn check_spent(
                 }
             }
             None if covered.contains(&said.script_pubkey)
-                || held.ours.contains(&said.script_pubkey)
+                || ours.contains(&said.script_pubkey)
                 || held.scripts.contains_key(&said.script_pubkey) =>
             {
                 unpaid

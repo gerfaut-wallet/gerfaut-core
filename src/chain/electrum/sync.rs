@@ -22,6 +22,10 @@
 //!   hash to the status that server announced for the script, and
 //!   leaves out a transaction the wallet holds there, is set aside
 //!   unread ([`super::status`]).
+//!
+//! A script of the wallet's that a transaction read here pays, and that
+//! the plan left out, is read in its turn ([`crate::chain::ours`]):
+//! change spent since the last sync leads to the transaction spending it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -67,10 +71,11 @@ pub(crate) async fn run(
         scripts,
         scans,
         stop_gap,
-        held,
+        mut held,
         told,
         ..
     } = plan;
+    let mut ours = std::mem::take(&mut held.ours);
     let confirmed: BTreeSet<u32> = held
         .anchors
         .values()
@@ -149,8 +154,22 @@ pub(crate) async fn run(
     // whatever the plan: see [`Held::reorganised`].
     let moved = held.reorganised(chain.agreement, &covered);
     pass.read(connection, &moved).await?;
+    covered.extend(moved);
 
     pass.fetch_missing(connection).await?;
+    // Then the scripts the transactions read pay, and what those lead
+    // to: each is read once, and the last link pays none unread.
+    loop {
+        let mut paid = ours.paid_by(&pass.update.txs);
+        paid.retain(|script| covered.insert(script.clone()));
+        if paid.is_empty() {
+            break;
+        }
+        pass.read(connection, &paid).await?;
+        pass.fetch_missing(connection).await?;
+    }
+    ours.reveal(&mut last_active);
+
     pass.prove(connection, network).await?;
     pass.fetch_prevouts(connection).await?;
     let tip = chain.update(&pass.update);

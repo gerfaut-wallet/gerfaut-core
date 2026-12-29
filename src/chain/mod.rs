@@ -12,6 +12,7 @@ pub(crate) mod electrum;
 pub(crate) mod esplora;
 mod fault;
 pub(crate) mod net;
+pub(crate) mod ours;
 pub(crate) mod proof;
 pub mod public;
 pub(crate) mod tls;
@@ -975,8 +976,8 @@ pub(crate) struct Held {
     /// Every script the wallet counts as its own: the ones it revealed,
     /// and the ones past them it looks ahead to. A coin on one of them
     /// is a coin of the wallet's, and what a transaction spending it
-    /// sends.
-    pub ours: HashSet<ScriptBuf>,
+    /// sends. A sync takes them, to read those it finds paid.
+    pub ours: ours::Ours,
     /// Every output of the graph's transactions and every coin it holds
     /// alone, added up: see [`check_amounts`].
     pub sats: u64,
