@@ -403,8 +403,11 @@ pub(crate) fn connect(
 /// certificate. An answer that is no TLS record at all is most often a
 /// server that speaks in the clear on that port: that is said in words,
 /// the library's own ("corrupt message of type InvalidContentType")
-/// telling the person nothing they can act on.
-pub(crate) fn handshake_failed(error: &std::io::Error) -> String {
+/// telling the person nothing they can act on. It can also be someone on
+/// the way answering in the server's place, whom turning TLS off would
+/// let in: that comes last. Not so for an `onion` address, which answers
+/// for the server by itself.
+pub(crate) fn handshake_failed(error: &std::io::Error, onion: bool) -> String {
     let not_tls = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())
@@ -414,9 +417,14 @@ pub(crate) fn handshake_failed(error: &std::io::Error) -> String {
                 rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType)
             )
         });
-    if not_tls {
+    if not_tls && onion {
         "TLS handshake failed: the server answered without TLS. This port may not use TLS: \
          use the server's TLS port, or turn TLS off if it has none"
+            .to_owned()
+    } else if not_tls {
+        "TLS handshake failed: the server answered without TLS. If TLS worked here before, \
+         something may be answering in the server's place: keep TLS on and try another \
+         network. Otherwise, use the server's TLS port, or turn TLS off if it has none"
             .to_owned()
     } else {
         handshake_words(error)
@@ -482,7 +490,7 @@ impl Handshake {
             Some(verdict @ (Verdict::Unknown { .. } | Verdict::Changed { .. })) => {
                 ConnectError::Certificate(verdict)
             }
-            _ => ConnectError::Unreachable(handshake_failed(error)),
+            _ => ConnectError::Unreachable(handshake_failed(error, false)),
         }
     }
 }
@@ -863,10 +871,10 @@ mod tests {
     }
 
     /// An Electrum server in the clear behind a TLS address answers the
-    /// handshake with a line of JSON: the failure says the port may not
-    /// use TLS, not the library's name for a record it cannot read.
+    /// handshake with a line of JSON: the failure says so and what to do,
+    /// not the library's name for a record it cannot read.
     #[test]
-    fn a_server_in_the_clear_says_the_port_may_not_use_tls() {
+    fn a_server_in_the_clear_is_no_reason_to_turn_tls_off_first() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -879,8 +887,20 @@ mod tests {
         });
         let error = connect("127.0.0.1", port, None, Duration::from_secs(5)).unwrap_err();
         let said = error.to_string();
-        assert!(said.contains("may not use TLS"), "{said}");
+        assert!(said.contains("answered without TLS"), "{said}");
+        // Something else may be answering in the server's place: turning
+        // TLS off is never the first thing it says to do.
+        let kept = said.find("keep TLS on and try another network");
+        let off = said.find("turn TLS off");
+        assert!(kept.is_some() && kept < off, "{said}");
         assert!(!said.contains("InvalidContentType"), "{said}");
+        // An onion address answers for the server: nobody takes its place.
+        let clear = std::io::Error::other(rustls::Error::InvalidMessage(
+            rustls::InvalidMessage::InvalidContentType,
+        ));
+        let onion = handshake_failed(&clear, true);
+        assert!(onion.contains("turn TLS off"), "{onion}");
+        assert!(!onion.contains("another network"), "{onion}");
         assert!(Fault::from(error).is_outage());
         server.join().unwrap();
     }

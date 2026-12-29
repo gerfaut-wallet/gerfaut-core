@@ -81,6 +81,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `preview_transaction` refuses a transaction whose coin is spent in a block only once the backend has proven that block. Without the proof, the warning gives it as the word of the backend and does not block. That word used to be enough.
 - On mainnet, when a server replaces a block the wallet already holds, below its latest blocks, the new block must also prove its height by its coinbase (BIP-34). The work of its header used to be enough.
 - The log lines about a removed wallet that cannot be read, and about a vault that cannot be written back at start, carry the code of the error instead of its message.
+- When a server answers without TLS on an address saved with TLS, the error first says that something may be answering in the server's place if TLS worked there before, and to try another network. Turning TLS off comes last. An onion address keeps the old words.
 
 ## [0.1.1] - 2026-12-06
 
