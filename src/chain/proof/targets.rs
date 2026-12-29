@@ -1,5 +1,5 @@
 //! The target of each retarget period of mainnet, as the `bits`
-//! every header of the period carries, from period 0 to period 478:
+//! every header of the period carries, from period 0 to period 485:
 //! generated, never edited. A release writes it again from the latest
 //! checkpoints of Electrum, as `the_target_table` in `tests.rs` says.
 //!
@@ -34,13 +34,13 @@
 
 /// The commit of Electrum the table was read at.
 #[cfg(test)]
-pub(super) const SOURCE: &str = "0f7f1857b872ece8981b6ed94f5aac085d53dba4";
+pub(super) const SOURCE: &str = "397b390ddacdd891c4f7a284ee15598bde53299e";
 
 /// The last block the checkpoints name: its height, and its hash.
 #[cfg(test)]
 pub(super) const LAST_CHECKPOINT: (u32, &str) = (
-    963647,
-    "00000000000000000000d29ee44c13e924c37abcaa80c537609ce70b1fea1f33",
+    977759,
+    "000000000000000000014c898e899640328b6cfc5df246cda690e84cedb3ddbf",
 );
 
 /// The `bits` of each period, period 0 first.
@@ -105,7 +105,8 @@ pub(super) const MAINNET_BITS: &[u32] = &[
     0x1702_6816, 0x1702_3aa6, 0x1702_349e, 0x1702_2cb3, 0x1702_2b91, 0x1702_11ac, 0x1701_fa38, 0x1701_ddb4,
     0x1701_eb21, 0x1701_cdfb, 0x1701_d936, 0x1701_e2a0, 0x1701_e63a, 0x1701_e605, 0x1701_ebf2, 0x1701_fca1,
     0x1702_3c7e, 0x1701_f303, 0x1701_f0cc, 0x1702_1a91, 0x1702_0684, 0x1702_1369, 0x1702_1ff0, 0x1702_0f79,
-    0x1702_068f, 0x1702_40c3, 0x1702_1a42, 0x1702_369d, 0x1702_3ad4, 0x1702_353d, 0x1702_3cc1,
+    0x1702_068f, 0x1702_40c3, 0x1702_1a42, 0x1702_369d, 0x1702_3ad4, 0x1702_353d, 0x1702_3cc1, 0x1702_355e,
+    0x1702_1ec5, 0x1702_1ef0, 0x1702_0093, 0x1701_e5ac, 0x1702_1673, 0x1701_f0a3,
 ];
 
 /// The hash of the last block of each period that has one in the
@@ -590,4 +591,11 @@ pub(super) const MAINNET_ENDS: &[&str] = &[
     "0000000000000000000117f7c3cf6648645e969ebdb295ac14061bfa7251cf32",
     "00000000000000000000807f9dc917442a67910426d79ebb2f8aa2149327ce8a",
     "00000000000000000000d29ee44c13e924c37abcaa80c537609ce70b1fea1f33",
+    "0000000000000000000035c8e40393423dc6495471c429fdd15ebe8e36f91a8a",
+    "00000000000000000001b58cb69869f6067f0ecb3f2fe0f2263e62ba1ccb0c41",
+    "00000000000000000001438062096e4055a0de69e2a56a3b69d3be5a140974ea",
+    "0000000000000000000051aed6d87a76a4f2387ce41455b61f3cd64cd7a95e2e",
+    "0000000000000000000132b722697381ee70f3c565ed8c2168ef68d54e3b4f04",
+    "00000000000000000001d066b5480909335ca40adc4f9c0ac87c4526b2cad0d8",
+    "000000000000000000014c898e899640328b6cfc5df246cda690e84cedb3ddbf",
 ];

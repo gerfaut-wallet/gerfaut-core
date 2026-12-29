@@ -18,14 +18,14 @@ const COMMIT: &str = "GERFAUT_TARGETS_COMMIT";
 /// the file of raw headers it names.
 const WRITE_MARKS: &str = "GERFAUT_WRITE_MARKS";
 /// The SHA-256 of the marks: a file damaged on its way shows here.
-const MARKS_SHA256: &str = "689475fba059c9b13b174561ddb28e5ffd87740847ea8459fb3f16f47c542f42";
+const MARKS_SHA256: &str = "043d5488dedb671b3182e60f177829763674994503f9520323fbbb1b0e18c1fc";
 
 /// Real mainnet headers, each the last block of its period and named by
 /// the checkpoints: the first rise of the target's difficulty (period
 /// 16), the steepest rise consensus allows (34, four times), the fall
 /// after mining left China in 2021 (342), a block one of whose
 /// transactions is below (477), and, last, the last checkpoint.
-const REAL: [(u32, &str, &str); 4] = [
+const REAL: [(u32, &str, &str); 5] = [
     (
         34_271,
         "000000005e36047e39452a7beaaa6721048ac408a3e75bb60a8b0008713653ce",
@@ -46,6 +46,11 @@ const REAL: [(u32, &str, &str); 4] = [
         "00000000000000000000d29ee44c13e924c37abcaa80c537609ce70b1fea1f33",
         "00000020a9936e1d318143a031b88854ea08e9ba3bd8659ca7b101000000000000000000c971243030a38ed9ad149393c4c4947a82a9622101e9a31a15710f32aeee0184f5388a6a3d35021788eedf2e",
     ),
+    (
+        977_759,
+        "000000000000000000014c898e899640328b6cfc5df246cda690e84cedb3ddbf",
+        "00a0222b68b380b8c9473836856bf560d6d333ef6d6c7246bc4301000000000000000000c6fb5e4d9aa5508e827ec48469e34d6399f9e595cc08656e25613bb3f8f604d72f12096b73160217ef39e48c",
+    ),
 ];
 
 /// The seven mainnet headers under block 963,647, 963,640 first:
@@ -63,7 +68,15 @@ pub(super) const BELOW_REAL: [&str; 7] = [
 /// The seven mainnet headers under the last checkpoint, lowest first:
 /// with it, the latest blocks of a server at the chain's tip. They go
 /// with the last of [`REAL`], written again with the table.
-const BELOW_LAST: [&str; 7] = BELOW_REAL;
+const BELOW_LAST: [&str; 7] = [
+    "0060d12372765ed63e002225a62c7225b1a06aa940109d88b50002000000000000000000519d3104713f2adebbba82d24b90a9434418a44b74c99fb9866b9b75f023bea38307096b731602176310a793",
+    "00e01320a319813044254e122725b4ea52cff6e559e22c341b2b00000000000000000000d31964620069d92c6f25c1a4ee26b01450ec2f024ff35bb555d0e83f17fe71fa7b0d096b731602173350f7ac",
+    "00a0b924029b83e1c2d9636e38e00d570ad63bb38d94e5e5310901000000000000000000b210645d48ef35fa974a6b3c5fe9d01e37460abf1a990fde91a00a753694896c440d096b73160217b5757a3d",
+    "00203c280a25a5a5433eb38c35322cb6b6ff51f9615f784d9d2e010000000000000000008ce297205556500686a581dfd7c77503d123da361fc236604200accc608f965d190e096b731602176eb169a3",
+    "00007a3d57c91f466389d7cf6f4cb540d0de3c17f3b9813138e401000000000000000000f7cde39c828cafdae15b90cad4935424af386dcdd3b132b1780059dc7301d8f7320f096b731602178ef18484",
+    "00c0e23ad83e95e96b3b4def8f352833097e09aa110506ca294b01000000000000000000cd47d0f5e440e2b4365f1f9f8e1498621f8cab20827b6396f31759340bb431cd540f096b73160217079c899c",
+    "006004202977e20194afe0154b3fe0dcacc1a83b384922fde93901000000000000000000792e3f33b3eb2148b0d81dbfe3e0f4470caa9486a383e7392f801976582b30efd410096b7316021739bb7daf",
+];
 
 /// A transaction of block 963,647, the sixth, and its branch as servers
 /// send it.
