@@ -72,30 +72,10 @@ impl<C: Isolate> Circuits<C> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use super::super::attempts::tests::Fake;
     use super::*;
-
-    /// A client of the tests: its number, and the count of clients made.
-    #[derive(Clone)]
-    struct Fake {
-        id: usize,
-        made: Arc<AtomicUsize>,
-    }
-
-    impl Isolate for Fake {
-        fn isolated(&self) -> Self {
-            Fake {
-                id: self.made.fetch_add(1, Ordering::SeqCst) + 1,
-                made: self.made.clone(),
-            }
-        }
-
-        fn same(&self, other: &Self) -> bool {
-            self.id == other.id
-        }
-    }
 
     /// The number of the bootstrapped client, which carries no stream.
     const BOOTSTRAPPED: usize = 0;

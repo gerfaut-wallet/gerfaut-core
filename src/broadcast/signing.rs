@@ -251,27 +251,13 @@ pub fn weight_once_signed(tx: &Transaction, missing: &[Option<Satisfaction>]) ->
 mod tests {
     use super::*;
     use bdk_wallet::bitcoin::hashes::Hash;
-    use bdk_wallet::bitcoin::{
-        Amount, OutPoint, Sequence, TxIn, TxOut, Txid, WPubkeyHash, Witness, absolute, transaction,
-    };
+    use bdk_wallet::bitcoin::{OutPoint, WPubkeyHash, Witness};
+
+    use crate::testkit::{nowhere, transaction};
 
     fn skeleton(inputs: usize, spk: ScriptBuf) -> Transaction {
-        Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: (0..inputs)
-                .map(|n| TxIn {
-                    previous_output: OutPoint::new(Txid::from_byte_array([n as u8 + 1; 32]), 0),
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                })
-                .collect(),
-            output: vec![TxOut {
-                value: Amount::from_sat(10_000),
-                script_pubkey: spk,
-            }],
-        }
+        let coins: Vec<OutPoint> = (1..=inputs).map(|n| nowhere(n as u8, 0)).collect();
+        transaction(&coins, &[(&spk.to_hex_string(), 10_000)])
     }
 
     fn p2wpkh() -> ScriptBuf {

@@ -1686,17 +1686,7 @@ mod tests {
     /// One multi-part frame, fragment `seq` of `total`, as its header
     /// and its fountain part both say.
     fn frame_announcing(ur_type: &str, seq: u32, total: u32) -> String {
-        let part = Value::Array(vec![
-            Value::Integer(seq.into()),
-            Value::Integer(total.into()),
-            Value::Integer(1.into()),
-            Value::Integer(0.into()),
-            Value::Bytes(vec![0]),
-        ]);
-        let mut cbor = Vec::new();
-        ciborium::into_writer(&part, &mut cbor).unwrap();
-        let words = ur::bytewords::encode(&cbor, ur::bytewords::Style::Minimal);
-        format!("ur:{ur_type}/{seq}-{total}/{words}")
+        fountain_frame(ur_type, (seq, total), seq, total, 0)
     }
 
     /// A scan brings three times the parts its code announces at most,
@@ -1953,16 +1943,9 @@ mod tests {
 
     #[test]
     fn private_hdkey_is_rejected() {
-        let Value::Tag(_, inner) = hdkey(None) else {
-            unreachable!()
-        };
-        let Value::Map(mut entries) = *inner else {
-            unreachable!()
-        };
-        entries[0].1 = Value::Bool(true);
         let ur_text = encode_ur(
             "crypto-output",
-            &tag(TAG_WPKH, tag(303, Value::Map(entries))),
+            &tag(TAG_WPKH, hdkey_with(2, Value::Bool(true))),
         );
         assert!(matches!(
             assemble(&[ur_text]),
@@ -2198,15 +2181,9 @@ mod tests {
         ciborium::into_writer(&tag(TAG_PKH, hdkey(None)), &mut other).unwrap();
         let mut unsupported = Vec::new();
         ciborium::into_writer(&Value::Bytes(vec![1, 2, 3]), &mut unsupported).unwrap();
+        let with_a_secret = tag(TAG_WPKH, hdkey_with(2, Value::Bool(true)));
         let mut private = Vec::new();
-        let Value::Tag(_, key) = hdkey(None) else {
-            unreachable!()
-        };
-        let Value::Map(mut entries) = *key else {
-            unreachable!()
-        };
-        entries[0].1 = Value::Bool(true);
-        ciborium::into_writer(&tag(TAG_WPKH, tag(303, Value::Map(entries))), &mut private).unwrap();
+        ciborium::into_writer(&with_a_secret, &mut private).unwrap();
 
         let main = ur_parts("crypto-output", &descriptor, 20, 60);
         let groups: Vec<Vec<String>> = vec![
@@ -2584,15 +2561,9 @@ mod tests {
     fn a_ur_refused_whole_is_refused_on_sight() {
         let scans = QrScans::default();
         // A descriptor with a private key in it.
-        let Value::Tag(_, key) = hdkey(None) else {
-            unreachable!()
-        };
-        let Value::Map(mut entries) = *key else {
-            unreachable!()
-        };
-        entries[0].1 = Value::Bool(true);
+        let with_a_secret = tag(TAG_WPKH, hdkey_with(2, Value::Bool(true)));
         let mut private = Vec::new();
-        ciborium::into_writer(&tag(TAG_WPKH, tag(303, Value::Map(entries))), &mut private).unwrap();
+        ciborium::into_writer(&with_a_secret, &mut private).unwrap();
         let mut encoder = ur::ur::Encoder::new(&private, 10, "crypto-output").unwrap();
         let id = scans.open();
         let refused = loop {

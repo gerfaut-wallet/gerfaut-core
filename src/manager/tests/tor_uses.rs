@@ -18,7 +18,7 @@ use crate::chain::tor::{TorMode, TorSettings, socks};
 use crate::error::CoreError;
 use crate::manager::WalletManager;
 use crate::network::Network;
-use crate::testkit::{FakeElectrum, nowhere, script, transaction};
+use crate::testkit::{FakeElectrum, signed};
 use crate::updates::ReleaseFeed;
 
 const ONION: &str = "gerfautexample000000000000000000000000000000000000000.onion";
@@ -147,14 +147,6 @@ async fn through(dir: &std::path::Path, proxy: &str) -> (WalletManager, [String;
         .await
         .unwrap();
     (manager, [cold.id, watch.id])
-}
-
-/// A signed transaction no wallet of the tests has a part in.
-fn signed(n: u8) -> String {
-    let mut tx = transaction(&[nowhere(n, 0)], &[(&script(n), 50_000)]);
-    tx.input[0].witness.push([0x30; 71]);
-    tx.input[0].witness.push([0x02; 33]);
-    bdk_wallet::bitcoin::consensus::encode::serialize_hex(&tx)
 }
 
 /// Every use of Tor, one after the other: what the proxy was asked for

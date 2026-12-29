@@ -858,24 +858,14 @@ mod tests {
         /// and fail.
         #[tokio::test]
         async fn an_http_request_gets_past_a_silent_address() {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             // One port on two addresses: the client takes the port from
             // the URL, whatever the addresses carry.
-            let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let answers = live.local_addr().unwrap();
+            let answers = crate::testkit::answering(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+            )
+            .await;
             let (_silent, _fillers, quiet) =
                 silent_at(SocketAddr::from(([127, 0, 0, 2], answers.port())));
-            tokio::spawn(async move {
-                while let Ok((mut stream, _)) = live.accept().await {
-                    let mut request = [0u8; 1024];
-                    let _ = stream.read(&mut request).await;
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                        )
-                        .await;
-                }
-            });
             let builder = crate::chain::http_client().timeout(Duration::from_secs(15));
             let client = crate::chain::route(builder, None)
                 .unwrap()

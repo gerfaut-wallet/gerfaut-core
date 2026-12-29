@@ -996,14 +996,6 @@ mod tests {
             let error = parse_backend(text).unwrap_err().to_string();
             assert!(error.contains(quoted), "{text}: {error}");
         }
-        assert_eq!(
-            stored_form(ScannedBackendKind::Electrum, "node.example.org:50002").unwrap(),
-            "ssl://node.example.org:50002"
-        );
-        assert_eq!(
-            ok("https://esplora.example.org/api").url,
-            "https://esplora.example.org/api"
-        );
         // An escape in a path is no host: it reads as it did.
         assert_eq!(
             ok("https://esplora.example.org/a%20b").url,

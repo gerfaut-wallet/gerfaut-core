@@ -14,7 +14,7 @@ pub(crate) mod sync;
 use page::PageTx;
 
 use crate::broadcast::{SpentBy, SpentIn};
-use crate::chain::{Failure, Fault, IoOutage, SpendProofs};
+use crate::chain::{Failure, Fault, IoOutage, PrevoutFacts, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
 use crate::wallet::{AddressTx, AddressUtxo, AddressWatchState, tx_extras};
@@ -168,7 +168,7 @@ impl Client {
     /// The JSON answer to `path`, parsed as it arrives and decompresses,
     /// never held whole: what the reading skips, it never keeps. `None`
     /// when the server has nothing there.
-    async fn stream_json<T>(&self, path: &str) -> Result<Option<T>, Fault>
+    async fn get_json_opt<T>(&self, path: &str) -> Result<Option<T>, Fault>
     where
         T: serde::de::DeserializeOwned + Send + 'static,
     {
@@ -271,22 +271,14 @@ impl Client {
     }
 
     /// The JSON answer to `path`, which must be there: see
-    /// [`Self::stream_json`].
+    /// [`Self::get_json_opt`].
     pub(crate) async fn get_json<T>(&self, path: &str) -> Result<T, Fault>
     where
         T: serde::de::DeserializeOwned + Send + 'static,
     {
-        self.stream_json(path)
+        self.get_json_opt(path)
             .await?
             .ok_or_else(|| describe_status(404))
-    }
-
-    /// The same, `None` when the server has nothing there.
-    async fn get_json_opt<T>(&self, path: &str) -> Result<Option<T>, Fault>
-    where
-        T: serde::de::DeserializeOwned + Send + 'static,
-    {
-        self.stream_json(path).await
     }
 
     /// The body of `path` as one line of text, parsed.
@@ -1461,14 +1453,6 @@ pub(crate) async fn broadcast(client: &Client, tx: &Transaction) -> Result<Txid,
     client.post_tx(tx).await
 }
 
-/// The output an input spends, whether it is already spent, and by
-/// which transaction.
-pub(crate) struct PrevoutFacts {
-    pub txout: Option<TxOut>,
-    pub spent: Option<bool>,
-    pub spent_by: Option<crate::broadcast::SpentBy>,
-}
-
 /// Fetches a previous output. `None` in `txout` means the backend does
 /// not know the transaction at all.
 pub(crate) async fn fetch_prevout(
@@ -1640,12 +1624,7 @@ mod error_tests {
     /// that failed once it had the transaction may have passed it on.
     #[tokio::test]
     async fn only_the_nodes_verdict_refuses_a_posted_transaction() {
-        let tx = Transaction {
-            version: bdk_wallet::bitcoin::transaction::Version::TWO,
-            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: Vec::new(),
-        };
+        let tx = crate::testkit::transaction(&[], &[]);
         let answer = |status: &str, body: &str| {
             format!(
                 "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1974,12 +1953,7 @@ mod error_tests {
         // And a broadcast, whose refusal is read to a few kilobytes.
         let address = gzipping("400 Bad Request", bomb).await;
         let client = build(&format!("http://{address}"), None, PATIENT).unwrap();
-        let tx = Transaction {
-            version: bdk_wallet::bitcoin::transaction::Version::TWO,
-            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: Vec::new(),
-        };
+        let tx = crate::testkit::transaction(&[], &[]);
         assert_eq!(
             broadcast(&client, &tx).await.unwrap_err(),
             Failure::Unanswered(Fault::other("the server sent an answer longer than 64 KiB"))

@@ -11,14 +11,13 @@ use super::*;
 use crate::chain::BackendConfig;
 use crate::chain::tor::{TorMode, TorSettings, socks};
 use crate::manager::tests::support::{
-    StallingTor, behind_tor, closed_port, manager as open, until,
+    StallingTor, behind_tor, closed_port, manager as open, onion_behind, socks_request, until,
 };
 use crate::network::Network;
 
 const FEED: ReleaseFeed = ReleaseFeed::Desktop;
 const DAY: u64 = crate::updates::CHECK_EVERY;
 const NOW: u64 = 1_800_000_000;
-const ONION: &str = "tcp://gerfautexample000000000000000000000000000000000000000.onion:50001";
 
 /// Something that answers like the site: the file of a release whose
 /// tag a test sets, a failure, a body of the test's choosing, or
@@ -156,23 +155,7 @@ async fn opened_yesterday(dir: &std::path::Path, releases: &Releases) -> WalletM
 
 /// An onion backend on mainnet, and a system Tor at `proxy`.
 async fn through_tor(manager: &WalletManager, proxy: String) {
-    manager
-        .set_backend(
-            Network::Mainnet,
-            BackendConfig::CustomElectrum {
-                url: ONION.to_owned(),
-                own_node: false,
-            },
-        )
-        .await
-        .unwrap();
-    manager
-        .set_tor_settings(TorSettings {
-            mode: TorMode::System,
-            socks_proxy: Some(proxy),
-        })
-        .await
-        .unwrap();
+    onion_behind(manager, proxy).await;
     assert!(manager.uses_tor().await);
 }
 
@@ -671,24 +654,7 @@ async fn with_an_onion_backend_the_check_goes_through_tor() {
             let seen = seen.clone();
             let upstream = upstream.clone();
             tokio::spawn(async move {
-                let mut greeting = [0u8; 2];
-                client.read_exact(&mut greeting).await.ok()?;
-                let mut methods = vec![0u8; usize::from(greeting[1])];
-                client.read_exact(&mut methods).await.ok()?;
-                client
-                    .write_all(&[socks::VERSION, socks::NO_AUTH])
-                    .await
-                    .ok()?;
-                let mut head = [0u8; 5];
-                // A probe hangs up here; a request goes on.
-                client.read_exact(&mut head).await.ok()?;
-                let mut name = vec![0u8; usize::from(head[4]) + 2];
-                client.read_exact(&mut name).await.ok()?;
-                let port = u16::from_be_bytes([name[name.len() - 2], name[name.len() - 1]]);
-                name.truncate(name.len() - 2);
-                seen.lock()
-                    .unwrap()
-                    .push((String::from_utf8_lossy(&name).into_owned(), port));
+                socks_request(&mut client, &seen).await?;
                 let mut server = TcpStream::connect(&upstream).await.ok()?;
                 client
                     .write_all(&[socks::VERSION, 0, 0, 1, 0, 0, 0, 0, 0, 0])

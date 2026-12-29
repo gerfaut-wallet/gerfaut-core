@@ -7,9 +7,9 @@ use crate::input::parse_input;
 use crate::manager::tests::support::{MULTIPATH, manager};
 use bdk_wallet::bitcoin::Txid;
 
-#[test]
-fn deep_history_survives_a_sync() {
-    let tx = |txid: &str, height: Option<u32>| AddressTx {
+/// A transaction of a watched address that moves nothing.
+fn tx(txid: &str, height: Option<u32>) -> AddressTx {
+    AddressTx {
         txid: txid.to_owned(),
         net_sats: 0,
         fee_sats: None,
@@ -19,7 +19,11 @@ fn deep_history_survives_a_sync() {
         inputs: vec![],
         outputs: vec![],
         extras: None,
-    };
+    }
+}
+
+#[test]
+fn deep_history_survives_a_sync() {
     // The user had loaded two rounds; a sync only refetches the newest.
     let previous = AddressWatchState {
         txs: vec![
@@ -95,17 +99,6 @@ fn an_older_transaction_read_again_replaces_the_one_held() {
 
 #[test]
 fn a_replaced_transaction_is_not_resurrected() {
-    let tx = |txid: &str, height: Option<u32>| AddressTx {
-        txid: txid.to_owned(),
-        net_sats: 0,
-        fee_sats: None,
-        height,
-        timestamp: None,
-        vsize: 100,
-        inputs: vec![],
-        outputs: vec![],
-        extras: None,
-    };
     // "gone" sat inside the fresh window and vanished from the chain.
     let previous = AddressWatchState {
         txs: vec![tx("gone", Some(950)), tx("old", Some(10))],
@@ -186,17 +179,6 @@ fn the_block_a_round_stops_in_keeps_what_the_round_did_not_reach() {
 /// its own cursor, and "load older" reads on from there.
 #[test]
 fn a_round_that_reaches_nothing_held_keeps_its_own_cursor() {
-    let tx = |txid: &str, height: Option<u32>| AddressTx {
-        txid: txid.to_owned(),
-        net_sats: 0,
-        fee_sats: None,
-        height,
-        timestamp: None,
-        vsize: 100,
-        inputs: vec![],
-        outputs: vec![],
-        extras: None,
-    };
     let previous = AddressWatchState {
         txs: vec![
             tx("p1", None),
@@ -226,17 +208,6 @@ fn a_round_that_reaches_nothing_held_keeps_its_own_cursor() {
 /// The cursor held, further down, would leave it out for good.
 #[test]
 fn an_older_transaction_left_unproven_is_read_again() {
-    let tx = |txid: &str, height: Option<u32>| AddressTx {
-        txid: txid.to_owned(),
-        net_sats: 0,
-        fee_sats: None,
-        height,
-        timestamp: None,
-        vsize: 100,
-        inputs: vec![],
-        outputs: vec![],
-        extras: None,
-    };
     let after_a_sync = |held: Vec<AddressTx>, cursor: Option<&str>| {
         let previous = AddressWatchState {
             txs: held,
@@ -283,13 +254,51 @@ fn an_older_transaction_left_unproven_is_read_again() {
     assert_eq!(after_a_sync(held(&["dd"]), None), whole("new aa bb"));
 }
 
+/// A sync of the watched [`ADDRESS`](crate::testkit::ADDRESS), its rounds
+/// two transactions long.
+async fn sync_in_rounds_of_two(manager: &WalletManager, id: &str) {
+    use crate::chain::electrum::address::state_in_rounds_of;
+    use crate::testkit::ADDRESS;
+    let mut state = manager.state.lock().await;
+    let record = find_record(&state.payload, id).unwrap().clone();
+    let held = record.address_state.unwrap_or_default().txs;
+    let (config, certs) = state.chain_setup(Network::Signet);
+    let endpoint = chain::endpoints(&config, Network::Signet, &certs)
+        .unwrap()
+        .remove(0);
+    let Endpoint::Electrum(target) = &endpoint else {
+        panic!("an Electrum server");
+    };
+    let watch = state_in_rounds_of(
+        target,
+        ADDRESS,
+        Network::Signet,
+        None,
+        2,
+        &held,
+        None,
+        &Spare::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    apply_address_state(
+        &mut state,
+        &record.meta,
+        watch,
+        &endpoint,
+        Instant::now(),
+        true,
+    )
+    .unwrap();
+}
+
 /// An older round holds a transaction the server could not prove that
 /// time. The sync after it stops the list above it and says so, "load
 /// older" reads it again, once each time it is asked, and it takes its
 /// height once proven. What the address holds never moves.
 #[tokio::test]
 async fn an_unproven_transaction_of_an_older_round_is_not_lost() {
-    use crate::chain::electrum::address::state_in_rounds_of;
     use crate::testkit::{ADDRESS, ADDRESS_SCRIPT};
     use crate::wallet::snapshot::TxStatus;
     let server = crate::testkit::FakeElectrum::start().await;
@@ -313,40 +322,7 @@ async fn an_unproven_transaction_of_an_older_round_is_not_lost() {
         .await
         .unwrap();
     // A sync, its rounds two transactions long.
-    let sync = async || {
-        let mut state = manager.state.lock().await;
-        let record = find_record(&state.payload, &wallet.id).unwrap().clone();
-        let held = record.address_state.unwrap_or_default().txs;
-        let (config, certs) = state.chain_setup(Network::Signet);
-        let endpoint = chain::endpoints(&config, Network::Signet, &certs)
-            .unwrap()
-            .remove(0);
-        let Endpoint::Electrum(target) = &endpoint else {
-            panic!("an Electrum server");
-        };
-        let watch = state_in_rounds_of(
-            target,
-            ADDRESS,
-            Network::Signet,
-            None,
-            2,
-            &held,
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        apply_address_state(
-            &mut state,
-            &record.meta,
-            watch,
-            &endpoint,
-            Instant::now(),
-            true,
-        )
-        .unwrap();
-    };
+    let sync = async || sync_in_rounds_of_two(&manager, &wallet.id).await;
     // The ids listed, whether older ones are said to remain, and the
     // status of `paid[1]`.
     let shown = async || {
@@ -420,7 +396,6 @@ fn lists(server: &crate::testkit::FakeElectrum, paid: &[Txid], listed: usize) {
 /// gap. Joined to what was held, the list had a hole nothing named.
 #[tokio::test]
 async fn more_new_payments_than_a_round_reads_leave_no_hole() {
-    use crate::chain::electrum::address::state_in_rounds_of;
     use crate::testkit::ADDRESS;
     let server = crate::testkit::FakeElectrum::start().await;
     let paid = paid_in_blocks(&server, 6);
@@ -436,41 +411,7 @@ async fn more_new_payments_than_a_round_reads_leave_no_hole() {
         .await
         .unwrap();
     // A sync, its rounds two transactions long.
-    let sync = async || {
-        let mut state = manager.state.lock().await;
-        let record = find_record(&state.payload, &wallet.id).unwrap().clone();
-        let held = record.address_state.unwrap_or_default().txs;
-        let (config, certs) = state.chain_setup(Network::Signet);
-        let endpoint = chain::endpoints(&config, Network::Signet, &certs)
-            .unwrap()
-            .remove(0);
-        let Endpoint::Electrum(target) = &endpoint else {
-            panic!("an Electrum server");
-        };
-        let network = Network::Signet;
-        let watch = state_in_rounds_of(
-            target,
-            ADDRESS,
-            network,
-            None,
-            2,
-            &held,
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        apply_address_state(
-            &mut state,
-            &record.meta,
-            watch,
-            &endpoint,
-            Instant::now(),
-            true,
-        )
-        .unwrap();
-    };
+    let sync = async || sync_in_rounds_of_two(&manager, &wallet.id).await;
     lists(&server, &paid, 2);
     sync().await;
     lists(&server, &paid, paid.len());
@@ -493,7 +434,6 @@ async fn more_new_payments_than_a_round_reads_leave_no_hole() {
 /// complete, and "load older" brings back every one.
 #[tokio::test]
 async fn a_block_two_servers_list_in_two_orders_loses_nothing() {
-    use crate::chain::electrum::address::state_in_rounds_of;
     use crate::testkit::{ADDRESS, ADDRESS_SCRIPT};
     let server = crate::testkit::FakeElectrum::start().await;
     // One, then three in the same block, then one.
@@ -519,40 +459,7 @@ async fn a_block_two_servers_list_in_two_orders_loses_nothing() {
         .unwrap();
     // A sync, its rounds two transactions long: the last payment, and one
     // of the block.
-    let sync = async || {
-        let mut state = manager.state.lock().await;
-        let record = find_record(&state.payload, &wallet.id).unwrap().clone();
-        let held = record.address_state.unwrap_or_default().txs;
-        let (config, certs) = state.chain_setup(Network::Signet);
-        let endpoint = chain::endpoints(&config, Network::Signet, &certs)
-            .unwrap()
-            .remove(0);
-        let Endpoint::Electrum(target) = &endpoint else {
-            panic!("an Electrum server");
-        };
-        let watch = state_in_rounds_of(
-            target,
-            ADDRESS,
-            Network::Signet,
-            None,
-            2,
-            &held,
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        apply_address_state(
-            &mut state,
-            &record.meta,
-            watch,
-            &endpoint,
-            Instant::now(),
-            true,
-        )
-        .unwrap();
-    };
+    let sync = async || sync_in_rounds_of_two(&manager, &wallet.id).await;
     let shown = async || {
         let snapshot = manager.wallet_snapshot(&wallet.id).await.unwrap();
         let mut ids: Vec<String> = snapshot.txs.into_iter().map(|tx| tx.txid).collect();
@@ -664,21 +571,6 @@ async fn load_more_history_is_a_no_op_without_a_cursor() {
     assert_eq!(manager.load_more_history(&meta.id).await.unwrap(), 0);
 }
 
-#[tokio::test]
-async fn regtest_public_backend_is_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
-    let manager = manager(dir.path()).await;
-    let parsed = parse_input(MULTIPATH).unwrap();
-    let meta = manager
-        .add_wallet("Regtest", &parsed, Network::Regtest)
-        .await
-        .unwrap();
-    assert!(matches!(
-        manager.sync_wallet(&meta.id).await,
-        Err(CoreError::BackendUnavailable(_))
-    ));
-}
-
 /// A wallet whose last sync failed says so after the vault is opened
 /// again: until a sync succeeds, the app must not show it as synced.
 #[tokio::test]
@@ -723,7 +615,10 @@ async fn a_sync_says_when_it_starts_and_where_it_ends() {
     assert!(manager.sync_states(Some(Network::Signet)).await.is_empty());
 
     let mut changes = manager.sync_changes();
-    assert!(manager.sync_wallet(&meta.id).await.is_err());
+    assert!(matches!(
+        manager.sync_wallet(&meta.id).await,
+        Err(CoreError::BackendUnavailable(_))
+    ));
     let started = changes.try_recv().unwrap();
     assert_eq!(started.state, WalletSyncState::Syncing);
     // One start and one end, however many turns the sync took inside.
@@ -801,19 +696,7 @@ async fn a_sync_given_up_while_it_ends_still_says_where_it_stands() {
 /// after it.
 #[test]
 fn the_server_that_answered_is_told_by_protocol_and_port() {
-    let none = chain::TrustedCerts::new();
-    let rotation =
-        chain::endpoints(&chain::BackendConfig::default(), Network::Mainnet, &none).unwrap();
-    let electrum = chain::endpoints(
-        &chain::BackendConfig::Public {
-            server: Some("electrum:blockstream.info".to_owned()),
-            tor: false,
-        },
-        Network::Mainnet,
-        &none,
-    )
-    .unwrap()
-    .remove(0);
+    let (rotation, electrum) = mainnet();
     let web = rotation[1].clone();
     assert_eq!(web.label(), "blockstream.info");
     assert_eq!(electrum.label(), web.label(), "one host for both");

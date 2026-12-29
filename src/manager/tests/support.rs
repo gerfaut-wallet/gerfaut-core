@@ -1,8 +1,8 @@
 //! What the tests of the facade share: a manager on a vault of its
 //! own, the wallets it watches, and a system Tor that goes nowhere.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,6 +46,63 @@ pub(crate) async fn seeded(dir: &std::path::Path) -> (WalletManager, WalletMeta,
 /// there, without depending on what runs on this machine.
 pub(crate) fn closed_port() -> String {
     crate::testkit::closed_port().to_string()
+}
+
+/// A system Tor on `manager` that is not there: see [`closed_port`].
+pub(crate) async fn tor_not_there(manager: &WalletManager) {
+    system_tor(manager, closed_port()).await;
+}
+
+/// The system Tor of `manager` is the one at `proxy`, from now on.
+async fn system_tor(manager: &WalletManager, proxy: String) {
+    manager
+        .set_tor_settings(TorSettings {
+            mode: TorMode::System,
+            socks_proxy: Some(proxy),
+        })
+        .await
+        .unwrap();
+}
+
+/// An onion backend on mainnet, and a system Tor at `proxy`.
+pub(crate) async fn onion_behind(manager: &WalletManager, proxy: String) {
+    let backend = BackendConfig::CustomElectrum {
+        url: "tcp://gerfautexample000000000000000000000000000000000000000.onion:50001".to_owned(),
+        own_node: false,
+    };
+    manager
+        .set_backend(Network::Mainnet, backend)
+        .await
+        .unwrap();
+    system_tor(manager, proxy).await;
+}
+
+/// Takes the greeting of `client` and what it asks for, the way a system
+/// Tor does: the host it names and the port, written down in `asked`. A
+/// probe hangs up before it asks, and gives `None`.
+pub(crate) async fn socks_request(
+    client: &mut tokio::net::TcpStream,
+    asked: &Mutex<Vec<(String, u16)>>,
+) -> Option<()> {
+    let mut greeting = [0u8; 2];
+    client.read_exact(&mut greeting).await.ok()?;
+    let mut methods = vec![0u8; usize::from(greeting[1])];
+    client.read_exact(&mut methods).await.ok()?;
+    client
+        .write_all(&[socks::VERSION, socks::NO_AUTH])
+        .await
+        .ok()?;
+    let mut head = [0u8; 5];
+    client.read_exact(&mut head).await.ok()?;
+    let mut name = vec![0u8; usize::from(head[4]) + 2];
+    client.read_exact(&mut name).await.ok()?;
+    let port = u16::from_be_bytes([name[name.len() - 2], name[name.len() - 1]]);
+    name.truncate(name.len() - 2);
+    asked
+        .lock()
+        .unwrap()
+        .push((String::from_utf8_lossy(&name).into_owned(), port));
+    Some(())
 }
 
 /// A system Tor on loopback that answers a probe, then holds what is
@@ -105,13 +162,7 @@ impl StallingTor {
 
     /// The system Tor of `manager`, from now on.
     pub(crate) async fn take(&self, manager: &WalletManager) {
-        manager
-            .set_tor_settings(TorSettings {
-                mode: TorMode::System,
-                socks_proxy: Some(self.proxy.clone()),
-            })
-            .await
-            .unwrap();
+        system_tor(manager, self.proxy.clone()).await;
     }
 }
 

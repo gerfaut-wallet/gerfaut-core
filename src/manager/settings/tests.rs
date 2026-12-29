@@ -8,7 +8,7 @@ use crate::chain::tor::TorMode;
 use crate::input::parse_input;
 use crate::manager::ensure_engine;
 use crate::manager::tests::support::{
-    BACKUP_PASSWORD, MULTIPATH, StallingTor, closed_port, key, manager, seeded, until,
+    BACKUP_PASSWORD, MULTIPATH, StallingTor, key, manager, seeded, tor_not_there, until,
 };
 
 /// The refusal names both ends of the range, in the words a user reads.
@@ -549,13 +549,7 @@ async fn the_automatic_backend_through_tor_never_falls_back_to_the_clear() {
         )
         .await
         .unwrap();
-    manager
-        .set_tor_settings(TorSettings {
-            mode: TorMode::System,
-            socks_proxy: Some(closed_port()),
-        })
-        .await
-        .unwrap();
+    tor_not_there(&manager).await;
 
     let error = manager.sync_wallet(&meta.id).await.unwrap_err();
     assert!(matches!(error, CoreError::Tor(_)), "{error}");
@@ -628,13 +622,7 @@ async fn an_onion_backend_without_tor_fails_before_any_connection() {
         )
         .await
         .unwrap();
-    manager
-        .set_tor_settings(TorSettings {
-            mode: TorMode::System,
-            socks_proxy: Some(closed_port()),
-        })
-        .await
-        .unwrap();
+    tor_not_there(&manager).await;
 
     let started = Instant::now();
     let error = manager.sync_wallet(&meta.id).await.unwrap_err();
@@ -686,13 +674,7 @@ async fn a_backend_is_tested_as_stored() {
         )
         .await
         .unwrap();
-    manager
-        .set_tor_settings(TorSettings {
-            mode: TorMode::System,
-            socks_proxy: Some(closed_port()),
-        })
-        .await
-        .unwrap();
+    tor_not_there(&manager).await;
     let started = Instant::now();
     match manager.check_backend(Network::Signet).await.unwrap() {
         BackendCheck::Failed {
@@ -753,15 +735,6 @@ async fn closed(mut socket: tokio::net::TcpStream) -> bool {
         .is_ok()
 }
 
-/// A signed transaction that spends one coin of nobody's.
-fn signed_by_nobody() -> bdk_wallet::bitcoin::Transaction {
-    use crate::testkit::{nowhere, script, transaction};
-    let mut tx = transaction(&[nowhere(1, 0)], &[(&script(1), 50_000)]);
-    tx.input[0].witness.push([0x30; 71]);
-    tx.input[0].witness.push([0x02; 33]);
-    tx
-}
-
 /// What asks the servers of a network and may still be asking when the
 /// settings change.
 #[derive(Debug, Clone, Copy)]
@@ -780,7 +753,7 @@ enum Asks {
 async fn a_reading_under_way_leaves_the_clear_when_tor_is_asked_for() {
     use Asks::{OlderHistory, Preview, Standing, Sync};
     let short = std::time::Duration::from_millis(300);
-    let hex = bdk_wallet::bitcoin::consensus::encode::serialize_hex(&signed_by_nobody());
+    let hex = crate::testkit::signed(1);
     for asks in [Sync, OlderHistory, Preview, Standing] {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path()).await;
@@ -797,13 +770,7 @@ async fn a_reading_under_way_leaves_the_clear_when_tor_is_asked_for() {
             truncated: true,
             ..Default::default()
         });
-        manager
-            .set_tor_settings(TorSettings {
-                mode: TorMode::System,
-                socks_proxy: Some(closed_port()),
-            })
-            .await
-            .unwrap();
+        tor_not_there(&manager).await;
         let (silent, backend) = silent_backend().await;
         manager.set_backend(Network::Signet, backend).await.unwrap();
 
@@ -876,7 +843,7 @@ async fn a_reading_under_way_leaves_the_clear_when_tor_is_asked_for() {
 async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let short = std::time::Duration::from_millis(300);
-    let tx = signed_by_nobody();
+    let tx = crate::testkit::signed_tx(1);
     let txid = tx.compute_txid().to_string();
     let hex = bdk_wallet::bitcoin::consensus::encode::serialize_hex(&tx);
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -889,13 +856,7 @@ async fn a_broadcast_under_way_ends_at_its_server_then_follows_the_way() {
     for server in [Takes, HangsUpBefore, HangsUpWithIt] {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path()).await;
-        manager
-            .set_tor_settings(TorSettings {
-                mode: TorMode::System,
-                socks_proxy: Some(closed_port()),
-            })
-            .await
-            .unwrap();
+        tor_not_there(&manager).await;
         let (silent, backend) = silent_backend().await;
         manager.set_backend(Network::Signet, backend).await.unwrap();
         let sending = tokio::spawn({

@@ -992,7 +992,10 @@ fn to_address_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{FakeElectrum, nowhere, script, transaction};
+    use crate::testkit::{
+        ADDRESS, ADDRESS_SCRIPT as OURS, FakeElectrum, asked, nowhere, script, transaction,
+        watching,
+    };
 
     /// The state of the address, read with no status heard: never set
     /// aside.
@@ -1016,9 +1019,26 @@ mod tests {
         .map(|state| state.expect("nothing is set aside with no status heard"))
     }
 
-    /// The BIP-173 test vector address, and its script.
-    const ADDRESS: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
-    const OURS: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+    /// The state of an address on signet, `per_round` transactions a
+    /// round, read with no status heard.
+    async fn rounds(
+        target: &Target,
+        address: &str,
+        per_round: usize,
+        held: &[AddressTx],
+    ) -> Result<Option<AddressWatchState>, Fault> {
+        state_in_rounds_of(
+            target,
+            address,
+            Network::Signet,
+            None,
+            per_round,
+            held,
+            None,
+            &Spare::default(),
+        )
+        .await
+    }
 
     fn target(server: &FakeElectrum) -> Target {
         Target::new(format!("tcp://{}", server.address), None)
@@ -1102,10 +1122,7 @@ mod tests {
             &[(payment.compute_txid(), 90), (spend.compute_txid(), 0)],
         );
         server.set_unspent(OURS, &[(spend.compute_txid(), 1, 0, 19_500)]);
-        let asked = |method: &str| {
-            let state = server.state.lock().unwrap();
-            state.asked.iter().filter(|asked| *asked == method).count()
-        };
+        let asked = |method: &str| asked(&server, method);
         let fetch = |held: Vec<AddressTx>| {
             let target = target(&server);
             async move {
@@ -1218,19 +1235,7 @@ mod tests {
         let txid = |n: usize| payments[n].compute_txid().to_string();
         let target = target(&server);
 
-        let first = state_in_rounds_of(
-            &target,
-            ADDRESS,
-            Network::Signet,
-            None,
-            2,
-            &[],
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let first = rounds(&target, ADDRESS, 2, &[]).await.unwrap().unwrap();
         let listed: Vec<String> = first.txs.iter().map(|tx| tx.txid.clone()).collect();
         assert_eq!(listed, [txid(4), txid(3)]);
         assert!(first.truncated);
@@ -1303,20 +1308,11 @@ mod tests {
         let sync = |held: Vec<AddressTx>| {
             let target = target(&server);
             async move {
-                state_in_rounds_of(
-                    &target,
-                    ADDRESS,
-                    Network::Signet,
-                    None,
-                    1,
-                    &held,
-                    None,
-                    &Spare::default(),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-                .txs
+                rounds(&target, ADDRESS, 1, &held)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .txs
             }
         };
         let prevouts = HashMap::from([(
@@ -1356,27 +1352,14 @@ mod tests {
         let sync = |per_round: usize, held: Vec<AddressTx>| {
             let target = target(&server);
             async move {
-                state_in_rounds_of(
-                    &target,
-                    ADDRESS,
-                    Network::Signet,
-                    None,
-                    per_round,
-                    &held,
-                    None,
-                    &Spare::default(),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-                .txs
+                rounds(&target, ADDRESS, per_round, &held)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .txs
             }
         };
-        let gets = || {
-            let state = server.state.lock().unwrap();
-            let get = "blockchain.transaction.get";
-            state.asked.iter().filter(|asked| *asked == get).count()
-        };
+        let gets = || asked(&server, "blockchain.transaction.get");
 
         let right = sync(10, Vec::new()).await;
         assert_eq!(right[1].txid, spend.compute_txid().to_string());
@@ -1437,19 +1420,10 @@ mod tests {
         wrong.inputs[0].is_mine = false;
         wrong.net_sats = 19_500;
         wrong.fee_sats = None;
-        let state = state_in_rounds_of(
-            &target(&server),
-            ADDRESS,
-            Network::Signet,
-            None,
-            1,
-            &[wrong],
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let state = rounds(&target(&server), ADDRESS, 1, &[wrong])
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(state.txs[0], right);
     }
 
@@ -1472,17 +1446,7 @@ mod tests {
                 &[(payment.compute_txid(), 10), (spend.compute_txid(), 11)],
             );
             server.set_unspent(OURS, &[(spend.compute_txid(), 1, 11, 19_500)]);
-            let read = state_in_rounds_of(
-                &target(&server),
-                ADDRESS,
-                Network::Signet,
-                None,
-                1,
-                &[],
-                None,
-                &Spare::default(),
-            )
-            .await;
+            let read = rounds(&target(&server), ADDRESS, 1, &[]).await;
             if serves_payment {
                 let state = read.unwrap().unwrap();
                 assert_eq!(state.txs.len(), 1);
@@ -1502,20 +1466,11 @@ mod tests {
             serving.add_tx(tx);
         }
         serving.set_history(OURS, &[(payment.compute_txid(), 10)]);
-        let held = state_in_rounds_of(
-            &target(&serving),
-            ADDRESS,
-            Network::Signet,
-            None,
-            1,
-            &[],
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .txs;
+        let held = rounds(&target(&serving), ADDRESS, 1, &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .txs;
         let server = FakeElectrum::start().await;
         server.add_tx(&parent);
         server.add_tx(&spend);
@@ -1524,19 +1479,10 @@ mod tests {
             &[(payment.compute_txid(), 10), (spend.compute_txid(), 11)],
         );
         server.set_unspent(OURS, &[(spend.compute_txid(), 1, 11, 19_500)]);
-        let state = state_in_rounds_of(
-            &target(&server),
-            ADDRESS,
-            Network::Signet,
-            None,
-            1,
-            &held,
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let state = rounds(&target(&server), ADDRESS, 1, &held)
+            .await
+            .unwrap()
+            .unwrap();
         let read = state
             .txs
             .iter()
@@ -1635,23 +1581,10 @@ mod tests {
             let target = target(server);
             let address = address.clone();
             async move {
-                state_in_rounds_of(
-                    &target,
-                    &address,
-                    Network::Signet,
-                    None,
-                    1,
-                    &held,
-                    None,
-                    &Spare::default(),
-                )
-                .await
-                .map(|state| state.expect("nothing is set aside with no status heard"))
+                rounds(&target, &address, 1, &held)
+                    .await
+                    .map(|state| state.expect("nothing is set aside with no status heard"))
             }
-        };
-        let asked = |server: &FakeElectrum, method: &str| {
-            let state = server.state.lock().unwrap();
-            state.asked.iter().filter(|asked| *asked == method).count()
         };
         let reads = |server: &FakeElectrum| {
             (
@@ -1674,20 +1607,11 @@ mod tests {
 
         // Held there, paying it, on another server: nothing read for it.
         let server = start().await;
-        let held = state_in_rounds_of(
-            &target(&server),
-            &address,
-            Network::Signet,
-            None,
-            10,
-            &[],
-            None,
-            &Spare::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .txs;
+        let held = rounds(&target(&server), &address, 10, &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .txs;
         let before = reads(&server);
         let state = state_with(&server, held).await.unwrap();
         assert_eq!(state.utxos[0].height, Some(90));
@@ -1772,23 +1696,13 @@ mod tests {
         server.set_history(OURS, &[(payment.compute_txid(), 90)]);
         server.set_unspent(OURS, &[(payment.compute_txid(), 0, 90, 50_000)]);
         let dir = tempfile::tempdir().unwrap();
-        let manager =
-            crate::WalletManager::open(dir.path(), crate::store::VaultKey::Raw([7; 32])).unwrap();
-        manager
-            .set_backend(Network::Signet, server.backend())
-            .await
-            .unwrap();
-        let parsed = crate::input::parse_input(ADDRESS).unwrap();
-        let wallet = manager
-            .add_wallet("Watched", &parsed, Network::Signet)
-            .await
-            .unwrap();
-        let report = manager.sync_wallet(&wallet.id).await.unwrap();
+        let (manager, wallet) = watching(dir.path(), server.backend()).await;
+        let report = manager.sync_wallet(&wallet).await.unwrap();
         assert_eq!(report.new_txs.len(), 1);
         assert_eq!(report.balance.confirmed, 50_000);
-        let snapshot = manager.wallet_snapshot(&wallet.id).await.unwrap();
+        let snapshot = manager.wallet_snapshot(&wallet).await.unwrap();
         assert_eq!(snapshot.txs[0].fee_sats, Some(1_000));
-        assert_eq!(manager.load_more_history(&wallet.id).await.unwrap(), 0);
+        assert_eq!(manager.load_more_history(&wallet).await.unwrap(), 0);
     }
 
     const SIGNET_ELECTRUM: &str = "ssl://signet-electrumx.wakiyamap.dev:50002";

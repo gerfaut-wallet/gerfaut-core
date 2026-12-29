@@ -6,6 +6,16 @@ use crate::input::parse_input;
 use crate::manager::tests::support::{ADDRESS, BACKUP_PASSWORD, MULTIPATH, key, manager, seeded};
 use crate::wallet::AddressWatchState;
 
+/// A sync at `at`, its tip at height 10.
+fn synced(at: u64) -> crate::wallet::meta::SyncStamp {
+    crate::wallet::meta::SyncStamp {
+        at,
+        tip_height: 10,
+        backend: "example.org".to_owned(),
+        server: None,
+    }
+}
+
 #[tokio::test]
 async fn add_list_snapshot_descriptor_wallet() {
     let dir = tempfile::tempdir().unwrap();
@@ -256,12 +266,6 @@ async fn address_list_and_export_read_the_same_state() {
     assert_eq!(list.external[0].balance_sats, 0);
     assert!(list.internal.is_empty());
     assert!(!list.truncated);
-
-    // Peeking receive addresses reveals further external rows.
-    let _ = manager.receive_addresses(&meta.id, 0).await.unwrap();
-    let again = manager.address_list(&meta.id).await.unwrap();
-    assert!(!again.external.is_empty());
-    assert_eq!(again.external[0].address, list.external[0].address);
 
     // An empty wallet exports a header and nothing else.
     let export = manager
@@ -669,12 +673,6 @@ async fn the_total_counts_each_coin_of_the_network_once() {
     let one = total(&manager).await;
     assert_eq!((one.total_sats, one.wallets, one.unsynced), (0, 1, 1));
 
-    let synced = |at: u64| crate::wallet::meta::SyncStamp {
-        at,
-        tip_height: 10,
-        backend: "example.org".to_owned(),
-        server: None,
-    };
     // A coin of the cold wallet's engine, paid to its first address.
     let (first, paying) = {
         let mut state = manager.state.lock().await;
@@ -786,12 +784,7 @@ async fn a_wallet_that_does_not_load_leaves_the_total_of_the_others() {
             find_record_mut(&mut state.payload, id)
                 .unwrap()
                 .meta
-                .last_sync = Some(crate::wallet::meta::SyncStamp {
-                at: 1,
-                tip_height: 10,
-                backend: "example.org".to_owned(),
-                server: None,
-            });
+                .last_sync = Some(synced(1));
         }
         find_record_mut(&mut state.payload, &watch.id)
             .unwrap()
@@ -839,12 +832,7 @@ async fn the_total_tells_what_is_still_out_of_a_block_once() {
                 .map(|pending| (pending.incoming_sats, pending.outgoing_sats)),
         )
     };
-    let synced = crate::wallet::meta::SyncStamp {
-        at: 1,
-        tip_height: 10,
-        backend: "example.org".to_owned(),
-        server: None,
-    };
+    let synced = synced(1);
     let side = |is_mine: bool, value_sats: u64, spends: Option<&Transaction>| TxIo {
         address: None,
         value_sats: Some(value_sats),

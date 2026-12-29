@@ -209,7 +209,7 @@ impl std::fmt::Display for SocksFailure {
     }
 }
 
-/// Words of the core's own, as they were when this was a string.
+/// Words of the core's own, no outage of the server.
 impl From<SocksFailure> for Fault {
     fn from(failure: SocksFailure) -> Fault {
         Fault::other(failure.to_string())

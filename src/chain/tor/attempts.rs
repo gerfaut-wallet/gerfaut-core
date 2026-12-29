@@ -245,7 +245,7 @@ impl<C: Isolate> Drop for GivenUp<'_, C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -456,9 +456,9 @@ mod tests {
 
     /// A client of the tests: its number, and the count of clients made.
     #[derive(Clone)]
-    struct Fake {
-        id: usize,
-        made: Arc<std::sync::atomic::AtomicUsize>,
+    pub(in super::super) struct Fake {
+        pub(in super::super) id: usize,
+        pub(in super::super) made: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Isolate for Fake {

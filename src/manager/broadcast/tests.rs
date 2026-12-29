@@ -8,6 +8,7 @@ use super::*;
 use crate::chain::BackendConfig;
 use crate::error::ErrorCode;
 use crate::manager::tests::support::manager;
+use crate::testkit::signed;
 
 /// What the loopback Esplora below does with a question it has no
 /// answer for.
@@ -26,17 +27,7 @@ enum Unknown {
 /// nothing else. What a real backend would answer about a coin the
 /// vault does not hold.
 async fn esplora_knowing(tx: bdk_wallet::bitcoin::Transaction, unknown: Unknown) -> String {
-    esplora_answering(tx, unknown, r#"{"spent":false}"#.to_owned()).await
-}
-
-/// The same Esplora, answering `outspend` about the first output of the
-/// transaction it knows: Esplora's own body for `/outspend/0`.
-async fn esplora_answering(
-    tx: bdk_wallet::bitcoin::Transaction,
-    unknown: Unknown,
-    outspend: String,
-) -> String {
-    esplora_serving(tx, Vec::new(), unknown, outspend).await
+    esplora_serving(tx, Vec::new(), unknown, r#"{"spent":false}"#.to_owned()).await
 }
 
 /// The same Esplora, which also hands over `also` when asked for them:
@@ -108,36 +99,19 @@ async fn esplora_serving(
 #[tokio::test]
 async fn a_psbt_lie_with_no_backend_at_all_is_marked_unchecked() {
     use crate::broadcast::TxWarningKind;
-    use bdk_wallet::bitcoin::hashes::Hash;
-    use bdk_wallet::bitcoin::{
-        OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, Txid, WPubkeyHash, Witness,
-        absolute, transaction,
-    };
+    use crate::testkit::{nowhere, script, transaction};
+    use bdk_wallet::bitcoin::{Psbt, ScriptBuf, Witness};
 
     const CLAIMED: u64 = 10_200;
     const PAID: u64 = 10_000;
-    let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x33; 20]));
-    let spend = Transaction {
-        version: transaction::Version::TWO,
-        lock_time: absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(Txid::from_byte_array([0x44; 32]), 0),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(PAID),
-            script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20])),
-        }],
-    };
+    let spend = transaction(&[nowhere(0x44, 0)], &[(&script(0x11), PAID)]);
     let mut witness = Witness::new();
     witness.push([0x30; 71]);
     witness.push([0x02; 33]);
     let mut psbt = Psbt::from_unsigned_tx(spend).unwrap();
     psbt.inputs[0].witness_utxo = Some(TxOut {
         value: Amount::from_sat(CLAIMED),
-        script_pubkey: spk,
+        script_pubkey: ScriptBuf::from_hex(&script(0x33)).unwrap(),
     });
     psbt.inputs[0].final_script_witness = Some(witness);
     let text = data_encoding::BASE64.encode(&psbt.serialize());
@@ -171,44 +145,16 @@ async fn a_psbt_lie_with_no_backend_at_all_is_marked_unchecked() {
 #[tokio::test]
 async fn a_psbt_lie_about_an_unwatched_coin_is_caught_by_the_backend() {
     use crate::broadcast::{TxSeverity, TxWarningKind};
-    use bdk_wallet::bitcoin::hashes::Hash;
-    use bdk_wallet::bitcoin::{
-        OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, Txid, WPubkeyHash, Witness,
-        absolute, transaction,
-    };
+    use crate::testkit::{nowhere, script, transaction};
+    use bdk_wallet::bitcoin::{OutPoint, Psbt, Witness};
 
     const REAL: u64 = 100_000;
     const CLAIMED: u64 = 10_200;
     const PAID: u64 = 10_000;
-    let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x33; 20]));
-    let funding = Transaction {
-        version: transaction::Version::TWO,
-        lock_time: absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(Txid::all_zeros(), 0xffff_ffff),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(REAL),
-            script_pubkey: spk.clone(),
-        }],
-    };
-    let spend = Transaction {
-        version: transaction::Version::TWO,
-        lock_time: absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(funding.compute_txid(), 0),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(PAID),
-            script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20])),
-        }],
-    };
+    let funding = transaction(&[nowhere(1, 0)], &[(&script(0x33), REAL)]);
+    let spk = funding.output[0].script_pubkey.clone();
+    let coin = OutPoint::new(funding.compute_txid(), 0);
+    let spend = transaction(&[coin], &[(&script(0x11), PAID)]);
     // Finalized: readiness is about presence, and a finalized input
     // never meets the interpreter.
     let mut witness = Witness::new();
@@ -270,11 +216,8 @@ async fn a_psbt_lie_about_an_unwatched_coin_is_caught_by_the_backend() {
 #[tokio::test]
 async fn a_backend_that_stops_answering_confirms_nothing_about_the_rest() {
     use crate::broadcast::TxWarningKind;
-    use bdk_wallet::bitcoin::hashes::Hash;
-    use bdk_wallet::bitcoin::{
-        OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, Txid, WPubkeyHash, Witness,
-        absolute, transaction,
-    };
+    use crate::testkit::{nowhere, script, transaction};
+    use bdk_wallet::bitcoin::{OutPoint, Psbt, Witness};
 
     /// What each of the two coins is really worth.
     const REAL: u64 = 100_000;
@@ -285,54 +228,20 @@ async fn a_backend_that_stops_answering_confirms_nothing_about_the_rest() {
     /// has anything to complain about.
     const PAID: u64 = REAL + CLAIMED - 200;
 
-    let coin = |seed: u8| {
-        let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([seed; 20]));
-        let funding = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::new(Txid::all_zeros(), 0xffff_ffff),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(REAL),
-                script_pubkey: spk.clone(),
-            }],
-        };
-        (funding, spk)
-    };
-    let (answered, answered_spk) = coin(0x33);
-    let (refused, refused_spk) = coin(0x44);
-    let spending = |funding: &Transaction| TxIn {
-        previous_output: OutPoint::new(funding.compute_txid(), 0),
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-        witness: Witness::new(),
-    };
-    let spend = Transaction {
-        version: transaction::Version::TWO,
-        lock_time: absolute::LockTime::ZERO,
-        input: vec![spending(&answered), spending(&refused)],
-        output: vec![TxOut {
-            value: Amount::from_sat(PAID),
-            script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20])),
-        }],
-    };
+    let funding = |seed: u8| transaction(&[nowhere(1, 0)], &[(&script(seed), REAL)]);
+    let (answered, refused) = (funding(0x33), funding(0x44));
+    let coins = [&answered, &refused].map(|funding| OutPoint::new(funding.compute_txid(), 0));
+    let spend = transaction(&coins, &[(&script(0x11), PAID)]);
     let mut witness = Witness::new();
     witness.push([0x30; 71]);
     witness.push([0x02; 33]);
     let mut psbt = Psbt::from_unsigned_tx(spend).unwrap();
     // The truth about the coin the backend will confirm, so that
     // nothing but the second input is ever in question.
-    psbt.inputs[0].witness_utxo = Some(TxOut {
-        value: Amount::from_sat(REAL),
-        script_pubkey: answered_spk,
-    });
+    psbt.inputs[0].witness_utxo = Some(answered.output[0].clone());
     psbt.inputs[1].witness_utxo = Some(TxOut {
         value: Amount::from_sat(CLAIMED),
-        script_pubkey: refused_spk,
+        script_pubkey: refused.output[0].script_pubkey.clone(),
     });
     psbt.inputs[0].final_script_witness = Some(witness.clone());
     psbt.inputs[1].final_script_witness = Some(witness);
@@ -1377,16 +1286,6 @@ async fn sending(dir: &std::path::Path, refusal: Option<&'static str>) -> Wallet
         .await
         .unwrap();
     manager
-}
-
-/// A transaction the decoder takes for signed, spending a coin of
-/// nobody's, as hex: `n` tells two apart.
-fn signed(n: u8) -> String {
-    use crate::testkit::{nowhere, script, transaction};
-    let mut tx = transaction(&[nowhere(n, 0)], &[(&script(n), 50_000)]);
-    tx.input[0].witness.push([0x30; 71]);
-    tx.input[0].witness.push([0x02; 33]);
-    bdk_wallet::bitcoin::consensus::encode::serialize_hex(&tx)
 }
 
 /// What the network took is kept with what the apps show of it, read

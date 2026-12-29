@@ -589,21 +589,10 @@ mod tests {
     #[tokio::test]
     async fn reqwest_presents_the_username_and_password_of_the_proxy_url() {
         // An upstream speaking just enough HTTP for one request.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let upstream = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut request = [0u8; 1024];
-                    let _ = stream.read(&mut request).await;
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                        )
-                        .await;
-                });
-            }
-        });
+        let upstream = crate::testkit::answering(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+        )
+        .await;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let proxy = {
             let seen = seen.clone();

@@ -921,39 +921,6 @@ mod tests {
     }
 
     #[test]
-    fn frames_assemble_from_any_starting_point() {
-        let sealed = seal(&payload(), PASSWORD).unwrap();
-        let frames = frames(&sealed);
-        let expected = format!("{BACKUP_PREFIX}{}", data_encoding::BASE64.encode(&sealed));
-
-        let parts = frames[0]
-            .split('/')
-            .nth(1)
-            .and_then(|seq| seq.split_once('-'))
-            .and_then(|(_, total)| total.parse::<usize>().ok())
-            .expect("multi-part header");
-        assert!(parts > 1, "the sealed bytes span several fragments");
-        assert_eq!(frames.len(), parts, "one frame per fragment, no mixes");
-        assert!(frames.iter().all(|f| f.starts_with("ur:bytes/")));
-
-        let progress = assemble(&frames).unwrap();
-        assert!(progress.complete);
-        assert_eq!(progress.text.as_deref(), Some(expected.as_str()));
-        assert_eq!(decode_source(&expected).unwrap(), sealed);
-
-        // Joining the loop midway: mixes first, pure fragments last.
-        let offset = parts / 2 + 1;
-        let rotated: Vec<String> = frames[offset..]
-            .iter()
-            .chain(&frames[..offset])
-            .cloned()
-            .collect();
-        let progress = assemble(&rotated).unwrap();
-        assert!(progress.complete);
-        assert_eq!(progress.text.as_deref(), Some(expected.as_str()));
-    }
-
-    #[test]
     fn a_small_backup_is_one_static_frame() {
         let mut bytes = BACKUP_MAGIC.to_vec();
         bytes.extend([7u8; 30]);

@@ -1607,21 +1607,12 @@ mod tests {
         assert_eq!(red, 7, "red widened without a decision");
     }
 
-    /// The tone travels with the caution: a screen reads it, never
-    /// derives it.
-    #[test]
-    fn a_caution_carries_the_tone_of_its_kind() {
-        let warning = TxWarning::new(TxWarningKind::Locked, "a time lock");
-        assert_eq!(warning.severity, TxSeverity::Info);
-        assert_eq!(
-            TxWarning::new(TxWarningKind::Unsigned, "not signed").severity,
-            TxSeverity::Alert
-        );
-    }
     use bdk_wallet::bitcoin::hashes::Hash;
     use bdk_wallet::bitcoin::{
         Amount, Sequence, TxIn, Txid, WPubkeyHash, Witness, absolute, transaction,
     };
+
+    use crate::testkit::{nowhere, script, transaction};
 
     /// A well-formed DER signature with r = s = 1, then its type byte.
     /// Only its shape matters here: nothing checks it against a key.
@@ -1693,8 +1684,7 @@ mod tests {
     }
 
     /// Output values no transaction can carry neither panic the preview
-    /// nor wrap around into a fee; and outputs worth more than known
-    /// inputs are called what they are.
+    /// nor wrap around into a fee.
     #[test]
     fn preview_sums_never_overflow() {
         let mut tx = signed_tx();
@@ -1736,32 +1726,6 @@ mod tests {
         assert!(fee.blocking, "outputs past every bitcoin are a refusal");
         assert_eq!(preview.readiness, TxReadiness::Refused);
         assert!(preview.hex.is_none());
-
-        let mut small = signed_tx();
-        small.output[0].value = Amount::from_sat(10_000_000);
-        let decoded = decode_transaction(&encode::serialize_hex(&small)).unwrap();
-        let facts: Vec<InputFacts> = small
-            .input
-            .iter()
-            .map(|_| InputFacts {
-                prevout: Some(TxOut {
-                    value: Amount::from_sat(1_000),
-                    script_pubkey: p2wpkh(1),
-                }),
-                ..Default::default()
-            })
-            .collect();
-        let preview = build_preview(&decoded, Network::Signet, &facts, &[], Some(100), 0);
-        let fee = preview
-            .warnings
-            .iter()
-            .find(|w| w.kind == TxWarningKind::FeeUnknown)
-            .unwrap();
-        assert!(
-            fee.message.contains("pay more than the inputs bring"),
-            "{}",
-            fee.message
-        );
     }
 
     /// Signatures over every output, and what only looks like a typed
@@ -1846,26 +1810,12 @@ mod tests {
         let mut witness = Witness::new();
         witness.push([0x30; 71]);
         witness.push([0x02; 33]);
-        Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::new(Txid::all_zeros(), 1),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness,
-            }],
-            output: vec![
-                TxOut {
-                    value: Amount::from_sat(90_000),
-                    script_pubkey: p2wpkh(0x11),
-                },
-                TxOut {
-                    value: Amount::from_sat(9_000),
-                    script_pubkey: p2wpkh(0x22),
-                },
-            ],
-        }
+        let mut tx = transaction(
+            &[nowhere(0, 1)],
+            &[(&script(0x11), 90_000), (&script(0x22), 9_000)],
+        );
+        tx.input[0].witness = witness;
+        tx
     }
 
     fn unsigned_tx() -> Transaction {
@@ -2319,7 +2269,12 @@ mod tests {
             .find(|w| w.kind == TxWarningKind::FeeUnknown)
             .unwrap();
         assert!(fee.blocking);
-        assert!(fee.message.contains("the network will refuse"));
+        assert!(
+            fee.message
+                .contains("pay more than the inputs bring: the network will refuse"),
+            "{}",
+            fee.message
+        );
     }
 
     /// A finalized PSBT that declares, in its witness entries, coins
@@ -2358,30 +2313,17 @@ mod tests {
                 })
             })
             .collect();
-        let tx = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: previous
-                .iter()
-                .enumerate()
-                .map(|(n, prev)| TxIn {
-                    previous_output: match prev {
-                        Some(prev) => OutPoint::new(prev.compute_txid(), 0),
-                        None => OutPoint::new(Txid::from_byte_array([n as u8 + 1; 32]), 0),
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                })
-                .collect(),
-            output: paid
-                .iter()
-                .map(|&sats| TxOut {
-                    value: Amount::from_sat(sats),
-                    script_pubkey: p2wpkh(0x11),
-                })
-                .collect(),
-        };
+        let inputs: Vec<OutPoint> = previous
+            .iter()
+            .enumerate()
+            .map(|(n, prev)| match prev {
+                Some(prev) => OutPoint::new(prev.compute_txid(), 0),
+                None => nowhere(n as u8 + 1, 0),
+            })
+            .collect();
+        let to = script(0x11);
+        let outputs: Vec<(&str, u64)> = paid.iter().map(|&sats| (to.as_str(), sats)).collect();
+        let tx = transaction(&inputs, &outputs);
         let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
         for ((input, &(sats, _)), prev) in psbt.inputs.iter_mut().zip(coins).zip(previous) {
             let mut witness = Witness::new();
@@ -3051,20 +2993,7 @@ mod tests {
     }
 
     fn spend(prev: OutPoint) -> Transaction {
-        Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: prev,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(PAID),
-                script_pubkey: p2wpkh(0x11),
-            }],
-        }
+        transaction(&[prev], &[(&script(0x11), PAID)])
     }
 
     /// What the manager fills in when a watched wallet holds the coin.

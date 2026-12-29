@@ -248,7 +248,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
             reads.push(read_script(client, script, &held, reading, meeting.height));
         }
         for read in try_join_all(reads).await? {
-            found.take(read)?;
+            found.take(read);
         }
     }
 
@@ -286,7 +286,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
                 } else {
                     unused = unused.saturating_add(1);
                 }
-                found.take(read)?;
+                found.take(read);
             }
             if unused >= gap {
                 break;
@@ -309,7 +309,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
             ));
         }
         for read in try_join_all(reads).await? {
-            found.take(read)?;
+            found.take(read);
         }
     }
 
@@ -613,7 +613,7 @@ impl Found {
     /// Takes what was read of one script: where each transaction stands,
     /// the ones the wallet lacks with the coins they spend, and what left
     /// the mempool.
-    fn take(&mut self, read: Read) -> Result<(), Fault> {
+    fn take(&mut self, read: Read) {
         for tx in read.txs {
             let txid = tx.txid;
             if !self.taken.insert(txid) {
@@ -646,7 +646,6 @@ impl Found {
         self.update
             .evicted_ats
             .extend(read.evicted.into_iter().map(|txid| (txid, self.start_time)));
-        Ok(())
     }
 }
 
@@ -1494,100 +1493,9 @@ mod tests {
         assert!(checked(Vec::new(), 1_000).is_err());
     }
 
-    /// A keychain with nothing on it is walked to the gap and no further,
-    /// whatever the gap: the last requests at a time are cut to what
-    /// completes it, where four went out every time.
-    #[tokio::test]
-    async fn an_empty_keychain_shows_the_server_the_gap_and_no_more() {
-        use crate::testkit::FakeMempool;
-        fn walked(i: u32) -> String {
-            format!("0014{i:04x}{}", "cd".repeat(18))
-        }
-        for stop_gap in [20, 18, 2, 1] {
-            let server = FakeMempool::start(false, 0).await;
-            let client =
-                super::super::client_for_run(&format!("http://{}/api", server.address), None)
-                    .unwrap();
-            let genesis =
-                bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Signet)
-                    .block_hash();
-            let spks = (0u32..).map(|i| (i, ScriptBuf::from_hex(&walked(i)).unwrap()));
-            let plan = Plan {
-                network: Network::Signet,
-                tip: CheckPoint::new(BlockId {
-                    height: 0,
-                    hash: genesis,
-                }),
-                start_time: 0,
-                scripts: Vec::new(),
-                scans: vec![crate::chain::Scan {
-                    keychain: bdk_wallet::KeychainKind::External,
-                    spks: Box::new(spks),
-                    revealed: None,
-                }],
-                stop_gap,
-                reading: Reading::Complete,
-                held: Held::default(),
-                told: None,
-            };
-            run(&client, plan).await.unwrap();
-            let index_of: HashMap<String, u32> = (0..100)
-                .map(|i| (FakeMempool::rest_key(&walked(i)), i))
-                .collect();
-            let mut heard: Vec<u32> = server
-                .state
-                .lock()
-                .unwrap()
-                .paths
-                .iter()
-                .filter_map(|path| path.split_once("/scripthash/"))
-                .map(|(_, rest)| index_of[rest.split('/').next().unwrap()])
-                .collect();
-            heard.sort_unstable();
-            heard.dedup();
-            assert_eq!(heard, (0..stop_gap).collect::<Vec<_>>(), "gap {stop_gap}");
-        }
-    }
-
-    /// A keychain revealed up to an index is walked through it, and a gap
-    /// past it, though nothing on it was paid: a full scan reads every
-    /// address the wallet handed out, as a routine sync does.
-    #[tokio::test]
-    async fn a_walk_goes_a_gap_past_the_last_revealed_address() {
-        use crate::testkit::FakeMempool;
-        fn walked(i: u32) -> String {
-            format!("0014{i:04x}{}", "cd".repeat(18))
-        }
-        let server = FakeMempool::start(false, 0).await;
-        let client =
-            super::super::client_for_run(&format!("http://{}/api", server.address), None).unwrap();
-        let genesis =
-            bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Signet)
-                .block_hash();
-        let spks = (0u32..).map(|i| (i, ScriptBuf::from_hex(&walked(i)).unwrap()));
-        let plan = Plan {
-            network: Network::Signet,
-            tip: CheckPoint::new(BlockId {
-                height: 0,
-                hash: genesis,
-            }),
-            start_time: 0,
-            scripts: Vec::new(),
-            scans: vec![crate::chain::Scan {
-                keychain: bdk_wallet::KeychainKind::External,
-                spks: Box::new(spks),
-                revealed: Some(30),
-            }],
-            stop_gap: 20,
-            reading: Reading::Complete,
-            held: Held::default(),
-            told: None,
-        };
-        let synced = run(&client, plan).await.unwrap();
-        assert!(synced.update.last_active_indices.is_empty());
-        let index_of: HashMap<String, u32> = (0..100)
-            .map(|i| (FakeMempool::rest_key(&walked(i)), i))
-            .collect();
+    /// The indexes, by `index_of`, of the scripts the server was asked
+    /// about, each once, in order.
+    fn heard(server: &crate::testkit::FakeMempool, index_of: &HashMap<String, u32>) -> Vec<u32> {
         let mut heard: Vec<u32> = server
             .state
             .lock()
@@ -1599,6 +1507,46 @@ mod tests {
             .collect();
         heard.sort_unstable();
         heard.dedup();
+        heard
+    }
+
+    /// A keychain with nothing on it is walked to the gap and no further,
+    /// whatever the gap: the last requests at a time are cut to what
+    /// completes it, where four went out every time.
+    #[tokio::test]
+    async fn an_empty_keychain_shows_the_server_the_gap_and_no_more() {
+        use crate::testkit::{FakeMempool, walk_plan, walked, walked_spks};
+        for stop_gap in [20, 18, 2, 1] {
+            let server = FakeMempool::start(false, 0).await;
+            let client =
+                super::super::client_for_run(&format!("http://{}/api", server.address), None)
+                    .unwrap();
+            let plan = walk_plan(walked_spks(), None, stop_gap);
+            run(&client, plan).await.unwrap();
+            let index_of: HashMap<String, u32> = (0..100)
+                .map(|i| (FakeMempool::rest_key(&walked(i)), i))
+                .collect();
+            let heard = heard(&server, &index_of);
+            assert_eq!(heard, (0..stop_gap).collect::<Vec<_>>(), "gap {stop_gap}");
+        }
+    }
+
+    /// A keychain revealed up to an index is walked through it, and a gap
+    /// past it, though nothing on it was paid: a full scan reads every
+    /// address the wallet handed out, as a routine sync does.
+    #[tokio::test]
+    async fn a_walk_goes_a_gap_past_the_last_revealed_address() {
+        use crate::testkit::{FakeMempool, walk_plan, walked, walked_spks};
+        let server = FakeMempool::start(false, 0).await;
+        let client =
+            super::super::client_for_run(&format!("http://{}/api", server.address), None).unwrap();
+        let plan = walk_plan(walked_spks(), Some(30), 20);
+        let synced = run(&client, plan).await.unwrap();
+        assert!(synced.update.last_active_indices.is_empty());
+        let index_of: HashMap<String, u32> = (0..100)
+            .map(|i| (FakeMempool::rest_key(&walked(i)), i))
+            .collect();
+        let heard = heard(&server, &index_of);
         assert_eq!(heard, (0..51).collect::<Vec<_>>());
     }
 
@@ -1654,27 +1602,10 @@ mod tests {
             let client =
                 super::super::client_for_run(&format!("http://{}/api", server.address), None)
                     .unwrap();
-            let genesis =
-                bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Signet)
-                    .block_hash();
             let descriptor = wallet.public_descriptor(KeychainKind::External).clone();
             let plan = Plan {
-                network: Network::Signet,
-                tip: CheckPoint::new(BlockId {
-                    height: 0,
-                    hash: genesis,
-                }),
                 start_time: crate::now_secs(),
-                scripts: Vec::new(),
-                scans: vec![crate::chain::Scan {
-                    keychain: KeychainKind::External,
-                    spks: Box::new(SpkIterator::new(descriptor)),
-                    revealed: None,
-                }],
-                stop_gap: GAP,
-                reading: Reading::Complete,
-                held: Held::default(),
-                told: None,
+                ..crate::testkit::walk_plan(SpkIterator::new(descriptor), None, GAP)
             };
             let synced = run(&client, plan).await.unwrap();
             assert_eq!(
@@ -1684,17 +1615,7 @@ mod tests {
                     .get(&KeychainKind::External),
                 paid_at.as_ref()
             );
-            let mut heard: Vec<u32> = server
-                .state
-                .lock()
-                .unwrap()
-                .paths
-                .iter()
-                .filter_map(|path| path.split_once("/scripthash/"))
-                .map(|(_, rest)| index_of[rest.split('/').next().unwrap()])
-                .collect();
-            heard.sort_unstable();
-            heard.dedup();
+            let heard = heard(&server, &index_of);
             let walked = paid_at.map_or(0, |at| at + 1) + GAP;
             assert_eq!(heard, (0..walked).collect::<Vec<_>>(), "{paid_at:?}");
             wallet.apply_update(synced.update).unwrap();

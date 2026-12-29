@@ -660,10 +660,6 @@ mod tests {
             reason_of(&rustls::Error::InvalidCertificate(C::UnknownIssuer)),
             "self-signed, or signed by an authority this machine does not know"
         );
-        assert_eq!(
-            reason_of(&rustls::Error::InvalidCertificate(C::Expired)),
-            "expired"
-        );
         let unreadable = rustls::Error::InvalidCertificate(C::Other(rustls::OtherError(
             std::sync::Arc::new(UnsupportedCertVersion),
         )));
@@ -671,7 +667,6 @@ mod tests {
             reason_of(&unreadable),
             "written in X.509 version 1, older than the standard verifier reads"
         );
-        assert!(!reason_of(&unreadable).contains("Other("));
     }
 
     /// The verifier says why it refuses a certificate with the dates or

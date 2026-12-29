@@ -9,20 +9,81 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
-use bdk_wallet::bitcoin::{OutPoint, Transaction, Txid};
+use bdk_wallet::bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 
-use crate::chain::BackendConfig;
+use crate::WalletManager;
+use crate::chain::{BackendConfig, Plan};
+use crate::network::Network;
 
 /// The BIP-173 test vector address, and its script: public material,
 /// watched by the tests that need an address.
 pub(crate) const ADDRESS: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
 pub(crate) const ADDRESS_SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+
+/// BIP-84 test vector account, on testnet paths: public, and used across
+/// the tests of this crate.
+pub(crate) const EXTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
+pub(crate) const INTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/1/*)";
+
+/// A signet wallet on [`EXTERNAL`] and [`INTERNAL`], never synced.
+pub(crate) fn new_wallet() -> bdk_wallet::Wallet {
+    bdk_wallet::Wallet::create(EXTERNAL, INTERNAL)
+        .network(bdk_wallet::bitcoin::Network::Signet)
+        .create_wallet_no_persist()
+        .unwrap()
+}
+
+/// A manager whose signet backend is `backend`, watching [`ADDRESS`],
+/// and the id of that wallet.
+pub(crate) async fn watching(
+    dir: &std::path::Path,
+    backend: BackendConfig,
+) -> (WalletManager, String) {
+    let manager = WalletManager::open(dir, crate::store::VaultKey::Raw([7; 32])).unwrap();
+    manager.set_active_network(Network::Signet).await.unwrap();
+    manager.set_backend(Network::Signet, backend).await.unwrap();
+    let parsed = crate::input::parse_input(ADDRESS).unwrap();
+    let wallet = manager
+        .add_wallet("Watched", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    (manager, wallet.id)
+}
+
+/// Waits for `seen`, for ten seconds at most: a machine busy with the
+/// rest of the suite may be slow to get there.
+pub(crate) async fn until(what: &str, seen: impl Fn() -> bool) {
+    let started = tokio::time::Instant::now();
+    while !seen() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "never saw {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A server that answers whatever it is sent with `reply`, then hangs up.
+pub(crate) async fn answering(reply: &'static [u8]) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream.write_all(reply).await;
+            });
+        }
+    });
+    address
+}
 
 /// A loopback port nothing listens on. It stays bound until the process
 /// ends: let go, it would soon be the server of another test, which
@@ -124,6 +185,57 @@ pub(crate) fn script(n: u8) -> String {
     format!("0014{}", format!("{n:02x}").repeat(20))
 }
 
+/// The script at `index` of a keychain made up for the walks, in hex:
+/// more of them than [`script`] has.
+pub(crate) fn walked(index: u32) -> String {
+    format!("0014{index:04x}{}", "cd".repeat(18))
+}
+
+/// A plan of a signet wallet whose chain is the genesis block, with
+/// nothing to read but the server's chain, and a gap of 20.
+pub(crate) fn empty_plan() -> Plan {
+    use bdk_wallet::chain::{BlockId, CheckPoint};
+    let genesis =
+        bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Signet);
+    Plan {
+        network: Network::Signet,
+        tip: CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        }),
+        start_time: 0,
+        scripts: Vec::new(),
+        scans: Vec::new(),
+        stop_gap: 20,
+        reading: crate::chain::Reading::Complete,
+        held: crate::chain::Held::default(),
+        told: None,
+    }
+}
+
+/// [`empty_plan`] with one keychain to walk, the scripts of `spks`,
+/// revealed up to `revealed`, until `stop_gap` in a row show nothing.
+pub(crate) fn walk_plan(
+    spks: impl Iterator<Item = (u32, ScriptBuf)> + Send + 'static,
+    revealed: Option<u32>,
+    stop_gap: u32,
+) -> Plan {
+    Plan {
+        scans: vec![crate::chain::Scan {
+            keychain: bdk_wallet::KeychainKind::External,
+            spks: Box::new(spks),
+            revealed,
+        }],
+        stop_gap,
+        ..empty_plan()
+    }
+}
+
+/// The scripts of [`walked`], from the first one on, without an end.
+pub(crate) fn walked_spks() -> impl Iterator<Item = (u32, ScriptBuf)> + Send + 'static {
+    (0u32..).map(|index| (index, ScriptBuf::from_hex(&walked(index)).unwrap()))
+}
+
 /// The Electrum status of a history: SHA-256 of `txid:height:` for each
 /// transaction, in the order listed.
 pub(crate) fn status_of(history: &[(Txid, i64)]) -> String {
@@ -164,17 +276,22 @@ enum Answer {
 /// A block header at `height`, in hex, whose time is 1 700 000 000 plus
 /// the height: made up, and enough for what reads a time off it.
 pub(crate) fn header_at(height: u32) -> String {
+    serialize_hex(&made_up_header(height))
+}
+
+/// The header [`header_at`] spells, its parent all zeroes.
+fn made_up_header(height: u32) -> bdk_wallet::bitcoin::block::Header {
     use bdk_wallet::bitcoin::block::{Header, Version};
     use bdk_wallet::bitcoin::hashes::Hash;
     use bdk_wallet::bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
-    serialize_hex(&Header {
+    Header {
         version: Version::TWO,
         prev_blockhash: BlockHash::all_zeros(),
         merkle_root: TxMerkleNode::all_zeros(),
         time: 1_700_000_000_u32.wrapping_add(height),
         bits: CompactTarget::from_consensus(0x207f_ffff),
         nonce: 0,
-    })
+    }
 }
 
 /// The merkle root of a block of `txids`, and the branch of the one at
@@ -240,6 +357,20 @@ pub(crate) fn transaction(inputs: &[OutPoint], outputs: &[(&str, u64)]) -> Trans
 pub(crate) fn nowhere(n: u8, vout: u32) -> OutPoint {
     use bdk_wallet::bitcoin::hashes::Hash;
     OutPoint::new(Txid::from_byte_array([n; 32]), vout)
+}
+
+/// A transaction that spends one coin of nobody's, with a witness: signed,
+/// as far as the core reads it.
+pub(crate) fn signed_tx(n: u8) -> Transaction {
+    let mut tx = transaction(&[nowhere(n, 0)], &[(&script(n), 50_000)]);
+    tx.input[0].witness.push([0x30; 71]);
+    tx.input[0].witness.push([0x02; 33]);
+    tx
+}
+
+/// [`signed_tx`], in hex.
+pub(crate) fn signed(n: u8) -> String {
+    serialize_hex(&signed_tx(n))
 }
 
 #[derive(Default)]
@@ -391,10 +522,8 @@ impl ElectrumState {
                 self.header_of(height)
             } else {
                 use bdk_wallet::bitcoin::TxMerkleNode;
-                use bdk_wallet::bitcoin::consensus::encode::deserialize_hex;
                 use bdk_wallet::bitcoin::hashes::Hash;
-                let mut next: bdk_wallet::bitcoin::block::Header =
-                    deserialize_hex(&header_at(height)).unwrap();
+                let mut next = made_up_header(height);
                 next.prev_blockhash = below.block_hash();
                 let mined = self.mined_at(i64::from(height));
                 if !mined.is_empty() {
@@ -431,8 +560,6 @@ impl ElectrumState {
     /// ([`merkle_of`]), if any.
     pub(crate) fn header_of(&self, height: u32) -> bdk_wallet::bitcoin::block::Header {
         use bdk_wallet::bitcoin::TxMerkleNode;
-        use bdk_wallet::bitcoin::block::Header;
-        use bdk_wallet::bitcoin::consensus::encode::deserialize_hex;
         use bdk_wallet::bitcoin::hashes::Hash;
         if let Some(served) = self.served.get(&height) {
             return *served;
@@ -442,14 +569,14 @@ impl ElectrumState {
         )
         .header;
         if height > CHAINED_UP_TO {
-            return deserialize_hex(&header_at(height)).unwrap();
+            return made_up_header(height);
         }
         let mut mined: HashMap<i64, Vec<Txid>> = HashMap::new();
         for (_, at) in self.histories.values().flatten() {
             mined.entry(*at).or_insert_with(|| self.mined_at(*at));
         }
         for at in 1..=height {
-            let mut next: Header = deserialize_hex(&header_at(at)).unwrap();
+            let mut next = made_up_header(at);
             next.prev_blockhash = header.block_hash();
             if let Some(txids) = mined.get(&i64::from(at)) {
                 let (root, _) = merkle_of(txids, 0);
@@ -477,6 +604,19 @@ fn hold_back(
         return None;
     }
     Some(std::mem::take(held))
+}
+
+/// How many requests of a method the server has had, over every
+/// connection.
+pub(crate) fn asked(server: &FakeElectrum, method: &str) -> usize {
+    let state = server.state.lock().unwrap();
+    state.asked.iter().filter(|asked| *asked == method).count()
+}
+
+/// The connections opened to the server so far, told by the call each
+/// starts with.
+pub(crate) fn opened(server: &FakeElectrum) -> usize {
+    asked(server, "server.version")
 }
 
 #[derive(Clone)]
@@ -1115,6 +1255,15 @@ type ChainOf = (
     HashMap<u32, bdk_wallet::bitcoin::block::Header>,
 );
 
+/// What Esplora counts of a script `txs` transactions paid `sats` in all,
+/// none of them spent.
+fn counters(txs: u64, sats: u64) -> Value {
+    json!({
+        "funded_txo_count": txs, "funded_txo_sum": sats,
+        "spent_txo_count": 0, "spent_txo_sum": 0, "tx_count": txs,
+    })
+}
+
 /// Heights past which the fake mempool makes a header up on the spot,
 /// above nothing: the chain it builds stays short, whatever tip a test
 /// makes it claim.
@@ -1174,18 +1323,10 @@ impl MempoolState {
         height: u32,
         parent: bdk_wallet::bitcoin::BlockHash,
     ) -> bdk_wallet::bitcoin::block::Header {
-        use bdk_wallet::bitcoin::block::{Header, Version};
+        use bdk_wallet::bitcoin::TxMerkleNode;
         use bdk_wallet::bitcoin::hashes::Hash;
-        use bdk_wallet::bitcoin::{CompactTarget, TxMerkleNode};
-        // The header of `header_at`, built without its hex.
-        let mut header = Header {
-            version: Version::TWO,
-            prev_blockhash: parent,
-            merkle_root: TxMerkleNode::all_zeros(),
-            time: 1_700_000_000_u32.wrapping_add(height),
-            bits: CompactTarget::from_consensus(0x207f_ffff),
-            nonce: 0,
-        };
+        let mut header = made_up_header(height);
+        header.prev_blockhash = parent;
         if let Some((txids, time)) = blocks.get(&height) {
             header.merkle_root = TxMerkleNode::from_byte_array(merkle_of(txids, 0).0);
             if *time > 0 {
@@ -1621,10 +1762,7 @@ impl FakeMempool {
                         .iter()
                         .map(|tx| tx["vout"][0]["value"].as_u64().unwrap_or(0))
                         .sum();
-                    json!({
-                        "funded_txo_count": txs.len(), "funded_txo_sum": funded,
-                        "spent_txo_count": 0, "spent_txo_sum": 0, "tx_count": txs.len(),
-                    })
+                    counters(txs.len() as u64, funded)
                 };
                 (
                     "200 OK",
@@ -1644,11 +1782,8 @@ impl FakeMempool {
                         .address_txs
                         .iter()
                         .filter(|tx| tx["status"]["confirmed"] == confirmed)
-                        .count();
-                    json!({
-                        "funded_txo_count": txs, "funded_txo_sum": txs * 50_000,
-                        "spent_txo_count": 0, "spent_txo_sum": 0, "tx_count": txs,
-                    })
+                        .count() as u64;
+                    counters(txs, txs * 50_000)
                 };
                 (
                     "200 OK",
@@ -1658,12 +1793,7 @@ impl FakeMempool {
             } else if let Some(hash) = path.rsplit_once("/scripthash/").map(|(_, hash)| hash) {
                 state.looked_up.push(hash.to_owned());
                 let count = state.counts.get(hash).copied().unwrap_or(0);
-                let stats = |txs: u64| {
-                    json!({
-                        "funded_txo_count": txs, "funded_txo_sum": txs * 1000,
-                        "spent_txo_count": 0, "spent_txo_sum": 0, "tx_count": txs,
-                    })
-                };
+                let stats = |txs: u64| counters(txs, txs * 1000);
                 (
                     "200 OK",
                     json!({ "scripthash": hash, "chain_stats": stats(0), "mempool_stats": stats(count) })
@@ -1728,4 +1858,20 @@ impl FakeMempool {
             .unwrap();
         data_encoding::HEXLOWER.encode(&sha256::Hash::hash(&bytes).to_byte_array())
     }
+}
+
+/// The automatic backend of the tests: `electrum` in the catalogue, run
+/// by the operator of the one Esplora server of the rotation, all of
+/// them local.
+pub(crate) fn automatic(
+    rotation: &FakeMempool,
+    electrum: &[&FakeElectrum],
+) -> crate::chain::public::StandIn {
+    crate::chain::public::stand_in(
+        &[format!("http://{}/api", rotation.address)],
+        &electrum
+            .iter()
+            .map(|server| format!("tcp://{}", server.address))
+            .collect::<Vec<_>>(),
+    )
 }

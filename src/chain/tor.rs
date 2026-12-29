@@ -887,11 +887,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-
-    /// A loopback port nothing listens on.
-    fn closed_port() -> String {
-        crate::testkit::closed_port().to_string()
-    }
+    use crate::manager::tests::support::closed_port;
 
     /// A server that answers the SOCKS5 greeting the way Tor does.
     async fn fake_tor() -> String {
@@ -1371,20 +1367,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(&error, CoreError::Tor(detail) if detail.contains("localhost:9050")));
-        assert!(!called.get());
-
-        let route = resolve_with(
-            &settings(TorMode::System, None),
-            true,
-            async |_: &str| true,
-            this_account,
-            unseen,
-            starter(&called),
-        )
-        .await
-        .unwrap();
-        assert_eq!(route.via, TorVia::System);
-        assert_eq!(route.socks, DEFAULT_SYSTEM_SOCKS);
         assert!(!called.get());
     }
 

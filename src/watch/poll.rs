@@ -449,26 +449,11 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::watch::{WatchLimits, WatchedScript, WatchedWallet};
+    use crate::watch::{WatchLimits, WatchedWallet};
 
     /// A wallet of `count` scripts, numbered from `from` in `tag`.
     fn wallet(id: &str, tag: u8, from: u32, count: u32) -> WatchedWallet {
-        WatchedWallet {
-            wallet_id: id.to_owned(),
-            scripts: (from..from + count)
-                .map(|n| WatchedScript {
-                    script: format!("0014{tag:02x}{n:038x}"),
-                    lookahead: false,
-                    status: None,
-                    counts: None,
-                    history: Vec::new(),
-                })
-                .collect(),
-            has_pending: false,
-            pinned: false,
-            holds_coins: false,
-            unlisted: 0,
-        }
+        crate::watch::tests::numbered(id, (u32::from(tag) << 16) + from, count)
     }
 
     fn poller(own_node: bool) -> Poller {

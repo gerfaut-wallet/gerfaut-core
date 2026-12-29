@@ -652,6 +652,12 @@ mod tests {
             .collect()
     }
 
+    /// The arrival of `tx` in the wallet `w`, recorded and announced.
+    fn announced(payload: &mut VaultPayload, tx: &Seen) {
+        record(payload, "w", false, &arrived(std::slice::from_ref(tx)), NOW);
+        claim(payload, "w", 10, NOW);
+    }
+
     /// A later sync, `after` seconds past [`NOW`], that read the scripts
     /// of every payment of the wallet that vanished and saw none of them.
     fn reread(payload: &mut VaultPayload, wallet_id: &str, after: u64) {
@@ -991,14 +997,7 @@ mod tests {
     fn a_bump_first_seen_in_a_block_names_the_first_txid() {
         let mut payload = VaultPayload::default();
         let a = seen("a", 50_000, false);
-        record(
-            &mut payload,
-            "w",
-            false,
-            &arrived(std::slice::from_ref(&a)),
-            NOW,
-        );
-        claim(&mut payload, "w", 10, NOW);
+        announced(&mut payload, &a);
         let moves = Moves {
             new: vec![replacing(&a, "b", 49_800, true)],
             pending_before: vec![a.clone()],
@@ -1018,14 +1017,7 @@ mod tests {
     fn a_bumped_payment_that_vanishes_is_dropped_under_the_first_txid() {
         let mut payload = VaultPayload::default();
         let a = seen("a", 50_000, false);
-        record(
-            &mut payload,
-            "w",
-            false,
-            &arrived(std::slice::from_ref(&a)),
-            NOW,
-        );
-        claim(&mut payload, "w", 10, NOW);
+        announced(&mut payload, &a);
         let b = replacing(&a, "b", 49_800, false);
         let moves = Moves {
             new: vec![b.clone()],
@@ -1153,14 +1145,7 @@ mod tests {
     fn a_payment_is_said_dropped_by_a_second_sync_ten_minutes_on() {
         let mut payload = VaultPayload::default();
         let a = seen("a", 50_000, false);
-        record(
-            &mut payload,
-            "w",
-            false,
-            &arrived(std::slice::from_ref(&a)),
-            NOW,
-        );
-        claim(&mut payload, "w", 10, NOW);
+        announced(&mut payload, &a);
         let vanished = Moves {
             pending_before: vec![a.clone()],
             gone: vec![a],
@@ -1255,14 +1240,7 @@ mod tests {
     fn a_payment_kept_aside_for_days_is_forgotten() {
         let mut payload = VaultPayload::default();
         let a = seen("a", 50_000, false);
-        record(
-            &mut payload,
-            "w",
-            false,
-            &arrived(std::slice::from_ref(&a)),
-            NOW,
-        );
-        claim(&mut payload, "w", 10, NOW);
+        announced(&mut payload, &a);
         let moves = Moves {
             pending_before: vec![a.clone()],
             gone: vec![a],
@@ -1399,14 +1377,7 @@ mod tests {
     fn a_replacement_that_confirms_is_said_once() {
         let mut payload = VaultPayload::default();
         let a = seen("a", 50_000, false);
-        record(
-            &mut payload,
-            "w",
-            false,
-            &arrived(std::slice::from_ref(&a)),
-            NOW,
-        );
-        claim(&mut payload, "w", 10, NOW);
+        announced(&mut payload, &a);
         let mined = replacing(&a, "b", 49_800, true);
         let moves = Moves {
             new: vec![mined],

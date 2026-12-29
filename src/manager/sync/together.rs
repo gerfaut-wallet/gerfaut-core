@@ -7,10 +7,11 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::chain::BackendConfig;
-use crate::chain::tor::{TorMode, TorSettings};
 use crate::input::parse_input;
-use crate::manager::tests::support::{MULTIPATH, closed_port, seeded};
-use crate::testkit::{ADDRESS_SCRIPT, FakeElectrum, nowhere, script, transaction};
+use crate::manager::tests::support::{MULTIPATH, seeded, tor_not_there};
+use crate::testkit::{
+    ADDRESS_SCRIPT, FakeElectrum, asked, nowhere, opened, script, transaction, until,
+};
 
 const THIRD: &str = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7";
 
@@ -26,29 +27,6 @@ async fn watching(dir: &std::path::Path, server: &FakeElectrum) -> (WalletManage
         .await
         .unwrap();
     (manager, [cold.id, watch.id, third.id])
-}
-
-/// How many times the server was asked `method`.
-fn asked(server: &FakeElectrum, method: &str) -> usize {
-    let state = server.state.lock().unwrap();
-    state.asked.iter().filter(|asked| *asked == method).count()
-}
-
-/// The connections opened so far, told by the call each starts with.
-fn opened(server: &FakeElectrum) -> usize {
-    asked(server, "server.version")
-}
-
-/// Waits for `seen`, for ten seconds at most.
-async fn until(what: &str, seen: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !seen() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "never saw {what}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 /// `sync_all` reads its wallets on one connection and closes it at the
@@ -195,11 +173,7 @@ async fn a_connection_that_waits_is_closed_as_the_way_changes() {
     let server = FakeElectrum::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (manager, [_, watch, _]) = watching(dir.path(), &server).await;
-    let no_tor = TorSettings {
-        mode: TorMode::System,
-        socks_proxy: Some(closed_port()),
-    };
-    manager.set_tor_settings(no_tor).await.unwrap();
+    tor_not_there(&manager).await;
     let slot = {
         let mut slots = manager.syncing.lock().unwrap();
         slots.entry(watch).or_default().clone()

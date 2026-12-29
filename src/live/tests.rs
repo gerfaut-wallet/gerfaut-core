@@ -8,26 +8,11 @@ use crate::prefs::Unit;
 use crate::store::VaultKey;
 use crate::testkit::{
     ADDRESS, ADDRESS_SCRIPT, FakeElectrum, FakeMempool, esplora_payment, nowhere, transaction,
+    watching,
 };
 
 fn key() -> VaultKey {
     VaultKey::Raw([7; 32])
-}
-
-/// A manager whose signet backend is `backend`, watching [`ADDRESS`].
-async fn watching(
-    dir: &std::path::Path,
-    backend: crate::chain::BackendConfig,
-) -> (WalletManager, String) {
-    let manager = WalletManager::open(dir, key()).unwrap();
-    manager.set_active_network(Network::Signet).await.unwrap();
-    manager.set_backend(Network::Signet, backend).await.unwrap();
-    let parsed = crate::input::parse_input(ADDRESS).unwrap();
-    let wallet = manager
-        .add_wallet("Watched", &parsed, Network::Signet)
-        .await
-        .unwrap();
-    (manager, wallet.id)
 }
 
 fn staged(claimed: &[LiveTx]) -> Vec<(String, TxStage)> {
@@ -307,12 +292,7 @@ async fn quiet_start(events: &mut LiveEvents) {
             Err(_) => panic!("never subscribed within {WAIT:?}"),
         }
     }
-    while let Ok(Some(event)) = tokio::time::timeout(QUIET, events.next()).await {
-        assert!(
-            matches!(event, LiveEvent::Status(_) | LiveEvent::NewBlock { .. }),
-            "expected a quiet start, got {event:?}"
-        );
-    }
+    quiet_start_after(events).await;
 }
 
 /// A payment that arrived while nothing ran, the app closed or killed,
@@ -534,18 +514,9 @@ fn receive_script(index: u32) -> String {
 /// A payment of `sats` to `script`, at `height` (0 for the mempool),
 /// with the transaction it spends, both on the server.
 fn pay(server: &FakeElectrum, n: u8, script: &str, sats: u64, height: i64) -> String {
-    let parent = transaction(
-        &[nowhere(n, 0)],
-        &[(crate::testkit::script(9).as_str(), sats + 1_000)],
-    );
-    let payment = transaction(
-        &[bdk_wallet::bitcoin::OutPoint::new(parent.compute_txid(), 0)],
-        &[(script, sats)],
-    );
-    server.add_tx(&parent);
-    server.add_tx(&payment);
-    server.set_history(script, &[(payment.compute_txid(), height)]);
-    payment.compute_txid().to_string()
+    let txid = payment(server, n, script, sats);
+    server.set_history(script, &[(txid, height)]);
+    txid.to_string()
 }
 
 /// Someone pays the wallet at a receive address it never showed, one
@@ -557,21 +528,7 @@ fn pay(server: &FakeElectrum, n: u8, script: &str, sats: u64, height: i64) -> St
 async fn a_payment_to_an_address_the_wallet_never_showed_is_announced() {
     let server = FakeElectrum::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let manager = WalletManager::open(dir.path(), key()).unwrap();
-    manager.set_active_network(Network::Signet).await.unwrap();
-    manager
-        .set_backend(Network::Signet, server.backend())
-        .await
-        .unwrap();
-    let wallet = manager
-        .add_wallet(
-            "Cold",
-            &crate::input::parse_input(DESCRIPTOR).unwrap(),
-            Network::Signet,
-        )
-        .await
-        .unwrap()
-        .id;
+    let (manager, wallet) = never_synced(dir.path(), &server).await;
     // Paid at its first address before the import, which finds it.
     pay(&server, 1, &receive_script(0), 10_000, 90);
     let import = manager.sync_wallet(&wallet).await.unwrap();
@@ -635,9 +592,8 @@ async fn a_payment_to_an_address_the_wallet_never_showed_is_announced() {
 
 // --- once a day, whatever the watch hears ------------------------------------------
 
-/// A descriptor wallet of [`DESCRIPTOR`] on `server`, imported with one
-/// confirmed payment at its first address.
-async fn cold_wallet(dir: &std::path::Path, server: &FakeElectrum) -> (WalletManager, String) {
+/// A descriptor wallet of [`DESCRIPTOR`] on `server`, just added.
+async fn never_synced(dir: &std::path::Path, server: &FakeElectrum) -> (WalletManager, String) {
     let manager = WalletManager::open(dir, key()).unwrap();
     manager.set_active_network(Network::Signet).await.unwrap();
     manager
@@ -653,6 +609,13 @@ async fn cold_wallet(dir: &std::path::Path, server: &FakeElectrum) -> (WalletMan
         .await
         .unwrap()
         .id;
+    (manager, wallet)
+}
+
+/// A descriptor wallet of [`DESCRIPTOR`] on `server`, imported with one
+/// confirmed payment at its first address.
+async fn cold_wallet(dir: &std::path::Path, server: &FakeElectrum) -> (WalletManager, String) {
+    let (manager, wallet) = never_synced(dir, server).await;
     pay(server, 1, &receive_script(0), 10_000, 90);
     manager.sync_wallet(&wallet).await.unwrap();
     (manager, wallet)
@@ -674,12 +637,7 @@ async fn age(manager: &WalletManager, wallet: &str) -> u64 {
 
 async fn complete_at(manager: &WalletManager, wallet: &str) -> Option<u64> {
     let state = manager.state.lock().await;
-    state
-        .payload
-        .wallets
-        .iter()
-        .find(|record| record.meta.id == wallet)
-        .and_then(|record| record.meta.complete_at)
+    find_record(&state.payload, wallet).ok()?.meta.complete_at
 }
 
 fn histories_since(server: &FakeElectrum, from: usize) -> usize {
@@ -914,13 +872,7 @@ async fn automatic(
     rotation: &FakeMempool,
     electrum: &[&FakeElectrum],
 ) -> (crate::chain::public::StandIn, WalletManager, String) {
-    let stand_in = crate::chain::public::stand_in(
-        &[format!("http://{}/api", rotation.address)],
-        &electrum
-            .iter()
-            .map(|server| format!("tcp://{}", server.address))
-            .collect::<Vec<_>>(),
-    );
+    let stand_in = crate::testkit::automatic(rotation, electrum);
     let (manager, wallet) = watching(dir, crate::chain::BackendConfig::default()).await;
     manager.sync_wallet(&wallet).await.unwrap();
     (stand_in, manager, wallet)
@@ -1749,11 +1701,9 @@ fn a_descriptor_wallet_tells_replacements_and_vanished_payments() {
     use crate::store::VaultPayload;
     use crate::wallet::views;
 
-    /// BIP-84 test vector account, on testnet paths: public.
-    const EXTERNAL: &str = "wpkh(tpubDDnGNapGEY6AZAdQbfRJgMg9fvz8pUBrLwvyvUqEgcUfgzM6zc2eVK4vY9x9L5FJWdX8WumXuLEDV5zDZnTfbn87vLe9XceCFwTu9so9Kks/0/*)";
     const NOW: u64 = 1_800_000_000;
 
-    let mut engine = bdk_wallet::Wallet::create_single(EXTERNAL)
+    let mut engine = bdk_wallet::Wallet::create_single(DESCRIPTOR)
         .network(bdk_wallet::bitcoin::Network::Signet)
         .create_wallet_no_persist()
         .unwrap();
@@ -2412,16 +2362,13 @@ async fn a_block_the_wallet_cannot_chain_to_is_synced() {
     manager.live_stop().await;
 }
 
-/// A watched address waits for a block the same way: the block that
-/// takes its payment costs the proof of that payment, the coin it holds
-/// confirmed with it. A sync cost a connection and eight requests: the
-/// version, the genesis block, the tip, the history, the coins, the
-/// payment and the coin it spends, and the time of the block.
-#[tokio::test]
-async fn a_watched_address_takes_a_confirmation_the_status_foretold() {
-    let server = FakeElectrum::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let (manager, wallet) = watching(dir.path(), server.backend()).await;
+/// A watch on [`ADDRESS`], once it announced the payment that waits for a
+/// block on `server`, whose txid comes last.
+async fn address_waiting(
+    server: &FakeElectrum,
+    dir: &std::path::Path,
+) -> (WalletManager, String, LiveEvents, bdk_wallet::bitcoin::Txid) {
+    let (manager, wallet) = watching(dir, server.backend()).await;
     manager.sync_wallet(&wallet).await.unwrap();
     let mut events = manager.live_start_with(Some(timings())).await.unwrap();
     quiet_start(&mut events).await;
@@ -2435,6 +2382,19 @@ async fn a_watched_address_takes_a_confirmation_the_status_foretold() {
     assert_eq!(staged(&[arrival]), [(paid.to_string(), TxStage::Mempool)]);
     next_sync(&mut events, &wallet).await;
     tokio::time::sleep(QUIET).await;
+    (manager, wallet, events, paid)
+}
+
+/// A watched address waits for a block the same way: the block that
+/// takes its payment costs the proof of that payment, the coin it holds
+/// confirmed with it. A sync cost a connection and eight requests: the
+/// version, the genesis block, the tip, the history, the coins, the
+/// payment and the coin it spends, and the time of the block.
+#[tokio::test]
+async fn a_watched_address_takes_a_confirmation_the_status_foretold() {
+    let server = FakeElectrum::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, wallet, mut events, paid) = address_waiting(&server, dir.path()).await;
 
     let mark = server_mark(&server);
     server.set_history(ADDRESS_SCRIPT, &[(paid, 101)]);
@@ -2640,19 +2600,7 @@ async fn too_many_waiting_to_reorder_are_asked_again_then_read() {
 async fn a_watched_address_sets_aside_a_history_its_status_disowns() {
     let server = FakeElectrum::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let (manager, wallet) = watching(dir.path(), server.backend()).await;
-    manager.sync_wallet(&wallet).await.unwrap();
-    let mut events = manager.live_start_with(Some(timings())).await.unwrap();
-    quiet_start(&mut events).await;
-    let payment = transaction(&[nowhere(4, 0)], &[(ADDRESS_SCRIPT, 12_000)]);
-    let paid = payment.compute_txid();
-    server.add_tx(&payment);
-    server.set_history(ADDRESS_SCRIPT, &[(paid, 0)]);
-    server.set_unspent(ADDRESS_SCRIPT, &[(paid, 0, 0, 12_000)]);
-    server.set_status(ADDRESS_SCRIPT, &crate::testkit::status_of(&[(paid, 0)]));
-    assert_eq!(next_announcement(&mut events).await.stage, TxStage::Mempool);
-    next_sync(&mut events, &wallet).await;
-    tokio::time::sleep(QUIET).await;
+    let (manager, wallet, _events, paid) = address_waiting(&server, dir.path()).await;
 
     server.set_history(ADDRESS_SCRIPT, &[]);
     server.set_unspent(ADDRESS_SCRIPT, &[]);

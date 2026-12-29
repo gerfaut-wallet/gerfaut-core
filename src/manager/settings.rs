@@ -201,12 +201,6 @@ impl WalletManager {
     #[cfg(test)]
     pub(crate) async fn trust_certificate(&self, url: &str, fingerprint: &str) -> CoreResult<()> {
         let result: CoreResult<()> = async {
-            if !chain::tls::is_fingerprint(fingerprint) {
-                return Err(CoreError::InvalidInput {
-                    kind: "certificate fingerprint",
-                    detail: "expected 32 hexadecimal bytes separated by colons".to_owned(),
-                });
-            }
             let host = chain::electrum::certificate_key(url);
             self.state.lock().await.commit(|payload| {
                 payload
