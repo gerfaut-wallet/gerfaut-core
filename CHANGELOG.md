@@ -75,6 +75,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Live watch on a mempool instance no longer drops a working connection when a round of lookups outlasts the time a ping may take. The time of the round, when nothing is read of the connection, is not held against the server.
 - A transaction handed to a server that gave no verdict is still reported as `broadcast_unanswered` when sending it again fails, until a server takes it or the application stops.
 - A sync of a descriptor wallet reads every spend made one after the other on another device since the last one, each from the change of the one before. A sync with nothing new asks the server for no more than before.
+- On a watched address over Esplora, a spend whose coins the server lists without their value is read as what it sends. The missing coins are read off the transactions that paid them, and a server that does not have those either is refused.
 
 ### Security
 

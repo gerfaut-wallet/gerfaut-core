@@ -1094,8 +1094,9 @@ async fn history_round(
         }
         Ok::<_, Fault>((confirmed, last_seen, all_held))
     };
-    let (mut confirmed_so_far, mut last, mut all_held) =
-        read(client.address_txs(address, from).await?, &mut txs)?;
+    let mut page = client.address_txs(address, from).await?;
+    name_coins(client, our_script, network, held, &mut page).await?;
+    let (mut confirmed_so_far, mut last, mut all_held) = read(page, &mut txs)?;
     // The transactions the server sent this round, ahead of those filled
     // from what the wallet holds.
     let mut sent = txs.len();
@@ -1130,11 +1131,12 @@ async fn history_round(
             cursor = Some(last_seen.to_string());
             break;
         }
-        let page = client.address_txs(address, Some(last_seen)).await?;
+        let mut page = client.address_txs(address, Some(last_seen)).await?;
         pages += 1;
         if page.is_empty() {
             break;
         }
+        name_coins(client, our_script, network, held, &mut page).await?;
         (confirmed_so_far, last, all_held) = read(page, &mut txs)?;
         sent = txs.len();
     }
@@ -1163,6 +1165,83 @@ async fn history_round(
         }
     }
     Ok(HistoryRound { txs, cursor })
+}
+
+/// Gives each input of a page the coin it spends where the server left it
+/// out, as some do past the first inputs of a transaction: from the
+/// transaction when the wallet holds it, else off the one that paid the
+/// coin (`/tx/:txid/raw`). A server that does not have that one, or whose
+/// does not pay the coin, is refused: a spend from the address would read
+/// as a payment received of its change. Only a coinbase spends no coin,
+/// whatever the server says is one.
+async fn name_coins(
+    client: &Client,
+    our_script: &bdk_wallet::bitcoin::ScriptBuf,
+    network: Network,
+    held: &[AddressTx],
+    page: &mut [PageTx],
+) -> Result<(), Fault> {
+    use std::collections::{BTreeSet, HashMap};
+    let unnamed =
+        |vin: &page::PageVin| vin.prevout.is_none() && !OutPoint::new(vin.txid, vin.vout).is_null();
+    for tx in page.iter_mut().filter(|tx| tx.vin.iter().any(unnamed)) {
+        let txid = tx.txid.to_string();
+        let Some(held) = held.iter().find(|held| held.txid == txid) else {
+            continue;
+        };
+        for (vin, known) in tx.vin.iter_mut().zip(&held.inputs) {
+            let same =
+                known.prev_txid == Some(vin.txid.to_string()) && known.prev_vout == Some(vin.vout);
+            let script = match (known.is_mine, &known.address) {
+                (true, _) => Some(our_script.clone()),
+                (false, Some(address)) => parse_address(address, network)
+                    .ok()
+                    .map(|address| address.script_pubkey()),
+                (false, None) => None,
+            };
+            if unnamed(vin)
+                && same
+                && let (Some(value), Some(scriptpubkey)) = (known.value_sats, script)
+            {
+                vin.prevout = Some(page::PageOut {
+                    value,
+                    scriptpubkey,
+                });
+            }
+        }
+    }
+    let paying: BTreeSet<Txid> = page
+        .iter()
+        .flat_map(|tx| &tx.vin)
+        .filter(|vin| unnamed(vin))
+        .map(|vin| vin.txid)
+        .collect();
+    let paying: Vec<Txid> = paying.into_iter().collect();
+    for batch in paying.chunks(PARALLEL_REQUESTS) {
+        let txs =
+            futures_util::future::try_join_all(batch.iter().map(|txid| client.tx(txid))).await?;
+        let mut paid: HashMap<Txid, Transaction> = HashMap::new();
+        for (txid, tx) in batch.iter().zip(txs) {
+            let tx = tx
+                .filter(|tx| tx.compute_txid() == *txid)
+                .ok_or_else(Fault::coin_not_paid)?;
+            client.keep(tx.total_size())?;
+            paid.insert(*txid, tx);
+        }
+        for vin in page.iter_mut().flat_map(|tx| &mut tx.vin) {
+            if let (true, Some(tx)) = (unnamed(vin), paid.get(&vin.txid)) {
+                let out = tx
+                    .output
+                    .get(vin.vout as usize)
+                    .ok_or_else(Fault::coin_not_paid)?;
+                vin.prevout = Some(page::PageOut {
+                    value: out.value.to_sat(),
+                    scriptpubkey: out.script_pubkey.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a server that says a coin a transaction it sent this round
@@ -1386,7 +1465,7 @@ fn to_address_tx(
     // Electrum: none for a coinbase, nor for an input without its coin.
     // The server's own figure for it would be one more claim, which
     // nothing checks against the coins.
-    let is_coinbase = tx.vin.first().is_some_and(|vin| vin.is_coinbase);
+    let is_coinbase = whole.is_coinbase();
     let paid_in = tx.vin.iter().try_fold(0u64, |sum, vin| {
         sum.checked_add(vin.prevout.as_ref()?.value)
     });
@@ -2188,6 +2267,59 @@ mod error_tests {
         let mut held = whole.txs.clone();
         held.swap(24, 25);
         assert_eq!(fetch(&held).await, (whole, 1));
+    }
+
+    /// A coin the server lists without its script or its value is read off
+    /// the transaction that paid it: a spend from the address is one,
+    /// whoever's the other coins are. Once held, nothing is asked again. A
+    /// server that does not have that transaction either is refused.
+    #[tokio::test]
+    async fn a_coin_listed_without_its_value_is_read_where_it_was_paid() {
+        use crate::testkit::{
+            ADDRESS, ADDRESS_SCRIPT, FakeMempool, esplora_listed, nowhere, script, transaction,
+        };
+        let server = FakeMempool::start(false, 0).await;
+        let paid = transaction(&[nowhere(1, 0)], &[(ADDRESS_SCRIPT, 60_000)]);
+        let theirs = transaction(&[nowhere(2, 0)], &[(&script(8), 5_000)]);
+        let coins = [&paid, &theirs].map(|tx| OutPoint::new(tx.compute_txid(), 0));
+        let spend = transaction(&coins, &[(&script(9), 20_000), (ADDRESS_SCRIPT, 44_000)]);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.address_txs = vec![
+                esplora_listed(&spend, Some(499), |_| None),
+                esplora_listed(&paid, Some(498), |_| Some((script(7), 61_000))),
+            ];
+            state.raw.insert(
+                theirs.compute_txid().to_string(),
+                bdk_wallet::bitcoin::consensus::encode::serialize(&theirs),
+            );
+        }
+        let base = format!("http://{}/api", server.address);
+        let fetch = async |held: &[AddressTx]| {
+            let client = client_for_run(&base, None).unwrap();
+            fetch_address_state(&client, ADDRESS, Network::Signet, held).await
+        };
+        let raws = || {
+            let state = server.state.lock().unwrap();
+            let raw = state.paths.iter().filter(|path| path.ends_with("/raw"));
+            raw.count()
+        };
+
+        let state = fetch(&[]).await.unwrap();
+        let read = &state.txs[0];
+        assert_eq!((read.net_sats, read.fee_sats), (-16_000, Some(1_000)));
+        let mine: Vec<bool> = read.inputs.iter().map(|input| input.is_mine).collect();
+        assert_eq!(mine, [true, false]);
+        let asked = raws();
+        assert_eq!(fetch(&state.txs).await.unwrap(), state);
+        assert_eq!(raws(), asked);
+
+        server.state.lock().unwrap().raw.clear();
+        let refused = fetch(&[]).await.unwrap_err();
+        assert!(
+            refused.contains(crate::chain::proof::COIN_NOT_PAID),
+            "{refused}"
+        );
     }
 
     /// A server that redirects is not followed: an Esplora instance

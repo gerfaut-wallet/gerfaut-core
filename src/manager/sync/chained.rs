@@ -5,13 +5,15 @@
 
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{OutPoint, Transaction, Txid};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::input::parse_input;
 use crate::manager::WalletManager;
 use crate::manager::tests::support::{MULTIPATH, manager};
 use crate::network::Network;
-use crate::testkit::{FakeElectrum, FakeMempool, new_wallet, nowhere, script, transaction};
+use crate::testkit::{
+    FakeElectrum, FakeMempool, esplora_listed, new_wallet, nowhere, script, transaction,
+};
 use crate::wallet::snapshot::SyncReport;
 
 /// The tip of both servers.
@@ -133,39 +135,8 @@ impl Servers {
 
     /// A transaction as Esplora lists it.
     fn listed(&self, tx: &Transaction, height: Option<u32>) -> Value {
-        let vin: Vec<Value> = tx
-            .input
-            .iter()
-            .map(|input| {
-                let coin = input.previous_output;
-                let (script, value) = self.coin(&coin).unwrap_or_else(|| (script(8), 0));
-                json!({
-                    "txid": coin.txid.to_string(), "vout": coin.vout, "scriptsig": "",
-                    "sequence": input.sequence.0, "is_coinbase": false,
-                    "prevout": { "scriptpubkey": script, "value": value },
-                })
-            })
-            .collect();
-        let vout: Vec<Value> = tx
-            .output
-            .iter()
-            .map(|out| {
-                json!({
-                    "scriptpubkey": out.script_pubkey.to_hex_string(),
-                    "value": out.value.to_sat(),
-                })
-            })
-            .collect();
-        json!({
-            "txid": tx.compute_txid().to_string(), "version": 2, "locktime": 0,
-            "vin": vin, "vout": vout,
-            "status": match height {
-                Some(height) => json!({
-                    "confirmed": true, "block_height": height,
-                    "block_hash": "33".repeat(32), "block_time": 1_700_000_000 + height,
-                }),
-                None => json!({ "confirmed": false }),
-            },
+        esplora_listed(tx, height, |coin| {
+            Some(self.coin(coin).unwrap_or_else(|| (script(8), 0)))
         })
     }
 
