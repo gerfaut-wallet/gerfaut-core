@@ -390,7 +390,7 @@ mod tests {
 
     use super::*;
 
-    /// The last block the checkpoints name, 963,647 on mainnet.
+    /// Block 963,647 of mainnet, one the checkpoints name.
     const CHECKPOINT: &str = "00000020a9936e1d318143a031b88854ea08e9ba3bd8659ca7b101000000000000000000c971243030a38ed9ad149393c4c4947a82a9622101e9a31a15710f32aeee0184f5388a6a3d35021788eedf2e";
 
     /// A watched address takes the heights of the watch's headers only

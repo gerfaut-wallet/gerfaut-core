@@ -23,7 +23,8 @@ const MARKS_SHA256: &str = "689475fba059c9b13b174561ddb28e5ffd87740847ea8459fb3f
 /// Real mainnet headers, each the last block of its period and named by
 /// the checkpoints: the first rise of the target's difficulty (period
 /// 16), the steepest rise consensus allows (34, four times), the fall
-/// after mining left China in 2021 (342), and the last checkpoint.
+/// after mining left China in 2021 (342), a block one of whose
+/// transactions is below (477), and, last, the last checkpoint.
 const REAL: [(u32, &str, &str); 4] = [
     (
         34_271,
@@ -47,9 +48,9 @@ const REAL: [(u32, &str, &str); 4] = [
     ),
 ];
 
-/// The seven mainnet headers under the last checkpoint, 963,640 first:
+/// The seven mainnet headers under block 963,647, 963,640 first:
 /// with it, the latest blocks a server of the tests sends as its own.
-pub(super) const BELOW_LAST: [&str; 7] = [
+pub(super) const BELOW_REAL: [&str; 7] = [
     "00e00020866fd623c90f9018dc2710d63edf2a548ab38118d38d01000000000000000000fe861005372174309153521a1817cf76aee6b08fe18c64ca10df7b68f48dd9f8ee2c8a6a3d350217e1417261",
     "0000003872af443cf53f1bb02fb2317c788ce926285d60b16394000000000000000000007d56618d3751912963317855dd101f1aad9b54b7bd2625fffba7d41ddb4cd183482c8a6a3d3502177a87eea3",
     "0080652089bb91fdfc445076635eec0aa545a4377b31641bc31f01000000000000000000b1d6f928ff5b4271d19ace898fc7cab57020b76c5ce5198697f62117630b95962d2e8a6a3d350217c2fc9746",
@@ -58,6 +59,11 @@ pub(super) const BELOW_LAST: [&str; 7] = [
     "0080102957bd0dd9507166fa8128130c385eeadfbd188b3d7fed0000000000000000000089cccdf89dcf26e90b40f2e709fabd07a9431b4748334bf25b1984cb1f456263392f8a6a3d3502175100c1fb",
     "00a02422abdb5a9593e65036a30a25af955753863f6cf3cd472a020000000000000000007597579d980730d6ff23957dfdbcfc22e3ad479ecac0c85160f1c72db5a09b03db318a6a3d350217cd6dc64a",
 ];
+
+/// The seven mainnet headers under the last checkpoint, lowest first:
+/// with it, the latest blocks of a server at the chain's tip. They go
+/// with the last of [`REAL`], written again with the table.
+const BELOW_LAST: [&str; 7] = BELOW_REAL;
 
 /// A transaction of block 963,647, the sixth, and its branch as servers
 /// send it.
@@ -127,9 +133,16 @@ pub(super) fn header(hex: &str) -> Header {
     deserialize_hex(hex).unwrap()
 }
 
-/// The last checkpoint's header.
-pub(super) fn last_checkpoint() -> Header {
+/// The header of block 963,647, which holds [`REAL_TX`]: the end of a
+/// period, so a checkpoint, and the last one or not.
+pub(super) fn real_block() -> Header {
     header(REAL[3].2)
+}
+
+/// The last checkpoint's height and header.
+pub(super) fn last_checkpoint() -> (u32, Header) {
+    let (height, _, hex) = REAL[REAL.len() - 1];
+    (height, header(hex))
 }
 
 /// A branch as a server sends it: its hashes as hex, a txid's way.
@@ -179,7 +192,8 @@ fn the_target_table() {
     }
     let (height, hash) = targets::LAST_CHECKPOINT;
     assert_eq!(height + 1, (table.len() as u32 - 1) * RETARGET_PERIOD);
-    assert_eq!(hash, REAL[3].1);
+    let last = REAL[REAL.len() - 1];
+    assert_eq!((height, hash), (last.0, last.1));
     let ends = targets::MAINNET_ENDS;
     assert_eq!(ends.len(), table.len() - 1);
     assert_eq!(ends.last(), Some(&hash));
@@ -453,13 +467,13 @@ fn a_header_easier_than_its_period_has_no_work() {
     assert!(!has_proof_of_work(Network::Mainnet, 963_647, &old));
     assert!(!has_proof_of_work(Network::Mainnet, 980_000, &old));
     let unmined = Header {
-        nonce: last_checkpoint().nonce.wrapping_add(1),
-        ..last_checkpoint()
+        nonce: real_block().nonce.wrapping_add(1),
+        ..real_block()
     };
     assert!(!has_proof_of_work(Network::Mainnet, 963_647, &unmined));
     let easiest = Header {
         bits: CompactTarget::from_consensus(0x207f_ffff),
-        ..last_checkpoint()
+        ..real_block()
     };
     assert!(!has_proof_of_work(Network::Mainnet, 963_647, &easiest));
     // Testnet4 and signet keep the check they had.
@@ -476,7 +490,7 @@ fn a_header_easier_than_its_period_has_no_work() {
 /// may still ease as consensus lets it.
 #[test]
 fn a_header_carries_the_bits_of_its_period() {
-    let recent = last_checkpoint();
+    let recent = real_block();
     assert_eq!(recent.bits.to_consensus(), targets::MAINNET_BITS[477]);
     assert!(has_proof_of_work(Network::Mainnet, 963_647, &recent));
     for height in [34_271, 702_861, 963_647 - RETARGET_PERIOD, 963_648, 965_663] {
@@ -486,6 +500,10 @@ fn a_header_carries_the_bits_of_its_period() {
         );
     }
     let last = (targets::MAINNET_BITS.len() as u32) * RETARGET_PERIOD;
+    let held = targets::MAINNET_BITS.last().copied();
+    assert_eq!(period_bits(Network::Mainnet, last - RETARGET_PERIOD), held);
+    assert_eq!(period_bits(Network::Mainnet, last - 1), held);
+    assert_eq!(period_bits(Network::Mainnet, last), None);
     assert!(has_proof_of_work(Network::Mainnet, last, &recent));
     assert!(has_proof_of_work(Network::Mainnet, 2_963_647, &recent));
     // Signet and testnet4 keep the check they had.
@@ -518,7 +536,7 @@ fn past_the_table_the_target_grows_four_times_easier_twice() {
     assert!(has_proof_of_work(
         Network::Mainnet,
         first_past + 5_000,
-        &last_checkpoint()
+        &real_block()
     ));
     let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
     let old = header(REAL[0].2);
@@ -541,7 +559,7 @@ fn a_real_branch_proves_its_transaction() {
     let txid: Txid = REAL_TXID.parse().unwrap();
     let tx: Transaction = deserialize_hex(REAL_TX).unwrap();
     assert_eq!(tx.compute_txid(), txid);
-    let block = last_checkpoint();
+    let block = real_block();
     let proven = branch(963_647, REAL_POS, &REAL_BRANCH);
     assert!(proves_confirmation(
         Network::Mainnet,
@@ -608,7 +626,7 @@ fn a_real_branch_proves_its_transaction() {
 fn a_branch_into_another_block_is_read_again() {
     let txid: Txid = REAL_TXID.parse().unwrap();
     let proven = branch(963_647, REAL_POS, &REAL_BRANCH);
-    let real = last_checkpoint();
+    let real = real_block();
     // The block first read: the real one, another root in it.
     let stale = Header {
         merkle_root: TxMerkleNode::from_byte_array([9; 32]),
@@ -654,11 +672,11 @@ fn a_branch_into_another_block_is_read_again() {
 /// nothing to chain to.
 #[test]
 fn headers_chain_to_their_mark() {
-    // The real headers under the last checkpoint chain to it.
-    let real: Vec<Header> = BELOW_LAST
+    // The real headers under block 963,647 chain to it, a mark.
+    let real: Vec<Header> = BELOW_REAL
         .iter()
         .map(|hex| header(hex))
-        .chain([last_checkpoint()])
+        .chain([real_block()])
         .collect();
     let hashes = chain_to_mark(Network::Mainnet, 963_640, &real).unwrap();
     assert_eq!(hashes.len(), 8);
@@ -697,7 +715,12 @@ fn headers_chain_to_their_mark() {
     assert!(reads.contradicts(963_645, &real[4]));
     // A block past the marks needs no run.
     assert_eq!(
-        chained(Network::Mainnet, 963_648, at(963_640), &HashMap::new()),
+        chained(
+            Network::Mainnet,
+            last_checkpoint().0 + 1,
+            at(963_640),
+            &HashMap::new()
+        ),
         Proof::Holds
     );
 }
@@ -937,7 +960,7 @@ fn a_coinbase_proves_the_height_of_its_block() {
         let root = TxMerkleNode::from_byte_array(tx.compute_txid().to_byte_array());
         let header = Header {
             merkle_root: root,
-            ..last_checkpoint()
+            ..real_block()
         };
         height::coinbase_proof(height, &header, tx, tx.compute_txid(), 0, &[])
     };
@@ -1131,17 +1154,17 @@ mod servers {
         server
     }
 
-    /// A mainnet server whose latest blocks are the last checkpoint and
-    /// the seven below it, real.
+    /// A mainnet server whose latest blocks are block 963,647 and the
+    /// seven below it, real.
     async fn mainnet() -> FakeElectrum {
         let server = FakeElectrum::start().await;
         let mut state = server.state.lock().unwrap();
         state.genesis = Some(Network::Mainnet.to_bitcoin());
         state.height = 963_647;
-        for (at, hex) in (963_640..).zip(BELOW_LAST) {
+        for (at, hex) in (963_640..).zip(BELOW_REAL) {
             state.served.insert(at, header(hex));
         }
-        state.served.insert(963_647, last_checkpoint());
+        state.served.insert(963_647, real_block());
         drop(state);
         server
     }
@@ -1429,7 +1452,7 @@ mod servers {
         assert!(refused.is_false_proof(), "{refused}");
     }
 
-    /// On mainnet, a real transaction of the last checkpoint's block is
+    /// On mainnet, a real transaction of block 963,647 is
     /// proven by its real branch; a payment in a header that commits to
     /// it and that no one mined refuses the server, where it used to
     /// confirm.
@@ -1451,7 +1474,7 @@ mod servers {
         let synced = electrum_sync(&server, Network::Mainnet).await.unwrap();
         assert_eq!(
             anchored(&synced),
-            [(real.compute_txid(), 963_647, last_checkpoint().block_hash())]
+            [(real.compute_txid(), 963_647, real_block().block_hash())]
         );
 
         for height in [900_000, 963_647] {
@@ -1462,7 +1485,7 @@ mod servers {
                 // The real tip's header, made to commit to the payment.
                 let forged = Header {
                     merkle_root: root,
-                    ..last_checkpoint()
+                    ..real_block()
                 };
                 server.state.lock().unwrap().served.insert(height, forged);
                 forged
@@ -1498,10 +1521,10 @@ mod servers {
             let mut state = server.state.lock().unwrap();
             state.genesis = Some(Network::Mainnet.to_bitcoin());
             state.height = top + SHIFT;
-            for (at, hex) in (963_640 + SHIFT..).zip(BELOW_LAST) {
+            for (at, hex) in (963_640 + SHIFT..).zip(BELOW_REAL) {
                 state.served.insert(at, header(hex));
             }
-            state.served.insert(963_647 + SHIFT, last_checkpoint());
+            state.served.insert(963_647 + SHIFT, real_block());
             let real_branch: Vec<String> =
                 REAL_BRANCH.iter().map(|hash| hash.to_string()).collect();
             state
@@ -1544,10 +1567,10 @@ mod servers {
     fn fooled() -> (CheckPoint, Held) {
         let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
         let real: Transaction = deserialize_hex(REAL_TX).unwrap();
-        let blocks: Vec<Header> = BELOW_LAST
+        let blocks: Vec<Header> = BELOW_REAL
             .iter()
             .map(|hex| header(hex))
-            .chain([last_checkpoint()])
+            .chain([real_block()])
             .collect();
         let tip = CheckPoint::new(BlockId {
             height: 0,
@@ -1569,9 +1592,9 @@ mod servers {
             bdk_wallet::chain::ConfirmationBlockTime {
                 block_id: BlockId {
                     height: 963_647 + SHIFT,
-                    hash: last_checkpoint().block_hash(),
+                    hash: real_block().block_hash(),
                 },
-                confirmation_time: u64::from(last_checkpoint().time),
+                confirmation_time: u64::from(real_block().time),
             },
         );
         held.txs.insert(txid, std::sync::Arc::new(real));
@@ -1582,7 +1605,8 @@ mod servers {
     /// blocks too high, is repaired by the first honest server whose tip
     /// is fresh, an hour old by the device's clock, over Electrum and
     /// Esplora: the blocks above its tip go, the confirmation with them,
-    /// and the server proves it again where it is. A server whose tip is
+    /// and the server proves it again where it is. The honest server is
+    /// at the last checkpoint, a recent block. A server whose tip is
     /// two days old lags: it is refused, not as a liar, and nothing is
     /// taken from the vault. Every honest server was refused before, as
     /// one behind a confirmation, and the vault could only be imported
@@ -1592,21 +1616,30 @@ mod servers {
         let real: Transaction = deserialize_hex(REAL_TX).unwrap();
         let parent: Transaction = deserialize_hex(REAL_PARENT).unwrap();
         let txid = real.compute_txid();
-        let mined = u64::from(last_checkpoint().time);
-        let repaired = [(txid, 963_647, last_checkpoint().block_hash())];
+        let (top, newest) = last_checkpoint();
+        let mined = u64::from(newest.time);
+        let repaired = [(txid, 963_647, real_block().block_hash())];
         for (age, fresh) in [(3_600, true), (2 * 24 * 3_600, false)] {
             let (tip, held) = fooled();
             let electrum = mainnet().await;
             electrum.add_tx(&real);
             electrum.add_tx(&parent);
             electrum.set_history(&ours(), &[(txid, 963_647)]);
-            electrum.state.lock().unwrap().branches.insert(
-                txid,
-                (
-                    REAL_BRANCH.iter().map(|hash| hash.to_string()).collect(),
-                    REAL_POS,
-                ),
-            );
+            {
+                let mut state = electrum.state.lock().unwrap();
+                state.height = top;
+                for (at, hex) in (top - 7..).zip(BELOW_LAST) {
+                    state.served.insert(at, header(hex));
+                }
+                state.served.insert(top, newest);
+                state.branches.insert(
+                    txid,
+                    (
+                        REAL_BRANCH.iter().map(|hash| hash.to_string()).collect(),
+                        REAL_POS,
+                    ),
+                );
+            }
             let fooled_plan = Plan {
                 tip,
                 held,
@@ -1616,9 +1649,9 @@ mod servers {
             let synced = sync_plan(&electrum, fooled_plan).await;
             if fresh {
                 let synced = synced.unwrap();
-                assert_eq!(synced.drop_above, Some(963_647));
+                assert_eq!(synced.drop_above, Some(top));
                 assert_eq!(anchored(&synced), repaired);
-                assert_eq!(synced.update.chain.unwrap().height(), 963_647);
+                assert_eq!(synced.update.chain.unwrap().height(), top);
             } else {
                 let refused = refusal(synced);
                 assert!(
@@ -1631,6 +1664,11 @@ mod servers {
             let esplora = mainnet_mempool(10).await;
             {
                 let mut state = esplora.state.lock().unwrap();
+                state.tip = top;
+                for (at, hex) in (top - 7..).zip(BELOW_LAST) {
+                    state.served.insert(at, header(hex));
+                }
+                state.served.insert(top, newest);
                 state.scripts.insert(
                     FakeMempool::rest_key(&ours()),
                     vec![listed_whole(&real, 963_647)],
@@ -1652,7 +1690,7 @@ mod servers {
             let synced = esplora_sync(&esplora, fooled_plan).await;
             if fresh {
                 let synced = synced.unwrap();
-                assert_eq!(synced.drop_above, Some(963_647));
+                assert_eq!(synced.drop_above, Some(top));
                 assert_eq!(anchored(&synced), repaired);
             } else {
                 let refused = refusal(synced);
@@ -2325,7 +2363,7 @@ mod servers {
         assert!(failed.message.contains(FALSE_PROOF), "{}", failed.message);
     }
 
-    /// On mainnet, a real confirmation of the last checkpoint's block is
+    /// On mainnet, a real confirmation of block 963,647 is
     /// taken, and one in a header no one mined refuses the server.
     #[tokio::test]
     async fn an_address_header_without_work_refuses_the_server() {
@@ -2346,10 +2384,7 @@ mod servers {
             .await
             .unwrap();
         assert_eq!(state.txs[0].height, Some(963_647));
-        assert_eq!(
-            state.txs[0].timestamp,
-            Some(u64::from(last_checkpoint().time))
-        );
+        assert_eq!(state.txs[0].timestamp, Some(u64::from(real_block().time)));
 
         let server = mainnet().await;
         let payment = pay_address(&server, 900_000);
@@ -2646,8 +2681,8 @@ mod servers {
         assert!(refused.contains(crate::chain::IMPOSSIBLE_TIP), "{refused}");
     }
 
-    /// A mainnet instance whose latest blocks are the last checkpoint and
-    /// the seven below it, real, listing `listed` blocks a request, and
+    /// A mainnet instance whose latest blocks are block 963,647 and the
+    /// seven below it, real, listing `listed` blocks a request, and
     /// no more than those eight as its latest.
     async fn mainnet_mempool(listed: u32) -> FakeMempool {
         let server = mempool(Network::Mainnet).await;
@@ -2656,10 +2691,10 @@ mod servers {
             state.tip = 963_647;
             state.latest_listed = Some(listed.min(8));
             state.blocks_listed = Some(listed);
-            for (at, hex) in (963_640..).zip(BELOW_LAST) {
+            for (at, hex) in (963_640..).zip(BELOW_REAL) {
                 state.served.insert(at, header(hex));
             }
-            state.served.insert(963_647, last_checkpoint());
+            state.served.insert(963_647, real_block());
         }
         server
     }
@@ -2923,7 +2958,7 @@ mod servers {
         assert!(refusal(refused).contains("do not chain"));
 
         let server = mainnet_mempool(10).await;
-        let mut forged = last_checkpoint();
+        let mut forged = real_block();
         forged.nonce ^= 1;
         server.state.lock().unwrap().served.insert(963_647, forged);
         let refused = esplora_address(&server, Network::Mainnet)
@@ -2965,10 +3000,10 @@ mod servers {
             let mut state = server.state.lock().unwrap();
             state.tip = 963_647 + SHIFT;
             state.latest_listed = Some(8);
-            for (at, hex) in (963_640 + SHIFT..).zip(BELOW_LAST) {
+            for (at, hex) in (963_640 + SHIFT..).zip(BELOW_REAL) {
                 state.served.insert(at, header(hex));
             }
-            state.served.insert(963_647 + SHIFT, last_checkpoint());
+            state.served.insert(963_647 + SHIFT, real_block());
         }
         server
     }

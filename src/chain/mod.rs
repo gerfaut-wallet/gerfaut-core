@@ -2842,7 +2842,7 @@ mod tests {
             let now = u64::try_from(i64::from(mined) + age).unwrap();
             follows_far_below(network, highest, tip, mined, now)
         };
-        let head = 963_000;
+        let head = 976_000;
         assert!(follows(Network::Mainnet, 1_000_000, head, 0));
         assert!(follows(Network::Mainnet, 1_000_000, head, 6 * 3_600));
         assert!(!follows(Network::Mainnet, 1_000_000, head, 6 * 3_600 + 1));
