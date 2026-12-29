@@ -139,6 +139,20 @@ impl BackendConfig {
         Some(server_words(id.strip_prefix("electrum:").unwrap_or(id)))
     }
 
+    /// Whether this configuration reaches the public servers of
+    /// `network` in turn, rather than one server alone: none is chosen,
+    /// or the one chosen is no longer offered
+    /// ([`Self::retired_server`]). [`Self::label`] then names only the
+    /// first that is tried.
+    pub fn is_automatic(&self, network: Network) -> bool {
+        match self {
+            BackendConfig::Public { server, .. } => server
+                .as_deref()
+                .is_none_or(|id| public::find(network, id).is_none()),
+            BackendConfig::CustomEsplora { .. } | BackendConfig::CustomElectrum { .. } => false,
+        }
+    }
+
     /// Whether the user said this server is their own node. Nothing
     /// checks it: the app cannot tell a node at home from a public
     /// server typed in by hand. What it changes is how much the live

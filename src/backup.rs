@@ -206,6 +206,15 @@ pub struct BackupBackendPreview {
     /// would no longer with this server in place.
     #[serde(default)]
     pub leaves_tor: bool,
+    /// Whether this is no single server but the public ones of the
+    /// network, tried in turn ([`BackendConfig::is_automatic`]): then
+    /// `backend` names only the first of them.
+    #[serde(default)]
+    pub automatic: bool,
+    /// Whether those public servers would be reached through Tor, at the
+    /// onion addresses their operators publish.
+    #[serde(default)]
+    pub tor: bool,
 }
 
 /// One wallet of a backup, as the restore screen lists it.
