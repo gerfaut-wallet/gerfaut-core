@@ -16,6 +16,7 @@ use crate::testkit::{
     ADDRESS, ADDRESS_SCRIPT, FakeElectrum, FakeMempool, esplora_listed, nowhere, script,
     transaction,
 };
+use crate::wallet::AddressTx;
 use crate::wallet::snapshot::{SyncReport, WalletSnapshot};
 
 /// A transaction and the height of its block.
@@ -151,6 +152,18 @@ impl Wallet {
 
     async fn shown(&self) -> WalletSnapshot {
         self.manager.wallet_snapshot(&self.id).await.unwrap()
+    }
+
+    /// The list as a round that stopped at the `at`th leaves it, then
+    /// changed by `edit`.
+    async fn stops_after(&self, at: usize, edit: impl FnOnce(&mut Vec<AddressTx>)) {
+        let mut state = self.manager.state.lock().await;
+        let record = crate::manager::find_record_mut(&mut state.payload, &self.id).unwrap();
+        let watch = record.address_state.as_mut().unwrap();
+        watch.txs.truncate(at);
+        watch.history_cursor = Some(watch.txs[at - 1].txid.clone());
+        watch.truncated = true;
+        edit(&mut watch.txs);
     }
 }
 
@@ -302,4 +315,64 @@ async fn a_history_cut_short_is_never_said_whole() {
     assert_eq!(listed().await, (60, false));
     wallet.sync().await.unwrap();
     assert_eq!(listed().await, (60, false));
+}
+
+/// Payments confirmed since the last sync are no gap in the older history:
+/// "load older" keeps all it reads and says the list is whole, and the
+/// next sync adds them.
+#[tokio::test]
+async fn older_history_loads_whole_under_newer_payments() {
+    let servers = Servers::start().await;
+    let mut paid: Vec<Mined> = (0..60)
+        .map(|n| (payment(n, 1_000), Some(400 + n / 2)))
+        .collect();
+    servers.show(500, &paid);
+    let wallets = servers.wallets().await;
+    paid.extend((100..102).map(|n| (payment(n, 1_000), Some(501))));
+    servers.show(501, &paid);
+    for wallet in &wallets {
+        // The newest of the list, in the block of the next one, was not
+        // proven.
+        wallet.stops_after(40, |txs| txs[0].height = None).await;
+        let listed = async || {
+            let shown = wallet.shown().await;
+            (shown.txs.len(), shown.truncated)
+        };
+        let added = wallet.manager.load_more_history(&wallet.id).await;
+        assert_eq!(added.unwrap(), 20, "{}", wallet.protocol);
+        assert_eq!(listed().await, (60, false), "{}", wallet.protocol);
+        wallet.sync().await.unwrap();
+        assert_eq!(listed().await, (62, false), "{}", wallet.protocol);
+    }
+}
+
+/// A payment missing from the middle of the list is still to read, however
+/// many wait for a block or are newer than the list.
+#[tokio::test]
+async fn a_gap_is_told_from_waiting_and_newer_payments() {
+    let servers = Servers::start().await;
+    let mut txs: Vec<Mined> = (0..60)
+        .map(|n| (payment(n, 1_000), Some(400 + n / 2)))
+        .collect();
+    txs.extend((100..103).map(|n| (payment(n, 1_000), None)));
+    servers.show(500, &txs);
+    let wallets = servers.wallets().await;
+    txs.push((payment(200, 1_000), Some(501)));
+    servers.show(501, &txs);
+    for wallet in &wallets {
+        wallet
+            .stops_after(40, |txs| {
+                // Under the three that wait, the second of the newest
+                // block was not proven.
+                txs[4].height = None;
+                txs.remove(20);
+            })
+            .await;
+        wallet.manager.load_more_history(&wallet.id).await.unwrap();
+        assert!(wallet.shown().await.truncated, "{}", wallet.protocol);
+        wallet.sync().await.unwrap();
+        let shown = wallet.shown().await;
+        assert_eq!(shown.txs.len(), 64, "{}", wallet.protocol);
+        assert!(!shown.truncated, "{}", wallet.protocol);
+    }
 }

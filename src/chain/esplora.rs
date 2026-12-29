@@ -14,7 +14,7 @@ pub(crate) mod sync;
 use page::PageTx;
 
 use crate::broadcast::{SpentBy, SpentIn};
-use crate::chain::address::{AddressRead, spent_unseen};
+use crate::chain::address::{AddressRead, ListTop, spent_unseen};
 use crate::chain::{Failure, Fault, IoOutage, PrevoutFacts, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
@@ -1075,6 +1075,37 @@ pub(crate) async fn fetch_address_history(
         &[],
     )
     .await
+}
+
+/// How many confirmed transactions the server lists that a list whose top
+/// is `top` was read too early to hold: the pages are read from the newest
+/// down to that top, a round of them at most.
+pub(crate) async fn confirmed_above(
+    client: &Client,
+    address: &str,
+    network: Network,
+    top: &ListTop,
+) -> Result<usize, Fault> {
+    let address = parse_address(address, network)?;
+    let mut above = 0;
+    let mut last_seen: Option<Txid> = None;
+    for _ in 0..HISTORY_PAGES_PER_ROUND {
+        let page = client.address_txs(&address, last_seen).await?;
+        let confirmed: Vec<(Txid, u32)> = page
+            .iter()
+            .filter(|tx| tx.status.confirmed)
+            .filter_map(|tx| Some((tx.txid, tx.status.block_height?)))
+            .collect();
+        above += confirmed
+            .iter()
+            .filter(|(txid, height)| top.is_under(txid, *height))
+            .count();
+        match confirmed.last() {
+            Some((txid, height)) if *height >= top.height => last_seen = Some(*txid),
+            _ => break,
+        }
+    }
+    Ok(above)
 }
 
 /// Refuses a server whose genesis block is not the network's. Testnet,

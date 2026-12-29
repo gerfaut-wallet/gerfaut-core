@@ -40,7 +40,7 @@ use super::rpc::{CallError, Connection, unless_refused};
 use super::spare::Spare;
 use super::status::{Told, scripthash};
 use super::{MAX_LINE, Target};
-use crate::chain::address::{AddressRead, spent_unseen};
+use crate::chain::address::{AddressRead, ListTop, spent_unseen};
 use crate::chain::esplora::{HISTORY_PAGES_PER_ROUND, HistoryRound, parse_address};
 use crate::chain::proof::{ProvenCoin, proven_coin, remember_coin};
 use crate::chain::{Fault, KEEP_MAX, Kept};
@@ -286,6 +286,25 @@ async fn spends_among(
         }
     }
     Ok(spends)
+}
+
+/// How many confirmed transactions the server lists that a list whose top
+/// is `top` was read too early to hold.
+pub(crate) async fn confirmed_above(
+    target: &Target,
+    address: &str,
+    network: Network,
+    proxy: Option<&str>,
+    top: &ListTop,
+) -> Result<usize, Fault> {
+    let ours = parse_address(address, network)?.script_pubkey();
+    let mut connection = Connection::open(target, proxy).await?;
+    check_network(&mut connection, network).await?;
+    let history = history(&mut connection, &scripthash(&ours)).await?;
+    Ok(first_heights(&history)
+        .iter()
+        .filter(|(txid, height)| height.is_some_and(|height| top.is_under(txid, height)))
+        .count())
 }
 
 async fn history_in_rounds_of(

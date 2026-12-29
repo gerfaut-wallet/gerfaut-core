@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use bdk_wallet::bitcoin::OutPoint;
+use bdk_wallet::bitcoin::{OutPoint, Txid};
 
 use super::{BEHIND, FAR_BEHIND, Fault, TIP_LAG_MAX, follows_far_below, height_limit};
 use crate::network::Network;
@@ -29,6 +29,29 @@ impl std::ops::Deref for AddressRead {
 
     fn deref(&self) -> &AddressWatchState {
         &self.state
+    }
+}
+
+/// The newest block a list of an address reaches, and the transactions of
+/// the list that are in a block.
+pub(crate) struct ListTop {
+    pub height: u32,
+    txids: HashSet<Txid>,
+}
+
+impl ListTop {
+    /// Of `mined`, those of the list that are in a block, proven there or
+    /// not. `None` when none is proven.
+    pub(crate) fn of(mined: &[AddressTx]) -> Option<Self> {
+        let height = mined.iter().filter_map(|tx| tx.height).max()?;
+        let txids = mined.iter().filter_map(|tx| tx.txid.parse().ok()).collect();
+        Some(ListTop { height, txids })
+    }
+
+    /// Whether a transaction confirmed at `height` is one the list was
+    /// read too early to hold: the next sync reads it.
+    pub(crate) fn is_under(&self, txid: &Txid, height: u32) -> bool {
+        height >= self.height && !self.txids.contains(txid)
     }
 }
 

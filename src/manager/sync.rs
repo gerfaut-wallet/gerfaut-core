@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chain::address::ListTop;
 use crate::chain::tor::TorUse;
 use crate::chain::{self, Endpoint, Fault, Spare};
 use crate::error::{CoreError, CoreResult, ErrorCode};
@@ -639,7 +640,8 @@ impl WalletManager {
                 let cursor = watch.history_cursor.clone()?;
                 let start = block_start(watch, &cursor).to_owned();
                 let held: HashSet<String> = watch.txs.iter().map(|tx| tx.txid.clone()).collect();
-                Some((cursor, start, held))
+                let mined = mined(&watch.txs);
+                Some((cursor, start, held, mined.len(), ListTop::of(mined)))
             });
             let (config, certs) = state.chain_setup(record.meta.network);
             (record.meta.clone(), config, certs, end)
@@ -650,7 +652,7 @@ impl WalletManager {
                 detail: "descriptor wallets already carry their full history".to_owned(),
             });
         };
-        let Some((cursor, start, held)) = end else {
+        let Some((cursor, start, held, confirmed, top)) = end else {
             return Ok(Some(0));
         };
         let endpoints = self.sync_endpoints(&meta, &config, &certs, None)?;
@@ -676,6 +678,25 @@ impl WalletManager {
             {
                 round = older(&cursor).await;
             }
+            // The end of the history, with more counted than the list holds:
+            // what confirmed since the last sync is for the next one to read.
+            if let (Ok(read), Some(top)) = (&mut round, &top)
+                && read.cursor.is_none()
+                && confirmed
+                    + read
+                        .txs
+                        .iter()
+                        .filter(|tx| !held.contains(&tx.txid))
+                        .count()
+                    < read.total
+            {
+                let above =
+                    chain::confirmed_above(endpoint, address, meta.network, proxy.as_deref(), top);
+                match above.await {
+                    Ok(above) => read.total = read.total.saturating_sub(above),
+                    Err(detail) => round = Err(detail),
+                }
+            }
             match round {
                 Err(detail) => attempts.failed(endpoint, &detail),
                 Ok(round) => {
@@ -696,9 +717,9 @@ impl WalletManager {
                         .collect();
                     let added = fresh.len() as u32;
                     // The end of the history, and the server counts more
-                    // than the list holds.
-                    let short =
-                        round.cursor.is_none() && watch.txs.len() + fresh.len() < round.total;
+                    // confirmed up to the top of the list than it holds.
+                    let short = round.cursor.is_none()
+                        && mined(&watch.txs).len() + fresh.len() < round.total;
                     if short && fresh.is_empty() {
                         drop(state);
                         attempts.failed(endpoint, &Fault::other(chain::CUT_SHORT));
@@ -1404,6 +1425,14 @@ fn start_over(watch: &mut AddressWatchState) {
         watch.history_cursor = Some(tx.txid.clone());
         watch.txs.truncate(last + 1);
     }
+}
+
+/// The transactions of a list that count as confirmed for the server that
+/// gave it: those listed without a height below a confirmation are in a
+/// block too, their proof was unsure. The ones above it wait for a block.
+fn mined(txs: &[AddressTx]) -> &[AddressTx] {
+    let waiting = txs.iter().position(|tx| tx.height.is_some()).unwrap_or(0);
+    &txs[waiting..]
 }
 
 /// Where "load older" reads on from in a list that ends at `cursor`: the

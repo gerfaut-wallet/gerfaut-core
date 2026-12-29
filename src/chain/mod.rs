@@ -1718,6 +1718,34 @@ pub(crate) async fn fetch_address_history(
     }
 }
 
+/// How many confirmed transactions one endpoint lists of an address that a
+/// list whose top is `top` was read too early to hold.
+pub(crate) async fn confirmed_above(
+    endpoint: &Endpoint,
+    address: &str,
+    network: Network,
+    proxy: Option<&str>,
+    top: &address::ListTop,
+) -> Result<usize, Fault> {
+    match endpoint {
+        Endpoint::Esplora(url) => {
+            let client = esplora::client_for_run(url, proxy)?;
+            within(
+                scan_deadline(endpoint),
+                esplora::confirmed_above(&client, address, network, top),
+            )
+            .await
+        }
+        Endpoint::Electrum(target) => {
+            within(
+                scan_deadline(endpoint),
+                electrum::address::confirmed_above(target, address, network, proxy, top),
+            )
+            .await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
