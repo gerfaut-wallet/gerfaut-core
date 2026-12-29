@@ -254,6 +254,45 @@ fn an_older_transaction_left_unproven_is_read_again() {
     assert_eq!(after_a_sync(held(&["dd"]), None), whole("new aa bb"));
 }
 
+/// One left unproven where a round stopped, in a block another server
+/// lists in another order: the round stops past it without naming it, and
+/// the list goes on from the round, not around the one missing.
+#[test]
+fn one_left_unproven_in_the_block_a_round_stops_in_is_not_skipped() {
+    let after_a_sync = |held: Vec<AddressTx>| {
+        let previous = AddressWatchState {
+            txs: held,
+            history_cursor: None,
+            ..Default::default()
+        };
+        let mut fresh = AddressWatchState {
+            txs: vec![tx("aa", Some(900)), tx("b2", Some(500))],
+            history_cursor: Some("b2".to_owned()),
+            truncated: true,
+            ..Default::default()
+        };
+        keep_older_history(&mut fresh, &previous);
+        assert_eq!(fresh.truncated, fresh.history_cursor.is_some());
+        let ids: Vec<String> = fresh.txs.into_iter().map(|tx| tx.txid).collect();
+        (ids.join(" "), fresh.history_cursor)
+    };
+    let (aa, b1, b2, cc) = (
+        tx("aa", Some(900)),
+        tx("b1", None),
+        tx("b2", Some(500)),
+        tx("cc", Some(100)),
+    );
+    assert_eq!(
+        after_a_sync(vec![aa.clone(), b1.clone(), b2.clone(), cc.clone()]),
+        ("aa b2".to_owned(), Some("b2".to_owned()))
+    );
+    // One that waited for a block, above every confirmation, is gone.
+    assert_eq!(
+        after_a_sync(vec![b1, aa, b2, cc]),
+        ("aa b2 cc".to_owned(), None)
+    );
+}
+
 /// A list held as whole that lacks one the server counts, below the round
 /// of the sync: the round alone is kept, and "load older" goes on from it.
 /// One the round could not prove is not counted.

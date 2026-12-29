@@ -79,6 +79,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A coin spent while more than 50 unconfirmed transactions wait on its address leaves the balance at once, though an Esplora server lists only 50 of them. A watched address lists the spend too, over Electrum as over Esplora.
 - A watched address refuses a server that lags. One far behind the wallet, its tip no recent block, is refused, as it is for a descriptor wallet. So is one whose tip is below a payment the wallet holds, when it does not have that payment in a block. The sync fails and the wallet stays as it was. A reorganisation is still followed.
 - On a watched address over Esplora, when a page comes back empty and the server counts more transactions, `load_more_history` and a sync fail and can be tried again. A list left short by an earlier version has `truncated` set again at the next sync, and `load_more_history` reads what is missing.
+- On a watched address, when the server could not prove a transaction in the block where a sync stops, the list stops there, with `truncated` set, and `load_more_history` reads the block again.
 
 ### Security
 

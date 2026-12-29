@@ -1297,15 +1297,22 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
             .iter()
             .any(|tx| tx.txid == *cursor && tx.height == Some(oldest_fresh))
         && !stopped_at.is_some_and(|stop| {
+            // One held without its height below a confirmation is of the
+            // block too, as far as anyone can tell: its proof was unsure.
+            let settled = previous.txs.iter().position(|tx| tx.height.is_some());
+            let skipped = previous.txs[settled.unwrap_or(stop).min(stop)..=stop]
+                .iter()
+                .any(|tx| tx.height.is_none() && !known.contains(tx.txid.as_str()));
             let of_the_block: std::collections::HashSet<&str> = previous.txs[..=stop]
                 .iter()
                 .filter(|tx| tx.height.is_none_or(|height| height == oldest_fresh))
                 .map(|tx| tx.txid.as_str())
                 .collect();
-            previous.txs[..=stop]
-                .iter()
-                .filter(|tx| tx.height == Some(oldest_fresh))
-                .all(|tx| known.contains(tx.txid.as_str()))
+            !skipped
+                && previous.txs[..=stop]
+                    .iter()
+                    .filter(|tx| tx.height == Some(oldest_fresh))
+                    .all(|tx| known.contains(tx.txid.as_str()))
                 && watch
                     .txs
                     .iter()
