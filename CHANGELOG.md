@@ -73,6 +73,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - What a fee bump may take from a pending payment without a new notice, a tenth and 10,000 sats at most, is measured from the amount announced, however many bumps follow. The notice of a payment no longer coming also gives the amount that was announced. A vault from an earlier build reads as before.
 - Live watch on a mempool instance: when the list of scripts changed while the server was refusing the one before, both refusals named the same limit and nothing was pushed anymore. A list that changed while other scripts were polled is now tracked right after, instead of at the next change.
 - Live watch on a mempool instance no longer drops a working connection when a round of lookups outlasts the time a ping may take. The time of the round, when nothing is read of the connection, is not held against the server.
+- A transaction handed to a server that gave no verdict is still reported as `broadcast_unanswered` when sending it again fails, until a server takes it or the application stops.
 
 ### Security
 
