@@ -14,6 +14,7 @@ pub(crate) mod sync;
 use page::PageTx;
 
 use crate::broadcast::{SpentBy, SpentIn};
+use crate::chain::address::spent_unseen;
 use crate::chain::{Failure, Fault, IoOutage, PrevoutFacts, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
@@ -352,6 +353,25 @@ impl Client {
 
     async fn tx_status(&self, txid: &Txid) -> Result<api::TxStatus, Fault> {
         self.get_json(&format!("/tx/{txid}/status")).await
+    }
+
+    /// The transaction said to spend `coin`, `None` when the server does
+    /// not have it. One that spends another refuses the server.
+    async fn spender(&self, txid: &Txid, coin: &OutPoint) -> Result<Option<PageTx>, Fault> {
+        let tx: Option<PageTx> = self.get_json_opt(&format!("/tx/{txid}")).await?;
+        let spends = |tx: &PageTx| {
+            tx.txid == *txid
+                && tx
+                    .vin
+                    .iter()
+                    .any(|vin| OutPoint::new(vin.txid, vin.vout) == *coin)
+        };
+        match tx {
+            Some(tx) if !spends(&tx) => Err(Fault::other(
+                "the server answered with another transaction than the one asked for",
+            )),
+            tx => Ok(tx),
+        }
     }
 
     /// Whether an output is spent, `None` when the server cannot say.
@@ -735,12 +755,14 @@ fn find_cause<'e>(
 
 /// One round of address history: the transactions fetched and, when
 /// older ones remain, the cursor to continue from.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct HistoryRound {
     pub txs: Vec<AddressTx>,
     /// Txid to pass as `from` to fetch the next round; `None` when the
     /// history is exhausted.
     pub cursor: Option<String>,
+    /// Those of the round it did not prove, listed without their height.
+    pub unproven: usize,
 }
 
 /// Fetches the complete state of a single watched address. `held` is
@@ -759,7 +781,7 @@ pub(crate) async fn fetch_address_state(
     let tip_height = sync::proven_tip(client, network).await?;
     let stats = client.address_stats(&address).await?;
 
-    let round = history_round(
+    let mut round = history_round(
         client,
         &address,
         &our_script,
@@ -771,12 +793,22 @@ pub(crate) async fn fetch_address_state(
     )
     .await?;
 
+    let listed = client.address_utxos(&address).await?;
+    let waiting = round.txs.iter().filter(|tx| tx.height.is_none()).count() - round.unproven;
+    if (waiting as u64) < u64::from(stats.mempool_stats.tx_count) {
+        let unspent = listed
+            .iter()
+            .map(|utxo| OutPoint::new(utxo.txid, utxo.vout))
+            .collect();
+        let hidden = hidden_spends(client, &our_script, network, &round.txs, held, &unspent);
+        round.txs.splice(..0, hidden.await?);
+    }
     let utxos = coins(
         client,
         network,
         tip_height,
         &our_script,
-        client.address_utxos(&address).await?,
+        listed,
         &round,
         held,
     )
@@ -789,6 +821,59 @@ pub(crate) async fn fetch_address_state(
         truncated: round.cursor.is_some(),
         history_cursor: round.cursor,
     })
+}
+
+/// The spends of the address the server left off its list, too many
+/// unconfirmed transactions being on it: those of the coins it no longer
+/// lists and that nothing read spends ([`spent_unseen`]), each asked for
+/// (`/tx/:txid/outspend/:vout`). The balance is right without them, the
+/// list lacks what left. Taken as unconfirmed: one that went into a block
+/// meanwhile is proven at the next sync.
+async fn hidden_spends(
+    client: &Client,
+    our_script: &bdk_wallet::bitcoin::ScriptBuf,
+    network: Network,
+    read: &[AddressTx],
+    held: &[AddressTx],
+    unspent: &std::collections::HashSet<OutPoint>,
+) -> Result<Vec<AddressTx>, Fault> {
+    let mut found: Vec<PageTx> = Vec::new();
+    for coin in spent_unseen(read, held, unspent) {
+        let spends = |tx: &PageTx| {
+            tx.vin
+                .iter()
+                .any(|vin| OutPoint::new(vin.txid, vin.vout) == coin)
+        };
+        if found.iter().any(spends) {
+            continue;
+        }
+        let status = client.output_status(&coin.txid, coin.vout).await?;
+        let Some(spender) = status.and_then(|status| status.txid) else {
+            continue;
+        };
+        found.extend(client.spender(&spender, &coin).await?);
+    }
+    name_coins(client, our_script, network, held, &mut found).await?;
+    let mut txs = Vec::with_capacity(found.len());
+    for tx in found {
+        let whole = tx.to_tx();
+        if whole.compute_txid() != tx.txid {
+            return Err(Fault::other(
+                "the server answered with another transaction than the one it listed",
+            ));
+        }
+        let tx = AddressTx {
+            height: None,
+            timestamp: None,
+            ..to_address_tx(tx, &whole, our_script, network)
+        };
+        client.keep(crate::chain::held_by(&tx))?;
+        txs.push(tx);
+    }
+    if !txs.is_empty() {
+        check_spent(client, our_script, &txs, &[read, held].concat()).await?;
+    }
+    Ok(txs)
 }
 
 /// The coins of the address, as far as what was read vouches for each,
@@ -1147,6 +1232,7 @@ async fn history_round(
         .zip(times)
         .map(|((txid, block), time)| ((txid.to_string(), block.height), time))
         .collect();
+    let mut unproven = 0;
     for tx in &mut txs {
         let Some(height) = tx.height else {
             continue;
@@ -1156,6 +1242,7 @@ async fn history_round(
             Some(None) => {
                 tx.height = None;
                 tx.timestamp = None;
+                unproven += 1;
             }
             None => {
                 if let Some(time) = held_times.get(&(tx.txid.as_str(), Some(height))) {
@@ -1164,7 +1251,11 @@ async fn history_round(
             }
         }
     }
-    Ok(HistoryRound { txs, cursor })
+    Ok(HistoryRound {
+        txs,
+        cursor,
+        unproven,
+    })
 }
 
 /// Gives each input of a page the coin it spends where the server left it

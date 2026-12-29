@@ -5,6 +5,7 @@
 //! screen (`server_words`), and which redirections a client follows
 //! (`redirects`).
 
+pub(crate) mod address;
 pub(crate) mod check;
 pub mod connect;
 mod dial;
@@ -1021,6 +1022,8 @@ pub(crate) struct ScriptFacts {
     pub expected: HashSet<Txid>,
     /// Those among them confirmed in the wallet's best chain.
     pub confirmed: HashSet<Txid>,
+    /// Its coins the wallet counts as unspent.
+    pub unspent: HashSet<OutPoint>,
     /// Its counters, as an Esplora server keeps them.
     pub counts: esplora::Counts,
 }
@@ -1039,8 +1042,9 @@ pub(crate) struct Synced {
     /// The histories an Electrum server listed, in its order, by script:
     /// the order its statuses hash them in.
     pub orders: Vec<(ScriptBuf, Vec<(Txid, i32)>)>,
-    /// A history was set aside unread ([`electrum::status`]): the sync
-    /// did not read every script it was to read.
+    /// A history was set aside unread ([`electrum::status`]), or some
+    /// spends a server left off its list could not be looked up: the sync
+    /// did not read every script it was to read, whole.
     pub set_aside: bool,
     /// The time the server's tip carries, unix seconds.
     pub tip_time: u32,

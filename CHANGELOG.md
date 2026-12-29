@@ -76,6 +76,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A transaction handed to a server that gave no verdict is still reported as `broadcast_unanswered` when sending it again fails, until a server takes it or the application stops.
 - A sync of a descriptor wallet reads every spend made one after the other on another device since the last one, each from the change of the one before. A sync with nothing new asks the server for no more than before.
 - On a watched address over Esplora, a spend whose coins the server lists without their value is read as what it sends. The missing coins are read off the transactions that paid them, and a server that does not have those either is refused.
+- A coin spent while more than 50 unconfirmed transactions wait on its address leaves the balance at once, though an Esplora server lists only 50 of them. A watched address lists the spend too, over Electrum as over Esplora.
 
 ### Security
 

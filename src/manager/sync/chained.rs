@@ -1,7 +1,7 @@
 //! Spends chained between two syncs: a coin spent, then its change, then
 //! the change of that, on another device. The first sync that comes reads
 //! them all, whatever the protocol, and asks for nothing more when there
-//! is nothing new.
+//! is nothing new. And a spend a server leaves off a list too long.
 
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{OutPoint, Transaction, Txid};
@@ -229,6 +229,40 @@ async fn one_sync_reads_every_pending_spend_of_a_chain() {
         assert_eq!(servers.read(&change(index)), [1, 1], "change {index}");
     }
     assert_eq!(servers.read(&change(3)), [0, 0]);
+}
+
+/// A coin spent whole while more payments than an Esplora page lists wait
+/// on its address: the spend is not among those listed, and the coin is
+/// gone all the same.
+#[tokio::test]
+async fn a_spend_waiting_behind_many_payments_is_read() {
+    let (mut servers, coin) = Servers::start(1_000_000).await;
+    let wallets = servers.wallets().await;
+    let spend = transaction(&[coin], &[(&script(9), 999_000)]);
+    let mut waiting = vec![(spend.clone(), None)];
+    let payer = transaction(&[nowhere(3, 0)], &[(script(8).as_str(), 1_500); 60]);
+    servers.electrum.add_tx(&payer);
+    waiting.extend((0..60).map(|n| {
+        let to = ours(KeychainKind::External, 0);
+        let coin = OutPoint::new(payer.compute_txid(), n);
+        (transaction(&[coin], &[(&to, 1_000)]), None)
+    }));
+    servers.publish(waiting);
+    let spent = servers.listed(&spend, None);
+    servers
+        .esplora
+        .state
+        .lock()
+        .unwrap()
+        .outspends
+        .insert(format!("{}/outspend/{}", coin.txid, coin.vout), spent);
+    for wallet in wallets {
+        let report = wallet.sync().await;
+        assert_eq!(report.balance.confirmed, 0, "{}", wallet.protocol);
+        let listed = wallet.manager.wallet_snapshot(&wallet.id).await.unwrap();
+        let spend = spend.compute_txid().to_string();
+        assert!(listed.txs.iter().any(|tx| tx.txid == spend));
+    }
 }
 
 /// The same three spends, each in a block of its own.

@@ -40,6 +40,7 @@ use super::rpc::{CallError, Connection, unless_refused};
 use super::spare::Spare;
 use super::status::{Told, scripthash};
 use super::{MAX_LINE, Target};
+use crate::chain::address::spent_unseen;
 use crate::chain::esplora::{HISTORY_PAGES_PER_ROUND, HistoryRound, parse_address};
 use crate::chain::proof::{ProvenCoin, proven_coin, remember_coin};
 use crate::chain::{Fault, KEEP_MAX, Kept};
@@ -164,6 +165,24 @@ pub(crate) async fn state_in_rounds_of(
         &listed_ids,
     )
     .await?;
+    let unlisted = past_the_waiting(&history, &round);
+    if !unlisted.is_empty() {
+        let coins = unspent
+            .iter()
+            .map(|coin| OutPoint::new(coin.tx_hash, coin.tx_pos));
+        let gone = spent_unseen(&txs, held, &coins.collect());
+        let spends = spends_among(connection, &unlisted, gone).await?;
+        let spends = read(
+            connection,
+            &spends,
+            &ours,
+            network,
+            &kept,
+            held,
+            &listed_ids,
+        );
+        txs.splice(..0, spends.await?);
+    }
     let unproven = unproven(&round, held);
 
     // The time of a block a transaction kept from `held` has already.
@@ -218,6 +237,47 @@ pub(crate) async fn state_in_rounds_of(
     }))
 }
 
+/// The unconfirmed transactions a history lists past those of the round.
+fn past_the_waiting(history: &[Entry], round: &[Picked]) -> Vec<Txid> {
+    let mut seen: HashSet<Txid> = round.iter().map(|(txid, _)| *txid).collect();
+    history
+        .iter()
+        .filter(|entry| height_of(entry.height).is_none())
+        .map(|entry| entry.tx_hash)
+        .filter(|txid| seen.insert(*txid))
+        .collect()
+}
+
+/// The transactions among `unlisted` that spend one of `gone`, coins the
+/// address no longer has and that nothing read spends. They are read a
+/// round's worth at a time, [`CONFIRMED_PER_ROUND`] at most, until each
+/// coin has its own, and only the ones that spend are kept: without them,
+/// the list lacks what left the address.
+async fn spends_among(
+    connection: &mut Connection,
+    unlisted: &[Txid],
+    gone: Vec<OutPoint>,
+) -> Result<Vec<Picked>, Fault> {
+    let mut gone: HashSet<OutPoint> = gone.into_iter().collect();
+    let mut spends = Vec::new();
+    let unlisted = &unlisted[..unlisted.len().min(CONFIRMED_PER_ROUND)];
+    for txids in unlisted.chunks(MEMPOOL_PER_ROUND) {
+        if gone.is_empty() {
+            break;
+        }
+        for tx in fetch_txs(connection, txids).await? {
+            let before = gone.len();
+            for input in &tx.input {
+                gone.remove(&input.previous_output);
+            }
+            if gone.len() < before {
+                spends.push((tx.compute_txid(), None));
+            }
+        }
+    }
+    Ok(spends)
+}
+
 async fn history_in_rounds_of(
     target: &Target,
     address: &str,
@@ -253,7 +313,11 @@ async fn history_in_rounds_of(
             .and_then(|height| headers.get(&height))
             .map(|header| u64::from(header.time));
     }
-    Ok(HistoryRound { txs, cursor })
+    Ok(HistoryRound {
+        txs,
+        cursor,
+        unproven: unsure.len(),
+    })
 }
 
 /// Whether a transaction the wallet holds was read without the value of
@@ -1016,7 +1080,7 @@ mod tests {
             &Spare::default(),
         )
         .await
-        .map(|state| state.expect("nothing is set aside with no status heard"))
+        .map(|read| read.expect("nothing is set aside with no status heard"))
     }
 
     /// The state of an address on signet, `per_round` transactions a

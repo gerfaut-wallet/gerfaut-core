@@ -2159,7 +2159,7 @@ mod servers {
             &crate::chain::Spare::default(),
         )
         .await
-        .map(|state| state.expect("nothing is set aside with no status heard"))
+        .map(|read| read.expect("nothing is set aside with no status heard"))
     }
 
     /// A payment to the address, with the transaction it spends, listed
@@ -3502,6 +3502,7 @@ mod servers {
         let round = crate::chain::esplora::HistoryRound {
             txs: whole.txs[..1].to_vec(),
             cursor: Some(whole.txs[0].txid.clone()),
+            ..Default::default()
         };
         let client = esplora(&server);
         // The block the old payment is in, as the server lists it.

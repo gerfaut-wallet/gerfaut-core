@@ -1,0 +1,201 @@
+//! Syncs of a watched address, the same transactions on a server of each
+//! protocol: spends the server leaves off its
+//! lists.
+
+use std::collections::HashSet;
+
+use bdk_wallet::bitcoin::{OutPoint, Transaction, Txid};
+use serde_json::json;
+
+use crate::error::CoreResult;
+use crate::input::parse_input;
+use crate::manager::WalletManager;
+use crate::manager::tests::support::manager;
+use crate::network::Network;
+use crate::testkit::{
+    ADDRESS, ADDRESS_SCRIPT, FakeElectrum, FakeMempool, esplora_listed, nowhere, script,
+    transaction,
+};
+use crate::wallet::snapshot::{SyncReport, WalletSnapshot};
+
+/// A transaction and the height of its block.
+type Mined = (Transaction, Option<u32>);
+
+/// Two servers that watch the same address.
+struct Servers {
+    electrum: FakeElectrum,
+    esplora: FakeMempool,
+}
+
+impl Servers {
+    async fn start() -> Self {
+        Servers {
+            electrum: FakeElectrum::start().await,
+            esplora: FakeMempool::start(false, 0).await,
+        }
+    }
+
+    /// The chain at `tip`, and all the address has: its confirmed
+    /// transactions, oldest first, then the unconfirmed ones in the order
+    /// the servers list them.
+    fn show(&self, tip: u32, txs: &[Mined]) {
+        let paid = |coin: &OutPoint| {
+            let (tx, height) = txs.iter().find(|(tx, _)| tx.compute_txid() == coin.txid)?;
+            let out = tx.output.get(coin.vout as usize)?;
+            Some((
+                out.script_pubkey.to_hex_string(),
+                out.value.to_sat(),
+                *height,
+            ))
+        };
+        let spent: HashSet<OutPoint> = txs
+            .iter()
+            .flat_map(|(tx, _)| tx.input.iter().map(|input| input.previous_output))
+            .collect();
+        let coins: Vec<(Txid, u32, i64, u64)> = txs
+            .iter()
+            .flat_map(|(tx, _)| (0..tx.output.len()).map(|at| (tx.compute_txid(), at as u32)))
+            .filter(|(txid, vout)| !spent.contains(&OutPoint::new(*txid, *vout)))
+            .filter_map(|(txid, vout)| {
+                let (script, value, height) = paid(&OutPoint::new(txid, vout))?;
+                let height = height.map_or(0, i64::from);
+                (script == ADDRESS_SCRIPT).then_some((txid, vout, height, value))
+            })
+            .collect();
+        for (tx, _) in txs {
+            self.electrum.add_tx(tx);
+        }
+        let history: Vec<(Txid, i64)> = txs
+            .iter()
+            .map(|(tx, height)| (tx.compute_txid(), height.map_or(0, i64::from)))
+            .collect();
+        self.electrum.set_history(ADDRESS_SCRIPT, &history);
+        self.electrum.set_unspent(ADDRESS_SCRIPT, &coins);
+        self.electrum.state.lock().unwrap().height = tip;
+
+        let listed = |(tx, height): &Mined| {
+            esplora_listed(tx, *height, |coin| {
+                Some(paid(coin).map_or((script(8), 0), |(script, value, _)| (script, value)))
+            })
+        };
+        let mut state = self.esplora.state.lock().unwrap();
+        state.tip = tip;
+        state.address_txs = txs
+            .iter()
+            .filter(|(_, height)| height.is_none())
+            .chain(txs.iter().rev().filter(|(_, height)| height.is_some()))
+            .map(listed)
+            .collect();
+        state.utxos = coins
+            .iter()
+            .map(|(txid, vout, height, value)| {
+                let status = match height {
+                    0 => json!({ "confirmed": false }),
+                    height => json!({ "confirmed": true, "block_height": height }),
+                };
+                json!({ "txid": txid.to_string(), "vout": vout, "value": value, "status": status })
+            })
+            .collect();
+        state.outspends = txs
+            .iter()
+            .flat_map(|mined| {
+                mined.0.input.iter().map(|input| {
+                    let coin = input.previous_output;
+                    (
+                        format!("{}/outspend/{}", coin.txid, coin.vout),
+                        listed(mined),
+                    )
+                })
+            })
+            .collect();
+    }
+
+    /// The address watched on each server, synced once.
+    async fn wallets(&self) -> Vec<Wallet> {
+        let mut wallets = Vec::new();
+        for (protocol, backend) in [
+            ("Electrum", self.electrum.backend()),
+            ("Esplora", self.esplora.backend()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = manager(dir.path()).await;
+            manager.set_backend(Network::Signet, backend).await.unwrap();
+            let input = parse_input(ADDRESS).unwrap();
+            let wallet = manager
+                .add_wallet("Watch", &input, Network::Signet)
+                .await
+                .unwrap();
+            manager.sync_wallet(&wallet.id).await.unwrap();
+            wallets.push(Wallet {
+                protocol,
+                manager,
+                id: wallet.id,
+                _dir: dir,
+            });
+        }
+        wallets
+    }
+}
+
+struct Wallet {
+    protocol: &'static str,
+    manager: WalletManager,
+    id: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Wallet {
+    async fn sync(&self) -> CoreResult<SyncReport> {
+        self.manager.sync_wallet(&self.id).await
+    }
+
+    async fn shown(&self) -> WalletSnapshot {
+        self.manager.wallet_snapshot(&self.id).await.unwrap()
+    }
+}
+
+/// A payment to the address, of its own for each `n`.
+fn payment(n: u32, sats: u64) -> Transaction {
+    transaction(&[nowhere(0xee, n)], &[(ADDRESS_SCRIPT, sats)])
+}
+
+/// A spend waiting behind more unconfirmed payments than a server lists,
+/// or than a round reads, is listed all the same, at every sync, and goes
+/// into its block with the others.
+#[tokio::test]
+async fn a_spend_waiting_behind_many_payments_is_listed() {
+    let servers = Servers::start().await;
+    let held = payment(1, 50_000);
+    servers.show(500, &[(held.clone(), Some(490))]);
+    let wallets = servers.wallets().await;
+    let spend = transaction(
+        &[OutPoint::new(held.compute_txid(), 0)],
+        &[(&script(9), 49_000)],
+    );
+    let mut txs = vec![(held, Some(490))];
+    txs.extend((10..70).map(|n| (payment(n, 1_000), None)));
+    txs.push((spend.clone(), None));
+    servers.show(500, &txs);
+    for wallet in &wallets {
+        for _ in 0..2 {
+            assert_eq!(wallet.sync().await.unwrap().balance.total, 60_000);
+            let shown = wallet.shown().await;
+            let listed: Vec<i64> = shown
+                .txs
+                .iter()
+                .filter(|tx| tx.txid == spend.compute_txid().to_string())
+                .map(|tx| tx.net_sats)
+                .collect();
+            assert_eq!(listed, [-50_000], "{}", wallet.protocol);
+        }
+    }
+    let mined: Vec<Mined> = txs
+        .into_iter()
+        .map(|(tx, height)| (tx, height.or(Some(501))))
+        .collect();
+    servers.show(501, &mined);
+    for wallet in &wallets {
+        assert_eq!(wallet.sync().await.unwrap().balance.confirmed, 60_000);
+        assert_eq!(wallet.shown().await.txs.len(), 62, "{}", wallet.protocol);
+    }
+}

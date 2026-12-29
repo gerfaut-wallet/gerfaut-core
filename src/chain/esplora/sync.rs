@@ -51,6 +51,7 @@ use futures_util::future::try_join_all;
 
 use super::page::PageTx;
 use super::{Client, Counts, PAGE, PARALLEL_REQUESTS};
+use crate::chain::address::SPENDS_LOOKED_UP;
 use crate::chain::ours::Ours;
 use crate::chain::proof::{
     Branch, HeaderReads, Proof, above_the_tip, chain_to_mark, chained, chains_up_to,
@@ -162,6 +163,8 @@ struct Read {
     /// Transactions the wallet expected there that the server no longer
     /// lists.
     evicted: Vec<Txid>,
+    /// Spends the server left off its list were not all looked up.
+    cut: bool,
 }
 
 /// Whether a script walked past what the wallet knows was paid: a
@@ -339,6 +342,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
     }
     ours.reveal(&mut last_active);
 
+    let set_aside = found.cut;
     let mut update = found.update;
     check_spent(client, &held, &ours, &covered, &update).await?;
     prove(client, network, server_tip, &held, start_time, &mut update).await?;
@@ -351,7 +355,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
         },
         orders: Vec::new(),
         drop_above: dropped,
-        set_aside: false,
+        set_aside,
         tip_time: tip_header.time,
     })
 }
@@ -394,7 +398,7 @@ async fn read_script(
         let listed_mempool = txs.len();
         let mut read = Read {
             txs,
-            evicted: Vec::new(),
+            ..Read::default()
         };
         read.evicted = evicted(&read, &facts, &stats, listed_mempool, false);
         return Ok(read);
@@ -402,6 +406,9 @@ async fn read_script(
     let (mut read, listed_mempool, whole) =
         read_pages_down_to(client, script, held, Some((&facts, &stats))).await?;
     read.evicted = evicted(&read, &facts, &stats, listed_mempool, whole);
+    if (listed_mempool as u64) < u64::from(stats.mempool_stats.tx_count) {
+        read_hidden_spends(client, script, held, &facts, &mut read).await?;
+    }
     Ok(read)
 }
 
@@ -418,9 +425,80 @@ async fn read_scanned(
     if held.scripts.contains_key(script) {
         return read_script(client, script, held, Reading::Complete, agreed_up_to).await;
     }
-    read_pages_down_to(client, script, held, None)
-        .await
-        .map(|(read, _, _)| read)
+    let (mut read, listed_mempool, _) = read_pages_down_to(client, script, held, None).await?;
+    if listed_mempool >= MEMPOOL_PAGE {
+        read_hidden_spends(client, script, held, &ScriptFacts::default(), &mut read).await?;
+    }
+    Ok(read)
+}
+
+/// Unconfirmed transactions an Esplora server lists of a script, at most:
+/// there is no page after them.
+const MEMPOOL_PAGE: usize = 50;
+
+/// Reads the spends of the script's coins that the server left off its
+/// list, too many unconfirmed transactions being on the script: each coin
+/// the wallet holds there or this reading found, and that nothing read
+/// spends, is asked for (`/tx/:txid/outspend/:vout`), and the transaction
+/// that spends it read. Without them a coin spent whole would still count
+/// in the balance. The reading is said cut when there are more coins than
+/// [`SPENDS_LOOKED_UP`], or when the server cannot say of one.
+async fn read_hidden_spends(
+    client: &Client,
+    script: &ScriptBuf,
+    held: &Held,
+    facts: &ScriptFacts,
+    read: &mut Read,
+) -> Result<(), Fault> {
+    let mut coins: BTreeSet<OutPoint> = facts.unspent.iter().copied().collect();
+    let mut spent: HashSet<OutPoint> = HashSet::new();
+    for listed in &read.txs {
+        let tx = match (&listed.whole, held.txs.get(&listed.txid)) {
+            (Some((tx, _)), _) => tx,
+            (None, Some(tx)) => tx.as_ref(),
+            (None, None) => continue,
+        };
+        spent.extend(tx.input.iter().map(|input| input.previous_output));
+        coins.extend(
+            tx.output
+                .iter()
+                .zip(0..)
+                .filter(|(output, _)| output.script_pubkey == *script)
+                .map(|(_, vout)| OutPoint::new(listed.txid, vout)),
+        );
+    }
+    let coins: Vec<OutPoint> = coins
+        .into_iter()
+        .filter(|coin| !spent.contains(coin))
+        .collect();
+    read.cut = coins.len() > SPENDS_LOOKED_UP;
+    for batch in coins[..coins.len().min(SPENDS_LOOKED_UP)].chunks(PARALLEL_REQUESTS) {
+        let statuses = try_join_all(
+            batch
+                .iter()
+                .map(|coin| client.output_status(&coin.txid, coin.vout)),
+        )
+        .await?;
+        for (coin, status) in batch.iter().zip(statuses) {
+            let spender = match status {
+                Some(status) if !status.spent => continue,
+                Some(status) => status.txid,
+                None => None,
+            };
+            let Some(spender) = spender else {
+                read.cut = true;
+                continue;
+            };
+            if read.txs.iter().any(|tx| tx.txid == spender) {
+                continue;
+            }
+            match client.spender(&spender, coin).await? {
+                Some(tx) => read.txs.extend(listed(client, vec![tx], held)?),
+                None => read.cut = true,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads the pages of a script, newest first: every page, or with
@@ -474,7 +552,7 @@ async fn read_pages_down_to(
     Ok((
         Read {
             txs,
-            evicted: Vec::new(),
+            ..Read::default()
         },
         listed_mempool,
         whole,
@@ -627,6 +705,8 @@ struct Found {
     start_time: u64,
     update: TxUpdate<ConfirmationBlockTime>,
     taken: HashSet<Txid>,
+    /// One of the scripts was not read whole: see [`Read::cut`].
+    cut: bool,
 }
 
 impl Found {
@@ -635,6 +715,7 @@ impl Found {
             start_time,
             update: TxUpdate::default(),
             taken: HashSet::new(),
+            cut: false,
         }
     }
 
@@ -642,6 +723,7 @@ impl Found {
     /// the ones the wallet lacks with the coins they spend, and what left
     /// the mempool.
     fn take(&mut self, read: Read) {
+        self.cut |= read.cut;
         for tx in read.txs {
             let txid = tx.txid;
             if !self.taken.insert(txid) {

@@ -1402,6 +1402,8 @@ fn finish_sync(
 }
 
 #[cfg(test)]
+mod address;
+#[cfg(test)]
 mod chained;
 mod foretold;
 mod state;
