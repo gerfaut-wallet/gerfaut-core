@@ -551,12 +551,11 @@ impl WalletManager {
         let mut attempts = Attempts::default();
         // What the wallet holds: what the server lists as it was is not
         // read again.
-        let held: Vec<AddressTx> = {
+        let held: AddressWatchState = {
             let state = self.state.lock().await;
             find_record(&state.payload, &meta.id)?
                 .address_state
-                .as_ref()
-                .map(|watch| watch.txs.clone())
+                .clone()
                 .unwrap_or_default()
         };
         for endpoint in endpoints {
@@ -573,10 +572,10 @@ impl WalletManager {
             .await;
             match fetched {
                 Err(detail) => attempts.failed(endpoint, &detail),
-                Ok(Some(watch)) => {
+                Ok(Some(read)) => {
                     let mut state = self.state.lock().await;
                     let report =
-                        apply_address_state(&mut state, meta, watch, endpoint, started, true)?;
+                        apply_address_state(&mut state, meta, read.state, endpoint, started, true)?;
                     drop(state);
                     self.answered_after(endpoint, &attempts.down);
                     return Ok((report, endpoint.clone()));

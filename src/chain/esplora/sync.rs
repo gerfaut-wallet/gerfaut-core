@@ -860,7 +860,7 @@ pub(crate) async fn prove_confirmations(
     // raise the bound it is held to.
     if too_high(tip) {
         match proven_tip(client, network).await {
-            Ok(again) => tip = tip.max(again),
+            Ok((again, _)) => tip = tip.max(again),
             Err(fault) if fault.is_outage() => return Err(fault),
             // A tip that does not hold either is no excuse for the
             // confirmation above the first one: it is refused for that.
@@ -1199,13 +1199,14 @@ async fn prove_height(
 /// its height, under any height a chain of `network` can have reached.
 /// What a watched address counts its confirmations from: the height
 /// alone would make each as deep as a server cared to say. One request.
-pub(crate) async fn proven_tip(client: &Client, network: Network) -> Result<u32, Fault> {
+/// With it, the time that tip carries.
+pub(crate) async fn proven_tip(client: &Client, network: Network) -> Result<(u32, u32), Fault> {
     let limit = height_limit(network, crate::now_secs());
-    let (latest, _) = latest_blocks(client, network, limit).await?;
+    let (latest, header) = latest_blocks(client, network, limit).await?;
     latest
         .keys()
         .next_back()
-        .copied()
+        .map(|tip| (*tip, header.time))
         .ok_or_else(|| Fault::other("unexpected response"))
 }
 

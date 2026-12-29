@@ -44,7 +44,7 @@ pub(crate) async fn run(
     if !crate::chain::is_genesis_of(network, genesis) {
         return Err(Trouble::another_network(genesis));
     }
-    let height = super::sync::proven_tip(&api, network)
+    let (height, _) = super::sync::proven_tip(&api, network)
         .await
         .map_err(|fault| {
             let detail = fault.to_string();

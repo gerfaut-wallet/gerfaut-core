@@ -40,7 +40,7 @@ use super::rpc::{CallError, Connection, unless_refused};
 use super::spare::Spare;
 use super::status::{Told, scripthash};
 use super::{MAX_LINE, Target};
-use crate::chain::address::spent_unseen;
+use crate::chain::address::{AddressRead, spent_unseen};
 use crate::chain::esplora::{HISTORY_PAGES_PER_ROUND, HistoryRound, parse_address};
 use crate::chain::proof::{ProvenCoin, proven_coin, remember_coin};
 use crate::chain::{Fault, KEEP_MAX, Kept};
@@ -90,7 +90,7 @@ pub(crate) async fn fetch_state(
     held: &[AddressTx],
     told: Option<&Told>,
     spare: &Spare,
-) -> Result<Option<AddressWatchState>, Fault> {
+) -> Result<Option<AddressRead>, Fault> {
     state_in_rounds_of(
         target,
         address,
@@ -129,7 +129,7 @@ pub(crate) async fn state_in_rounds_of(
     held: &[AddressTx],
     told: Option<&Told>,
     spare: &Spare,
-) -> Result<Option<AddressWatchState>, Fault> {
+) -> Result<Option<AddressRead>, Fault> {
     let ours = parse_address(address, network)?.script_pubkey();
     let hash = scripthash(&ours);
     let mut loan = spare.borrow(network, target, proxy).await?;
@@ -227,13 +227,17 @@ pub(crate) async fn state_in_rounds_of(
         tx.timestamp = tx.height.and_then(|height| times.get(&height).copied());
     }
     let utxos = coins(unspent, &listed, &txs, &past, &times)?;
+    let tip_time = loan.announced.1.time;
     spare.give_back(loan);
-    Ok(Some(AddressWatchState {
-        txs,
-        utxos,
-        tip_height: tip,
-        truncated: cursor.is_some(),
-        history_cursor: cursor,
+    Ok(Some(AddressRead {
+        tip_time,
+        state: AddressWatchState {
+            txs,
+            utxos,
+            tip_height: tip,
+            truncated: cursor.is_some(),
+            history_cursor: cursor,
+        },
     }))
 }
 
@@ -1080,7 +1084,10 @@ mod tests {
             &Spare::default(),
         )
         .await
-        .map(|read| read.expect("nothing is set aside with no status heard"))
+        .map(|read| {
+            read.expect("nothing is set aside with no status heard")
+                .state
+        })
     }
 
     /// The state of an address on signet, `per_round` transactions a
@@ -1102,6 +1109,7 @@ mod tests {
             &Spare::default(),
         )
         .await
+        .map(|read| read.map(|read| read.state))
     }
 
     fn target(server: &FakeElectrum) -> Target {

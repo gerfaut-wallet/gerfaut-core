@@ -1,5 +1,5 @@
 //! Syncs of a watched address, the same transactions on a server of each
-//! protocol: spends the server leaves off its
+//! protocol: a server behind the wallet, spends the server leaves off its
 //! lists.
 
 use std::collections::HashSet;
@@ -157,6 +157,62 @@ impl Wallet {
 /// A payment to the address, of its own for each `n`.
 fn payment(n: u32, sats: u64) -> Transaction {
     transaction(&[nowhere(0xee, n)], &[(ADDRESS_SCRIPT, sats)])
+}
+
+/// A server two blocks below a payment the wallet holds, that does not
+/// have it or has it waiting for a block, is behind: the sync fails and
+/// says so, and the payment stays.
+#[tokio::test]
+async fn a_server_behind_a_payment_does_not_take_it_back() {
+    let servers = Servers::start().await;
+    let (old, new) = (payment(1, 10_000), payment(2, 50_000));
+    servers.show(500, &[(old.clone(), Some(490)), (new.clone(), Some(500))]);
+    for wallet in servers.wallets().await {
+        let before = wallet.shown().await;
+        assert_eq!(before.balance.confirmed, 60_000, "{}", wallet.protocol);
+        for behind in [vec![], vec![(new.clone(), None)]] {
+            let mined = [vec![(old.clone(), Some(490))], behind].concat();
+            servers.show(498, &mined);
+            let error = wallet.sync().await.unwrap_err().to_string();
+            assert!(error.contains(crate::chain::BEHIND), "{error}");
+            let after = wallet.shown().await;
+            assert_eq!(after.balance, before.balance, "{}", wallet.protocol);
+            assert_eq!(after.txs.len(), 2);
+            assert!(after.meta.last_failure.is_some());
+        }
+        servers.show(500, &[(old.clone(), Some(490)), (new.clone(), Some(500))]);
+        wallet.sync().await.unwrap();
+    }
+}
+
+/// A chain that replaced the last blocks is followed: once as high as the
+/// payment was, whatever became of it, or before, when it holds the
+/// payment in another block.
+#[tokio::test]
+async fn a_payment_a_reorganisation_moved_follows_it() {
+    let servers = Servers::start().await;
+    let (old, new) = (payment(1, 10_000), payment(2, 50_000));
+    let was = [(old.clone(), Some(490)), (new.clone(), Some(500))];
+    servers.show(500, &was);
+    for wallet in servers.wallets().await {
+        for (tip, height, confirmed, total) in [
+            (499, Some(498), 60_000, 60_000),
+            (500, None, 10_000, 60_000),
+        ] {
+            servers.show(500, &was);
+            wallet.sync().await.unwrap();
+            servers.show(tip, &[(old.clone(), Some(490)), (new.clone(), height)]);
+            let balance = wallet.sync().await.unwrap().balance;
+            assert_eq!(
+                (balance.confirmed, balance.total),
+                (confirmed, total),
+                "{} {tip}",
+                wallet.protocol
+            );
+        }
+        servers.show(500, &[(old.clone(), Some(490))]);
+        assert_eq!(wallet.sync().await.unwrap().balance.total, 10_000);
+    }
 }
 
 /// A spend waiting behind more unconfirmed payments than a server lists,

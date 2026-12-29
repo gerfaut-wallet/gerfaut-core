@@ -285,7 +285,7 @@ async fn sync_in_rounds_of_two(manager: &WalletManager, id: &str) {
     apply_address_state(
         &mut state,
         &record.meta,
-        watch,
+        watch.state,
         &endpoint,
         Instant::now(),
         true,

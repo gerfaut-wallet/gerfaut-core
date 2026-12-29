@@ -14,7 +14,7 @@ pub(crate) mod sync;
 use page::PageTx;
 
 use crate::broadcast::{SpentBy, SpentIn};
-use crate::chain::address::spent_unseen;
+use crate::chain::address::{AddressRead, spent_unseen};
 use crate::chain::{Failure, Fault, IoOutage, PrevoutFacts, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
@@ -773,12 +773,12 @@ pub(crate) async fn fetch_address_state(
     address: &str,
     network: Network,
     held: &[AddressTx],
-) -> Result<AddressWatchState, Fault> {
+) -> Result<AddressRead, Fault> {
     let address = parse_address(address, network)?;
     let our_script = address.script_pubkey();
     check_network(client, network).await?;
 
-    let tip_height = sync::proven_tip(client, network).await?;
+    let (tip_height, tip_time) = sync::proven_tip(client, network).await?;
     let stats = client.address_stats(&address).await?;
 
     let mut round = history_round(
@@ -814,12 +814,15 @@ pub(crate) async fn fetch_address_state(
     )
     .await?;
 
-    Ok(AddressWatchState {
-        txs: round.txs,
-        utxos,
-        tip_height,
-        truncated: round.cursor.is_some(),
-        history_cursor: round.cursor,
+    Ok(AddressRead {
+        tip_time,
+        state: AddressWatchState {
+            txs: round.txs,
+            utxos,
+            tip_height,
+            truncated: round.cursor.is_some(),
+            history_cursor: round.cursor,
+        },
     })
 }
 
@@ -1055,7 +1058,7 @@ pub(crate) async fn fetch_address_history(
         .parse()
         .map_err(|_| format!("invalid history cursor: {from}"))?;
     check_network(client, network).await?;
-    let tip = sync::proven_tip(client, network).await?;
+    let (tip, _) = sync::proven_tip(client, network).await?;
     history_round(
         client,
         &address,
@@ -1715,7 +1718,9 @@ async fn spend_proven(
     let proof = async {
         let tip = match proofs.tip {
             Some(tip) => tip,
-            None => *proofs.tip.insert(sync::proven_tip(client, network).await?),
+            None => *proofs
+                .tip
+                .insert(sync::proven_tip(client, network).await?.0),
         };
         sync::prove_confirmations(client, network, tip, &[(txid, block)]).await
     };
@@ -1744,7 +1749,7 @@ pub(crate) async fn tx_standing(
 ) -> Result<TxStanding, Fault> {
     // Proven as a sync proves it: a height alone would make the
     // transaction as deep as the server cared to say.
-    let tip_height = sync::proven_tip(client, network).await?;
+    let (tip_height, _) = sync::proven_tip(client, network).await?;
     let found = client.knows_tx(txid).await?;
     if !found {
         return Ok(TxStanding {

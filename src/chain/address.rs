@@ -1,13 +1,83 @@
-//! What a watched address is read by, the same over Esplora and Electrum.
+//! What a read of a watched address is weighed by before the wallet
+//! takes it, the same over Esplora and Electrum.
 
 use std::collections::HashSet;
 
 use bdk_wallet::bitcoin::OutPoint;
 
-use crate::wallet::AddressTx;
+use super::{BEHIND, FAR_BEHIND, Fault, TIP_LAG_MAX, follows_far_below, height_limit};
+use crate::network::Network;
+use crate::wallet::{AddressTx, AddressWatchState};
 
 /// Coins whose spend a read looks up one by one, at most.
 pub(crate) const SPENDS_LOOKED_UP: usize = 100;
+
+/// The state a server gave of an address, and what it is weighed by.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AddressRead {
+    pub state: AddressWatchState,
+    /// The time the server's tip carries, unix seconds.
+    pub tip_time: u32,
+}
+
+impl std::ops::Deref for AddressRead {
+    type Target = AddressWatchState;
+
+    fn deref(&self) -> &AddressWatchState {
+        &self.state
+    }
+}
+
+/// Refuses a read from a server behind what the wallet holds (`held`), as
+/// the sync of a descriptor wallet does. Far below, only a server at the
+/// chain's own tip is followed ([`follows_far_below`]). Closer, one whose
+/// tip is under a confirmation the wallet holds, and that does not give
+/// that transaction in a block, has not read that far yet: taking its word
+/// would lose the payment. A reorganisation that moved the payment is
+/// followed as soon as the server proves it in another block, or its chain
+/// is as high as the payment was.
+pub(crate) fn refuse_behind(
+    network: Network,
+    held: &AddressWatchState,
+    read: &AddressRead,
+    now: u64,
+) -> Result<(), Fault> {
+    // Past any height a chain can have reached, a server made it up.
+    let limit = height_limit(network, now);
+    let confirmed: Vec<(&str, u32)> = held
+        .txs
+        .iter()
+        .filter_map(|tx| Some((tx.txid.as_str(), tx.height?)))
+        .filter(|(_, height)| *height <= limit)
+        .collect();
+    let highest = confirmed
+        .iter()
+        .map(|(_, height)| *height)
+        .chain([held.tip_height].into_iter().filter(|tip| *tip <= limit))
+        .max()
+        .unwrap_or_default();
+    let tip = read.tip_height;
+    if highest > tip.saturating_add(TIP_LAG_MAX) {
+        return if follows_far_below(network, highest, tip, read.tip_time, now) {
+            Ok(())
+        } else {
+            Err(Fault::other(FAR_BEHIND))
+        };
+    }
+    let listed: HashSet<&str> = read
+        .txs
+        .iter()
+        .filter(|tx| tx.height.is_some())
+        .map(|tx| tx.txid.as_str())
+        .collect();
+    match confirmed
+        .iter()
+        .any(|(txid, height)| *height > tip && !listed.contains(txid))
+    {
+        true => Err(Fault::other(BEHIND)),
+        false => Ok(()),
+    }
+}
 
 /// The coins of the address that were spent by a transaction nobody named:
 /// paid by one of `read`, what the server gave, or of `held`, what the

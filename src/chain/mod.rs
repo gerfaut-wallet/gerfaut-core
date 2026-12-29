@@ -37,6 +37,7 @@ pub(crate) use fault::{Fault, FaultKind, IoOutage};
 use crate::error::{CoreError, CoreResult};
 use crate::network::Network;
 use crate::wallet::AddressWatchState;
+use address::AddressRead;
 
 /// Where a wallet's chain data comes from.
 ///
@@ -1146,16 +1147,17 @@ pub(crate) async fn fetch_address_state(
     address: &str,
     network: Network,
     proxy: Option<&str>,
-    held: &[crate::wallet::AddressTx],
+    held: &AddressWatchState,
     told: Option<&electrum::status::Told>,
     spare: &Spare,
-) -> Result<Option<AddressWatchState>, Fault> {
-    match endpoint {
+) -> Result<Option<AddressRead>, Fault> {
+    let txs = &held.txs;
+    let read = match endpoint {
         Endpoint::Esplora(url) => {
             let client = esplora::client_for_run(url, proxy)?;
             within(
                 scan_deadline(endpoint),
-                esplora::fetch_address_state(&client, address, network, held),
+                esplora::fetch_address_state(&client, address, network, txs),
             )
             .await
             .map(Some)
@@ -1163,11 +1165,15 @@ pub(crate) async fn fetch_address_state(
         Endpoint::Electrum(target) => {
             within(
                 scan_deadline(endpoint),
-                electrum::address::fetch_state(target, address, network, proxy, held, told, spare),
+                electrum::address::fetch_state(target, address, network, proxy, txs, told, spare),
             )
             .await
         }
+    }?;
+    if let Some(read) = &read {
+        address::refuse_behind(network, held, read, crate::now_secs())?;
     }
+    Ok(read)
 }
 
 // --- what is sent ----------------------------------------------------------
@@ -1602,7 +1608,9 @@ pub(crate) async fn tip_height(
         Endpoint::Esplora(url) => {
             let client = esplora::client(url, proxy).map_err(Failure::Transport)?;
             let height = if network == Network::Mainnet {
-                esplora::sync::proven_tip(&client, network).await
+                esplora::sync::proven_tip(&client, network)
+                    .await
+                    .map(|(tip, _)| tip)
             } else {
                 client.height().await.and_then(|height| {
                     if height > height_limit(network, crate::now_secs()) {
