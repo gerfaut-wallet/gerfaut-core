@@ -1095,6 +1095,74 @@ async fn a_certificate_is_not_asked_of_wallet_material() {
     }
 }
 
+/// 0.1.1 stored a key in hex typed as a server or as the Tor proxy. Its
+/// vault opens with every setting where it was, and the server is refused
+/// before anything looks it up, without the key in the words.
+#[tokio::test]
+async fn a_key_stored_as_a_server_by_0_1_1_opens_and_goes_nowhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let hex = "0123456789abcdef".repeat(4);
+    let server = BackendConfig::CustomElectrum {
+        url: format!("ssl://{hex}:50002"),
+        own_node: true,
+    };
+    let proxy = Some(format!("{hex}:9050"));
+    {
+        let manager = manager(dir.path()).await;
+        manager
+            .state
+            .lock()
+            .await
+            .commit(|payload| {
+                payload
+                    .settings
+                    .backends
+                    .insert(Network::Signet, server.clone());
+                payload.settings.tor.socks_proxy = proxy.clone();
+                Ok(())
+            })
+            .unwrap();
+    }
+    let manager = manager(dir.path()).await;
+    let settings = manager.settings().await;
+    assert_eq!(settings.backends[&Network::Signet], server);
+    assert_eq!(settings.tor.socks_proxy, proxy);
+    let error = manager
+        .check_backend(Network::Signet)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("looks like a key"), "{error}");
+    assert!(!error.contains(&hex), "{error}");
+    // Another server takes its place as usual.
+    let own = BackendConfig::CustomElectrum {
+        url: "tcp://127.0.0.1:9".to_owned(),
+        own_node: true,
+    };
+    manager
+        .set_backend(Network::Signet, own.clone())
+        .await
+        .unwrap();
+    assert_eq!(manager.settings().await.backends[&Network::Signet], own);
+}
+
+/// The form asks for a certificate with what was typed: a key broken in
+/// two, or in the place of the port, is no host to report on.
+#[tokio::test]
+async fn a_broken_key_is_not_reported_as_a_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let half = "0123456789abcdef".repeat(2);
+    for url in [
+        format!("ssl://node.example.org:{half}{half}"),
+        format!("ssl://{half}|{half}:50002"),
+        format!("ssl://[{half}\u{200b}{half}]:50002"),
+    ] {
+        let error = manager.inspect_certificate(&url).await.unwrap_err();
+        assert!(!error.to_string().contains(&half), "{url}: {error}");
+    }
+}
+
 /// A seed phrase or a private key typed into the host field, port and
 /// all, is refused as private material by every call the settings
 /// screen makes with it, quoted by none, and stored by none.
