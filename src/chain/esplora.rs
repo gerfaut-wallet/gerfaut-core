@@ -761,6 +761,9 @@ pub(crate) struct HistoryRound {
     /// Txid to pass as `from` to fetch the next round; `None` when the
     /// history is exhausted.
     pub cursor: Option<String>,
+    /// Confirmed transactions the server counts of the address, in this
+    /// round or not.
+    pub total: usize,
     /// Those of the round it did not prove, listed without their height.
     pub unproven: usize,
 }
@@ -788,7 +791,7 @@ pub(crate) async fn fetch_address_state(
         network,
         tip_height,
         None,
-        Some(stats.chain_stats.tx_count as usize),
+        stats.chain_stats.tx_count as usize,
         held,
     )
     .await?;
@@ -816,6 +819,7 @@ pub(crate) async fn fetch_address_state(
 
     Ok(AddressRead {
         tip_time,
+        confirmed: round.total.saturating_sub(round.unproven),
         state: AddressWatchState {
             txs: round.txs,
             utxos,
@@ -1059,6 +1063,7 @@ pub(crate) async fn fetch_address_history(
         .map_err(|_| format!("invalid history cursor: {from}"))?;
     check_network(client, network).await?;
     let (tip, _) = sync::proven_tip(client, network).await?;
+    let total = client.address_stats(&address).await?.chain_stats.tx_count as usize;
     history_round(
         client,
         &address,
@@ -1066,7 +1071,7 @@ pub(crate) async fn fetch_address_history(
         network,
         tip,
         Some(from),
-        None,
+        total,
         &[],
     )
     .await
@@ -1132,9 +1137,11 @@ async fn history_round(
     network: Network,
     tip: u32,
     from: Option<Txid>,
-    confirmed_total: Option<usize>,
+    total: usize,
     held: &[AddressTx],
 ) -> Result<HistoryRound, Fault> {
+    // An older round starts who knows how far down the count.
+    let whole = from.is_none().then_some(total);
     let known: std::collections::HashMap<&str, Option<u32>> = held
         .iter()
         .map(|tx| (tx.txid.as_str(), tx.height))
@@ -1191,18 +1198,19 @@ async fn history_round(
     let mut cursor: Option<String> = None;
     let mut pages = 1usize;
     loop {
-        // The whole history is in hand: `confirmed_total` counts it from
-        // the address stats, so no probing request is needed.
-        if let Some(total) = confirmed_total
-            && confirmed_so_far >= total
-        {
+        // The whole history is in hand: the address stats count it, so no
+        // probing request is needed.
+        if whole.is_some_and(|total| confirmed_so_far >= total) {
             break;
         }
         let Some(last_seen) = last else {
+            if whole.is_some() {
+                return Err(Fault::other(crate::chain::CUT_SHORT));
+            }
             break;
         };
         if all_held
-            && let Some(total) = confirmed_total
+            && let Some(total) = whole
             && let Some(filled) = fill_from_held(client, &mut txs, held, confirmed_so_far, total)?
         {
             confirmed_so_far += filled;
@@ -1222,6 +1230,11 @@ async fn history_round(
         let mut page = client.address_txs(address, Some(last_seen)).await?;
         pages += 1;
         if page.is_empty() {
+            // The pages ended before the count did: the rest would be
+            // left out without a word.
+            if whole.is_some() {
+                return Err(Fault::other(crate::chain::CUT_SHORT));
+            }
             break;
         }
         name_coins(client, our_script, network, held, &mut page).await?;
@@ -1257,6 +1270,7 @@ async fn history_round(
     Ok(HistoryRound {
         txs,
         cursor,
+        total,
         unproven,
     })
 }

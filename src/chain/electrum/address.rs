@@ -231,6 +231,7 @@ pub(crate) async fn state_in_rounds_of(
     spare.give_back(loan);
     Ok(Some(AddressRead {
         tip_time,
+        confirmed: confirmed_in(&listed).saturating_sub(unsure.len()),
         state: AddressWatchState {
             txs,
             utxos,
@@ -239,6 +240,11 @@ pub(crate) async fn state_in_rounds_of(
             history_cursor: cursor,
         },
     }))
+}
+
+/// How many confirmed transactions a history lists.
+fn confirmed_in(listed: &HashMap<Txid, Option<u32>>) -> usize {
+    listed.values().filter(|height| height.is_some()).count()
 }
 
 /// The unconfirmed transactions a history lists past those of the round.
@@ -320,6 +326,7 @@ async fn history_in_rounds_of(
     Ok(HistoryRound {
         txs,
         cursor,
+        total: confirmed_in(&first_heights(&history)),
         unproven: unsure.len(),
     })
 }

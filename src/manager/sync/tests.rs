@@ -254,6 +254,38 @@ fn an_older_transaction_left_unproven_is_read_again() {
     assert_eq!(after_a_sync(held(&["dd"]), None), whole("new aa bb"));
 }
 
+/// A list held as whole that lacks one the server counts, below the round
+/// of the sync: the round alone is kept, and "load older" goes on from it.
+/// One the round could not prove is not counted.
+#[test]
+fn a_list_short_of_the_servers_count_is_not_whole() {
+    let after_a_sync = |held: &[(&str, u32)], confirmed: usize| {
+        let previous = AddressWatchState {
+            txs: held
+                .iter()
+                .map(|(txid, height)| tx(txid, Some(*height)))
+                .collect(),
+            ..Default::default()
+        };
+        let mut fresh = AddressWatchState {
+            txs: vec![tx("new", None), tx("aa", Some(900)), tx("bb", Some(500))],
+            history_cursor: Some("bb".to_owned()),
+            truncated: true,
+            ..Default::default()
+        };
+        keep_whole_history(&mut fresh, &previous, confirmed);
+        assert_eq!(fresh.truncated, fresh.history_cursor.is_some());
+        let ids: Vec<String> = fresh.txs.into_iter().map(|tx| tx.txid).collect();
+        (ids.join(" "), fresh.history_cursor)
+    };
+    let held = [("aa", 900), ("bb", 500), ("dd", 100)];
+    assert_eq!(after_a_sync(&held, 3), ("new aa bb dd".to_owned(), None));
+    assert_eq!(
+        after_a_sync(&held, 4),
+        ("new aa bb".to_owned(), Some("bb".to_owned()))
+    );
+}
+
 /// A sync of the watched [`ADDRESS`](crate::testkit::ADDRESS), its rounds
 /// two transactions long.
 async fn sync_in_rounds_of_two(manager: &WalletManager, id: &str) {
@@ -286,6 +318,7 @@ async fn sync_in_rounds_of_two(manager: &WalletManager, id: &str) {
         &mut state,
         &record.meta,
         watch.state,
+        watch.confirmed,
         &endpoint,
         Instant::now(),
         true,

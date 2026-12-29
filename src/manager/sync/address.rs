@@ -1,6 +1,6 @@
 //! Syncs of a watched address, the same transactions on a server of each
 //! protocol: a server behind the wallet, spends the server leaves off its
-//! lists.
+//! lists, histories cut short.
 
 use std::collections::HashSet;
 
@@ -254,4 +254,52 @@ async fn a_spend_waiting_behind_many_payments_is_listed() {
         assert_eq!(wallet.sync().await.unwrap().balance.confirmed, 60_000);
         assert_eq!(wallet.shown().await.txs.len(), 62, "{}", wallet.protocol);
     }
+}
+
+/// A server that stops listing before the end of the history it counts
+/// does not make the list whole: "load older" fails, as a sync does, and
+/// may be asked again.
+#[tokio::test]
+async fn a_history_cut_short_is_never_said_whole() {
+    let servers = Servers::start().await;
+    let paid: Vec<Mined> = (0..60)
+        .map(|n| (payment(n, 1_000), Some(400 + n)))
+        .collect();
+    servers.show(500, &paid);
+    let wallet = servers.wallets().await.remove(1);
+    // The list as a round that stopped at the fortieth leaves it.
+    let mut state = wallet.manager.state.lock().await;
+    let record = crate::manager::find_record_mut(&mut state.payload, &wallet.id).unwrap();
+    let watch = record.address_state.as_mut().unwrap();
+    watch.txs.truncate(40);
+    watch.history_cursor = Some(watch.txs[39].txid.clone());
+    watch.truncated = true;
+    drop(state);
+    let listed = async || {
+        let shown = wallet.shown().await;
+        assert_eq!(shown.balance.total, 60_000);
+        (shown.txs.len(), shown.truncated)
+    };
+    let stops_at = |at: Option<usize>| servers.esplora.state.lock().unwrap().listed_up_to = at;
+    let load = async || wallet.manager.load_more_history(&wallet.id).await;
+    assert_eq!(listed().await, (40, true));
+
+    // Nothing below.
+    stops_at(Some(40));
+    let error = load().await.unwrap_err().to_string();
+    assert!(error.contains(crate::chain::CUT_SHORT), "{error}");
+    let error = wallet.sync().await.unwrap_err().to_string();
+    assert!(error.contains(crate::chain::CUT_SHORT), "{error}");
+    assert_eq!(listed().await, (40, true));
+
+    // Some of it: what came is kept, the rest is still to read.
+    stops_at(Some(50));
+    assert_eq!(load().await.unwrap(), 10);
+    assert_eq!(listed().await, (50, true));
+
+    stops_at(None);
+    assert_eq!(load().await.unwrap(), 10);
+    assert_eq!(listed().await, (60, false));
+    wallet.sync().await.unwrap();
+    assert_eq!(listed().await, (60, false));
 }

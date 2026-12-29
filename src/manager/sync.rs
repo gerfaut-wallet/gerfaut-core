@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::chain::tor::TorUse;
-use crate::chain::{self, Endpoint, Spare};
+use crate::chain::{self, Endpoint, Fault, Spare};
 use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::network::Network;
 use crate::now_secs;
@@ -574,8 +574,15 @@ impl WalletManager {
                 Err(detail) => attempts.failed(endpoint, &detail),
                 Ok(Some(read)) => {
                     let mut state = self.state.lock().await;
-                    let report =
-                        apply_address_state(&mut state, meta, read.state, endpoint, started, true)?;
+                    let report = apply_address_state(
+                        &mut state,
+                        meta,
+                        read.state,
+                        read.confirmed,
+                        endpoint,
+                        started,
+                        true,
+                    )?;
                     drop(state);
                     self.answered_after(endpoint, &attempts.down);
                     return Ok((report, endpoint.clone()));
@@ -688,8 +695,21 @@ impl WalletManager {
                         .filter(|tx| !known.contains(&tx.txid))
                         .collect();
                     let added = fresh.len() as u32;
+                    // The end of the history, and the server counts more
+                    // than the list holds.
+                    let short =
+                        round.cursor.is_none() && watch.txs.len() + fresh.len() < round.total;
+                    if short && fresh.is_empty() {
+                        drop(state);
+                        attempts.failed(endpoint, &Fault::other(chain::CUT_SHORT));
+                        continue;
+                    }
                     watch.txs.extend(fresh);
                     watch.history_cursor = round.cursor;
+                    if short {
+                        // The gap is above: an earlier version left it.
+                        start_over(watch);
+                    }
                     watch.truncated = watch.history_cursor.is_some();
                     let tx_count = watch.txs.len() as u32;
                     record.meta.cached.tx_count = tx_count;
@@ -962,6 +982,7 @@ fn apply_address_state(
     state: &mut ManagerState,
     meta: &StoredMeta,
     mut watch: AddressWatchState,
+    confirmed: usize,
     endpoint: &Endpoint,
     started: Instant,
     complete: bool,
@@ -986,7 +1007,7 @@ fn apply_address_state(
         .address_state
         .as_ref()
     {
-        keep_older_history(&mut watch, previous);
+        keep_whole_history(&mut watch, previous, confirmed);
     }
     let tx_count_after = watch.txs.len() as u32;
     let now = now_secs();
@@ -1336,6 +1357,46 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
         None => previous.history_cursor.clone(),
     };
     watch.truncated = watch.history_cursor.is_some();
+}
+
+/// [`keep_older_history`], held to the count of the server: `confirmed`
+/// transactions make up the whole history. A list that would say it is
+/// whole with fewer, a server having cut it short once or an earlier
+/// version having lost one, keeps the round alone, and goes on from its
+/// cursor: "load older" reads the rest again.
+fn keep_whole_history(
+    watch: &mut AddressWatchState,
+    previous: &AddressWatchState,
+    confirmed: usize,
+) {
+    let cursor = watch.history_cursor.clone();
+    keep_older_history(watch, previous);
+    let listed = watch.txs.iter().filter(|tx| tx.height.is_some()).count();
+    if watch.history_cursor.is_none()
+        && listed < confirmed
+        && let Some(cursor) = cursor
+        && let Some(last) = watch.txs.iter().position(|tx| tx.txid == cursor)
+    {
+        watch.txs.truncate(last + 1);
+        watch.history_cursor = Some(cursor);
+        watch.truncated = true;
+    }
+}
+
+/// Cuts a list that lacks a transaction somewhere back to the round a sync
+/// reads, for "load older" to read all that follows again.
+fn start_over(watch: &mut AddressWatchState) {
+    let round = watch
+        .txs
+        .iter()
+        .enumerate()
+        .filter(|(_, tx)| tx.height.is_some())
+        .take(chain::electrum::address::CONFIRMED_PER_ROUND)
+        .last();
+    if let Some((last, tx)) = round {
+        watch.history_cursor = Some(tx.txid.clone());
+        watch.txs.truncate(last + 1);
+    }
 }
 
 /// Where "load older" reads on from in a list that ends at `cursor`: the

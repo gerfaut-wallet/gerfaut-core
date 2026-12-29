@@ -271,6 +271,11 @@ pub(crate) const BEHIND: &str = "the server is behind a confirmation the wallet 
 /// is refused with ([`follows_far_below`]).
 pub(crate) const FAR_BEHIND: &str = "the server is far behind the wallet, its tip no recent block";
 
+/// What a server that stops listing a history before the end it counts is
+/// refused with.
+pub(crate) const CUT_SHORT: &str =
+    "the server lists fewer transactions of this address than it counts";
+
 /// How old, by the device's clock, the tip of a server far below the
 /// wallet's may be for the server to be followed: six hours. A block's
 /// time may sit an hour or two behind the moment it was found, as

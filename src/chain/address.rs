@@ -18,6 +18,10 @@ pub(crate) struct AddressRead {
     pub state: AddressWatchState,
     /// The time the server's tip carries, unix seconds.
     pub tip_time: u32,
+    /// Confirmed transactions the server counts of the address, less those
+    /// of the round it did not prove: what a list that says it is whole
+    /// holds confirmed.
+    pub confirmed: usize,
 }
 
 impl std::ops::Deref for AddressRead {
