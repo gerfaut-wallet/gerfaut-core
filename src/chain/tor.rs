@@ -610,11 +610,12 @@ async fn resolve_with(
 
 /// Whether a SOCKS5 proxy answers at `address`: connect, offer "no
 /// authentication", expect it accepted. Anything else, silence past the
-/// budget included, is a no. So is an onion or a Bitcoin address, or what looks like a key, kept from before [`parse_socks_address`] refused one, without a
+/// budget included, is a no. So is an onion or a Bitcoin address, a seed phrase, or what looks like a key, kept from before [`parse_socks_address`] refused one, without a
 /// look at it: the connection would ask the system resolver for its name.
 pub(crate) async fn probe(address: &str) -> bool {
     if names_an_onion(address)
         || names_a_key(address)
+        || super::connect::refuse_typed_secret(address, "tor proxy").is_err()
         || names_in(address).any(|name| super::connect::wallet_material(name).is_some())
     {
         return false;
@@ -819,13 +820,15 @@ fn names_a_key(address: &str) -> bool {
     super::connect::host_is_key_long(address) || names_in(address).any(super::connect::key_long)
 }
 
-/// The proxy's address as an error says it: not a key kept from before
-/// [`parse_socks_address`] refused one.
+/// The proxy's address as an error says it: not a key or a seed phrase,
+/// broken or whole, kept from before [`parse_socks_address`] refused one.
 fn shown(address: &str) -> &str {
-    if names_a_key(address) {
-        "the address in the settings"
-    } else {
+    if super::connect::quotable(address)
+        && super::connect::refuse_typed_secret(address, "tor proxy").is_ok()
+    {
         address
+    } else {
+        "the address in the settings"
     }
 }
 
@@ -887,6 +890,9 @@ pub fn parse_socks_address(value: &str) -> CoreResult<String> {
                 "an IPv6 address goes between brackets, as in [::1]:9050",
             )),
         };
+    }
+    if !bracketed && super::canonical_host(host).is_err() {
+        return Err(invalid("the host is not the name of a machine"));
     }
     Ok(value.to_owned())
 }
@@ -1533,6 +1539,7 @@ mod tests {
             "host:65536",
             "host:tor",
             "127.0.0.1 :9050",
+            "or|bot:9050",
         ] {
             assert!(
                 matches!(
@@ -1592,6 +1599,10 @@ mod tests {
         let key = format!("{}:9050", "K".repeat(52));
         let at_once = tokio::time::timeout(Duration::ZERO, probe(&key)).await;
         assert_eq!(at_once, Ok(false), "the key was looked up");
+        // Nor a seed phrase with dots between its words.
+        let seed = ["abandon"; 11].join(".") + ".about:9050";
+        let at_once = tokio::time::timeout(Duration::ZERO, probe(&seed)).await;
+        assert_eq!(at_once, Ok(false), "the seed was looked up");
         // Nor a Bitcoin address, stored by the same versions.
         let coin = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq:9050";
         let at_once = tokio::time::timeout(Duration::ZERO, probe(coin)).await;
@@ -1603,13 +1614,17 @@ mod tests {
     #[tokio::test]
     async fn a_key_kept_as_a_proxy_is_not_quoted() {
         let key = format!("{}:9050", "0123456789abcdef".repeat(4));
-        for (mode, trusted) in [
-            (TorMode::System, true),
-            (TorMode::Auto, true),
-            (TorMode::Auto, false),
+        let broken = format!("{0}|{0}:9050", "0123456789abcdef".repeat(2));
+        let seed = ["abandon"; 11].join(".") + ".about:9050";
+        for (key, mode, trusted) in [
+            (&key, TorMode::System, true),
+            (&key, TorMode::Auto, true),
+            (&key, TorMode::Auto, false),
+            (&broken, TorMode::System, true),
+            (&seed, TorMode::System, true),
         ] {
             let error = resolve_with(
-                &settings(mode, Some(&key)),
+                &settings(mode, Some(key)),
                 trusted,
                 probe,
                 this_account,
@@ -1652,6 +1667,7 @@ mod tests {
             format!("socks5h://{seed}:9050"),
             format!("{}:9050", seed.replace(' ', "%20")),
             format!("{}:9050", seed.replace(' ', "-")),
+            format!("A{}:9050", seed[1..].replace(' ', ".")),
             format!("{tprv}:9050"),
             format!("{wif}:9150"),
         ] {

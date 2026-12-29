@@ -292,7 +292,7 @@ pub(crate) fn host_is_key_long(text: &str) -> bool {
         // The parser drops what does not show, such as a soft hyphen in
         // the middle of a key.
         key_long(host) || super::canonical_host(host).is_ok_and(|host| key_long(&host))
-    })
+    }) || super::host_of(text).as_deref().is_some_and(key_long)
 }
 
 /// Whether a name may be a private key that the check on keys lets
@@ -315,9 +315,15 @@ pub(crate) fn quotable(address: &str) -> bool {
     address.chars().filter(char::is_ascii_alphanumeric).count() < KEY_LEN
 }
 
-/// What a refusal calls the `part` of `address` it is about.
+/// What a refusal calls the `part` of `address` it is about. A part
+/// too short to be half a key is always said, such as the wrong port
+/// after an onion address.
 fn named<'a>(address: &str, part: &'a str) -> &'a str {
-    if quotable(address) { part } else { "this" }
+    if quotable(address) || part.len() < 10 {
+        part
+    } else {
+        "this"
+    }
 }
 
 /// Refuses an address typed by hand that holds a secret: a private key
@@ -334,10 +340,6 @@ pub(crate) fn refuse_typed_secret(text: &str, kind: &'static str) -> CoreResult<
     for form in [text, &decoded] {
         crate::input::reject_private_material(form)?;
         crate::input::reject_private_material(typed_words(form))?;
-        // The words of a seed phrase between dots or dashes: no server
-        // is named by twelve short words and nothing else.
-        let words = typed_words(form).replace(|c: char| !c.is_ascii_alphanumeric(), " ");
-        crate::input::reject_private_material(&words)?;
     }
     if text.trim().contains(char::is_whitespace)
         || typed_words(&decoded).contains(char::is_whitespace)
@@ -347,6 +349,13 @@ pub(crate) fn refuse_typed_secret(text: &str, kind: &'static str) -> CoreResult<
             detail: "the address has a space in it".to_owned(),
         });
     }
+    // The words of a seed phrase between dots or dashes: no server is
+    // named by twelve short words and nothing else. The first may have a
+    // capital, which no host keeps.
+    let words = typed_words(&decoded)
+        .replace(|c: char| !c.is_ascii_alphanumeric(), " ")
+        .to_ascii_lowercase();
+    crate::input::reject_private_material(&words)?;
     Ok(())
 }
 
@@ -1071,6 +1080,7 @@ mod tests {
             let esplora = [
                 format!("https://{key}"),
                 format!("https://{key}/api"),
+                format!("https:///{key}/api"),
                 format!("http://{key}:3000/api"),
             ];
             let typed = electrum
@@ -1169,7 +1179,8 @@ mod tests {
         }
         // A seed phrase typed with something else than spaces is one.
         for mark in [".", "-", "_", ","] {
-            let seed = ["abandon"; 11].join(mark) + mark + "about";
+            // A phone's keyboard gives the first word a capital.
+            let seed = "Abandon".to_owned() + mark + &["abandon"; 10].join(mark) + mark + "about";
             for text in [
                 format!("ssl://{seed}:50002"),
                 format!("ssl://[{seed}:50002]:50002"),
@@ -1194,6 +1205,14 @@ mod tests {
                 "node.example.org:50002:50002 has more than one colon",
             ),
             ("ssl://node.example.org:99999", "99999 is not a port number"),
+            (
+                "tcp://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:500001",
+                "500001 is not a port number",
+            ),
+            (
+                "ws://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:50001",
+                "ws:// is not an address",
+            ),
             (
                 "ssl://evil.com\\.onion:50002",
                 "evil.com\\.onion is not a host name",
