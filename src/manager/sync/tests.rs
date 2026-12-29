@@ -97,6 +97,45 @@ fn an_older_transaction_read_again_replaces_the_one_held() {
     assert_eq!(fresh.history_cursor.as_deref(), Some("dd"));
 }
 
+/// One an earlier version kept without the coin it spends, past the round,
+/// is read again too: the list stops above it, for "load older" to go on
+/// from there. A coinbase spends no coin, and stays.
+#[test]
+fn an_older_spend_kept_without_its_coin_is_read_again() {
+    let without_coin = |txid: &str, height: u32, coinbase: bool| {
+        let mut extras = crate::wallet::tx_extras::analyze(
+            &crate::testkit::transaction(&[crate::testkit::nowhere(0xee, height)], &[]),
+            |_| None,
+        );
+        extras.is_coinbase = coinbase;
+        AddressTx {
+            inputs: vec![crate::wallet::snapshot::TxIo::default()],
+            extras: Some(extras),
+            ..tx(txid, Some(height))
+        }
+    };
+    let previous = AddressWatchState {
+        txs: vec![
+            tx("aa", Some(900)),
+            without_coin("mined", 500, true),
+            without_coin("spend", 300, false),
+            tx("dd", Some(100)),
+        ],
+        ..Default::default()
+    };
+    let mut fresh = AddressWatchState {
+        txs: vec![tx("aa", Some(900))],
+        history_cursor: Some("aa".to_owned()),
+        truncated: true,
+        ..Default::default()
+    };
+    keep_older_history(&mut fresh, &previous);
+    let ids: Vec<&str> = fresh.txs.iter().map(|t| t.txid.as_str()).collect();
+    assert_eq!(ids, ["aa", "mined"]);
+    assert_eq!(fresh.history_cursor.as_deref(), Some("mined"));
+    assert!(fresh.truncated);
+}
+
 #[test]
 fn a_replaced_transaction_is_not_resurrected() {
     // "gone" sat inside the fresh window and vanished from the chain.

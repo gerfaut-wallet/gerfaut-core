@@ -1156,7 +1156,9 @@ pub(crate) fn parse_address(address: &str, network: Network) -> Result<Address, 
 /// what the wallet holds below would come to more than the server counts,
 /// or holds one the wallet could not prove, the pages are read on. As
 /// long as no server proves that one, each sync reads down to it again,
-/// a round at most: the price of not leaving it out.
+/// a round at most: the price of not leaving it out. One an earlier
+/// version kept without its coin ([`AddressTx::lacks_a_coin`]) does not
+/// count as held, and is read again the same way, once.
 #[allow(
     clippy::too_many_arguments,
     reason = "two callers in this file, each with its own paging state; a struct would only rename them"
@@ -1176,6 +1178,11 @@ async fn history_round(
     let known: std::collections::HashMap<&str, Option<u32>> = held
         .iter()
         .map(|tx| (tx.txid.as_str(), tx.height))
+        .collect();
+    let lacking: std::collections::HashSet<&str> = held
+        .iter()
+        .filter(|tx| tx.lacks_a_coin())
+        .map(|tx| tx.txid.as_str())
         .collect();
     let held_times: std::collections::HashMap<(&str, Option<u32>), Option<u64>> = held
         .iter()
@@ -1214,7 +1221,8 @@ async fn history_round(
                 }
             }
             let tx = to_address_tx(tx, &whole, our_script, network);
-            all_held &= known.get(tx.txid.as_str()) == Some(&tx.height);
+            all_held &= known.get(tx.txid.as_str()) == Some(&tx.height)
+                && !lacking.contains(tx.txid.as_str());
             client.keep(crate::chain::held_by(&tx))?;
             txs.push(tx);
         }
@@ -1504,9 +1512,10 @@ struct SaidCoin {
 /// more than the server counts: what the wallet holds below is then not
 /// the server's history, and the pages are read on. So are they when one
 /// the round takes is held without its height, its proof having been
-/// unsure, to prove it again, and when those held do not fill the round
-/// though the server counts more: one is missing, as an earlier version
-/// dropped those it could not prove.
+/// unsure, to prove it again, or without a coin it spends, to read it
+/// again, and when those held do not fill the round though the server
+/// counts more: one is missing, as an earlier version dropped those it
+/// could not prove.
 fn fill_from_held(
     client: &Client,
     txs: &mut Vec<AddressTx>,
@@ -1533,7 +1542,8 @@ fn fill_from_held(
     let room = (HISTORY_PAGES_PER_ROUND * PAGE).saturating_sub(confirmed_so_far);
     let wanted = room.min(total - confirmed_so_far);
     let older: Vec<AddressTx> = older.into_iter().take(room).cloned().collect();
-    if older.len() < wanted || older.iter().any(|tx| tx.height.is_none()) {
+    let whole = |tx: &AddressTx| tx.height.is_some() && !tx.lacks_a_coin();
+    if older.len() < wanted || !older.iter().all(whole) {
         return Ok(None);
     }
     for tx in &older {

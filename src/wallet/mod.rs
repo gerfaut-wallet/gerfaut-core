@@ -63,6 +63,18 @@ impl AddressTx {
             .get(vout as usize)
             .is_some_and(|output| output.is_mine && output.value_sats == Some(value))
     }
+
+    /// Whether an input names neither the coin it spends nor its value,
+    /// though only a coinbase spends none. An earlier version may have
+    /// kept it so: the transaction is to be read again.
+    pub(crate) fn lacks_a_coin(&self) -> bool {
+        let coinbase = self.extras.as_ref().is_some_and(|facts| facts.is_coinbase);
+        !coinbase
+            && self
+                .inputs
+                .iter()
+                .any(|input| input.prev_txid.is_none() && input.value_sats.is_none())
+    }
 }
 
 /// One unspent output of a watched address.

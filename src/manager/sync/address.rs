@@ -17,7 +17,7 @@ use crate::testkit::{
     transaction,
 };
 use crate::wallet::AddressTx;
-use crate::wallet::snapshot::{SyncReport, WalletSnapshot};
+use crate::wallet::snapshot::{SyncReport, TxIo, WalletSnapshot};
 
 /// A transaction and the height of its block.
 type Mined = (Transaction, Option<u32>);
@@ -374,5 +374,47 @@ async fn a_gap_is_told_from_waiting_and_newer_payments() {
         let shown = wallet.shown().await;
         assert_eq!(shown.txs.len(), 64, "{}", wallet.protocol);
         assert!(!shown.truncated, "{}", wallet.protocol);
+    }
+}
+
+/// A spend an earlier version kept without the coin it spends, and so as a
+/// payment received, is read again at the next sync, wherever it stands in
+/// the list, and listed once.
+#[tokio::test]
+async fn a_spend_kept_without_its_coin_is_read_again() {
+    let servers = Servers::start().await;
+    let coin = payment(900, 50_000);
+    let spend = transaction(
+        &[OutPoint::new(coin.compute_txid(), 0)],
+        &[(&script(9), 20_000), (ADDRESS_SCRIPT, 29_000)],
+    );
+    let mut txs: Vec<Mined> = vec![(coin, Some(390)), (spend.clone(), Some(391))];
+    txs.extend((0..60).map(|n| (payment(n, 1_000), Some(400 + n))));
+    let waiting = (100..160).map(|n| (payment(n, 1_000), None));
+    let crowded: Vec<Mined> = txs.iter().cloned().chain(waiting).collect();
+    let txid = spend.compute_txid().to_string();
+    for (shown, total) in [(&txs, 89_000), (&crowded, 149_000)] {
+        servers.show(500, &txs);
+        for wallet in servers.wallets().await {
+            let mut state = wallet.manager.state.lock().await;
+            let record = crate::manager::find_record_mut(&mut state.payload, &wallet.id).unwrap();
+            let watch = record.address_state.as_mut().unwrap();
+            let line = watch.txs.iter_mut().find(|tx| tx.txid == txid).unwrap();
+            line.net_sats = 29_000;
+            line.fee_sats = None;
+            line.inputs = vec![TxIo::default()];
+            drop(state);
+            servers.show(500, shown);
+            assert_eq!(wallet.sync().await.unwrap().balance.total, total);
+            let after = wallet.shown().await;
+            let lines: Vec<(i64, bool)> = after
+                .txs
+                .iter()
+                .filter(|tx| tx.txid == txid)
+                .map(|tx| (tx.net_sats, tx.confirmations > 0))
+                .collect();
+            assert_eq!(lines, [(-21_000, true)], "{} {total}", wallet.protocol);
+            servers.show(500, &txs);
+        }
     }
 }

@@ -356,16 +356,18 @@ async fn history_in_rounds_of(
 /// was then counted as the receipt of its change. A sync refuses such a
 /// reading since ([`fetch_outputs`]); an earlier version kept it. A coin
 /// of a transaction off the history is not the address's, and only
-/// leaves the fee unknown: nothing to read again.
+/// leaves the fee unknown: nothing to read again. One read over Esplora
+/// may not even name the coin ([`AddressTx::lacks_a_coin`]).
 fn misread(tx: &AddressTx, listed: &HashSet<Txid>) -> bool {
-    tx.inputs.iter().any(|input| {
-        input.value_sats.is_none()
-            && input
-                .prev_txid
-                .as_ref()
-                .and_then(|txid| txid.parse::<Txid>().ok())
-                .is_some_and(|txid| listed.contains(&txid))
-    })
+    tx.lacks_a_coin()
+        || tx.inputs.iter().any(|input| {
+            input.value_sats.is_none()
+                && input
+                    .prev_txid
+                    .as_ref()
+                    .and_then(|txid| txid.parse::<Txid>().ok())
+                    .is_some_and(|txid| listed.contains(&txid))
+        })
 }
 
 /// The transactions held past the round that are to be read again

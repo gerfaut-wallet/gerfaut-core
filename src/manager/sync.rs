@@ -1275,7 +1275,8 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// An older transaction held without its height is one an older round
 /// could not prove, and no sync reads it again. What is kept stops above
 /// it, and the history goes on from there: "load older" reads it again,
-/// and what follows it.
+/// and what follows it. So it does above one an earlier version kept
+/// without the coin it spends ([`AddressTx::lacks_a_coin`]).
 ///
 /// What `watch` holds past the cursor are older transactions the sync
 /// read again, an earlier version having read them wrong: each takes the
@@ -1343,16 +1344,17 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
     {
         return;
     }
-    // The first one held unproven past the last the round lists. A round
-    // that read the whole history leaves none unread.
+    // The first one held unproven, or to read again, past the last the
+    // round lists. A round that read the whole history leaves none unread.
     let unproven = watch.history_cursor.as_ref().and_then(|_| {
         let past = 1 + previous
             .txs
             .iter()
             .rposition(|tx| known.contains(tx.txid.as_str()))?;
-        let first = previous.txs[past..]
-            .iter()
-            .position(|tx| tx.height.is_none())?;
+        let first = previous.txs[past..].iter().position(|tx| {
+            let read_again = reread.iter().any(|better| better.txid == tx.txid);
+            tx.height.is_none() || (tx.lacks_a_coin() && !read_again)
+        })?;
         Some(past + first)
     });
     let older: Vec<AddressTx> = previous.txs[..unproven.unwrap_or(previous.txs.len())]
