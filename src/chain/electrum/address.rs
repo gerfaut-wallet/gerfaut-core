@@ -40,6 +40,7 @@ use super::rpc::{CallError, Connection, unless_refused};
 use super::spare::Spare;
 use super::status::{Told, scripthash};
 use super::{MAX_LINE, Target};
+use crate::chain::address::{AddressRead, ListTop, spent_unseen};
 use crate::chain::esplora::{HISTORY_PAGES_PER_ROUND, HistoryRound, parse_address};
 use crate::chain::proof::{ProvenCoin, proven_coin, remember_coin};
 use crate::chain::{Fault, KEEP_MAX, Kept};
@@ -89,7 +90,7 @@ pub(crate) async fn fetch_state(
     held: &[AddressTx],
     told: Option<&Told>,
     spare: &Spare,
-) -> Result<Option<AddressWatchState>, Fault> {
+) -> Result<Option<AddressRead>, Fault> {
     state_in_rounds_of(
         target,
         address,
@@ -128,7 +129,7 @@ pub(crate) async fn state_in_rounds_of(
     held: &[AddressTx],
     told: Option<&Told>,
     spare: &Spare,
-) -> Result<Option<AddressWatchState>, Fault> {
+) -> Result<Option<AddressRead>, Fault> {
     let ours = parse_address(address, network)?.script_pubkey();
     let hash = scripthash(&ours);
     let mut loan = spare.borrow(network, target, proxy).await?;
@@ -164,6 +165,24 @@ pub(crate) async fn state_in_rounds_of(
         &listed_ids,
     )
     .await?;
+    let unlisted = past_the_waiting(&history, &round);
+    if !unlisted.is_empty() {
+        let coins = unspent
+            .iter()
+            .map(|coin| OutPoint::new(coin.tx_hash, coin.tx_pos));
+        let gone = spent_unseen(&txs, held, &coins.collect());
+        let spends = spends_among(connection, &unlisted, gone).await?;
+        let spends = read(
+            connection,
+            &spends,
+            &ours,
+            network,
+            &kept,
+            held,
+            &listed_ids,
+        );
+        txs.splice(..0, spends.await?);
+    }
     let unproven = unproven(&round, held);
 
     // The time of a block a transaction kept from `held` has already.
@@ -208,14 +227,84 @@ pub(crate) async fn state_in_rounds_of(
         tx.timestamp = tx.height.and_then(|height| times.get(&height).copied());
     }
     let utxos = coins(unspent, &listed, &txs, &past, &times)?;
+    let tip_time = loan.announced.1.time;
     spare.give_back(loan);
-    Ok(Some(AddressWatchState {
-        txs,
-        utxos,
-        tip_height: tip,
-        truncated: cursor.is_some(),
-        history_cursor: cursor,
+    Ok(Some(AddressRead {
+        tip_time,
+        confirmed: confirmed_in(&listed).saturating_sub(unsure.len()),
+        state: AddressWatchState {
+            txs,
+            utxos,
+            tip_height: tip,
+            truncated: cursor.is_some(),
+            history_cursor: cursor,
+        },
     }))
+}
+
+/// How many confirmed transactions a history lists.
+fn confirmed_in(listed: &HashMap<Txid, Option<u32>>) -> usize {
+    listed.values().filter(|height| height.is_some()).count()
+}
+
+/// The unconfirmed transactions a history lists past those of the round.
+fn past_the_waiting(history: &[Entry], round: &[Picked]) -> Vec<Txid> {
+    let mut seen: HashSet<Txid> = round.iter().map(|(txid, _)| *txid).collect();
+    history
+        .iter()
+        .filter(|entry| height_of(entry.height).is_none())
+        .map(|entry| entry.tx_hash)
+        .filter(|txid| seen.insert(*txid))
+        .collect()
+}
+
+/// The transactions among `unlisted` that spend one of `gone`, coins the
+/// address no longer has and that nothing read spends. They are read a
+/// round's worth at a time, [`CONFIRMED_PER_ROUND`] at most, until each
+/// coin has its own, and only the ones that spend are kept: without them,
+/// the list lacks what left the address.
+async fn spends_among(
+    connection: &mut Connection,
+    unlisted: &[Txid],
+    gone: Vec<OutPoint>,
+) -> Result<Vec<Picked>, Fault> {
+    let mut gone: HashSet<OutPoint> = gone.into_iter().collect();
+    let mut spends = Vec::new();
+    let unlisted = &unlisted[..unlisted.len().min(CONFIRMED_PER_ROUND)];
+    for txids in unlisted.chunks(MEMPOOL_PER_ROUND) {
+        if gone.is_empty() {
+            break;
+        }
+        for tx in fetch_txs(connection, txids).await? {
+            let before = gone.len();
+            for input in &tx.input {
+                gone.remove(&input.previous_output);
+            }
+            if gone.len() < before {
+                spends.push((tx.compute_txid(), None));
+            }
+        }
+    }
+    Ok(spends)
+}
+
+/// How many confirmed transactions the server lists that a list whose top
+/// is `top` was read too early to hold.
+pub(crate) async fn confirmed_above(
+    target: &Target,
+    address: &str,
+    network: Network,
+    proxy: Option<&str>,
+    top: &ListTop,
+) -> Result<usize, Fault> {
+    let ours = parse_address(address, network)?.script_pubkey();
+    let mut connection = Connection::open(target, proxy).await?;
+    check_network(&mut connection, network).await?;
+    let history = history(&mut connection, &scripthash(&ours)).await?;
+    Ok(first_heights(&history)
+        .iter()
+        .filter(|(txid, height)| height.is_some_and(|height| top.is_under(txid, height)))
+        .count())
 }
 
 async fn history_in_rounds_of(
@@ -253,7 +342,12 @@ async fn history_in_rounds_of(
             .and_then(|height| headers.get(&height))
             .map(|header| u64::from(header.time));
     }
-    Ok(HistoryRound { txs, cursor })
+    Ok(HistoryRound {
+        txs,
+        cursor,
+        total: confirmed_in(&first_heights(&history)),
+        unproven: unsure.len(),
+    })
 }
 
 /// Whether a transaction the wallet holds was read without the value of
@@ -262,16 +356,18 @@ async fn history_in_rounds_of(
 /// was then counted as the receipt of its change. A sync refuses such a
 /// reading since ([`fetch_outputs`]); an earlier version kept it. A coin
 /// of a transaction off the history is not the address's, and only
-/// leaves the fee unknown: nothing to read again.
+/// leaves the fee unknown: nothing to read again. One read over Esplora
+/// may not even name the coin ([`AddressTx::lacks_a_coin`]).
 fn misread(tx: &AddressTx, listed: &HashSet<Txid>) -> bool {
-    tx.inputs.iter().any(|input| {
-        input.value_sats.is_none()
-            && input
-                .prev_txid
-                .as_ref()
-                .and_then(|txid| txid.parse::<Txid>().ok())
-                .is_some_and(|txid| listed.contains(&txid))
-    })
+    tx.lacks_a_coin()
+        || tx.inputs.iter().any(|input| {
+            input.value_sats.is_none()
+                && input
+                    .prev_txid
+                    .as_ref()
+                    .and_then(|txid| txid.parse::<Txid>().ok())
+                    .is_some_and(|txid| listed.contains(&txid))
+        })
 }
 
 /// The transactions held past the round that are to be read again
@@ -1016,7 +1112,10 @@ mod tests {
             &Spare::default(),
         )
         .await
-        .map(|state| state.expect("nothing is set aside with no status heard"))
+        .map(|read| {
+            read.expect("nothing is set aside with no status heard")
+                .state
+        })
     }
 
     /// The state of an address on signet, `per_round` transactions a
@@ -1038,6 +1137,7 @@ mod tests {
             &Spare::default(),
         )
         .await
+        .map(|read| read.map(|read| read.state))
     }
 
     fn target(server: &FakeElectrum) -> Target {

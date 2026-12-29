@@ -147,6 +147,8 @@ impl WalletManager {
                     own_node: config.is_own_node(),
                     leaves_tor: meant_through_tor(&settings.backend_for(*network), *network)
                         && !meant_through_tor(config, *network),
+                    automatic: config.is_automatic(*network),
+                    tor: matches!(config, BackendConfig::Public { tor: true, .. }),
                 })
                 .collect(),
             electrum_hosts: plan.certs.into_keys().collect(),

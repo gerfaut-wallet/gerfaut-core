@@ -155,6 +155,13 @@ impl WalletManager {
         // The address comes from the form before it is saved: a key or
         // an address typed as its host is not looked up.
         chain::connect::refuse_wallet_material(url)?;
+        // Nor is it reported on, quoted, when it may be a broken key.
+        if !chain::connect::quotable(url) && chain::electrum::parse(url).is_err() {
+            return Err(CoreError::InvalidInput {
+                kind: "server",
+                detail: "this is not the address of an Electrum server".to_owned(),
+            });
+        }
         let host = chain::electrum::certificate_key(url);
         let pin = self
             .state

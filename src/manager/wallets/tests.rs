@@ -1130,6 +1130,7 @@ async fn a_removed_wallet_leaves_nothing_in_the_vault() {
             txid: txid(tx),
             stage: TxStage::Mempool,
             replaces: None,
+            payments: Vec::new(),
         };
         let unclaimed = |wallet_id: &str, tx| Unclaimed {
             wallet_id: wallet_id.to_owned(),

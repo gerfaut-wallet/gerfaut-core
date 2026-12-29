@@ -23,7 +23,10 @@
 //!
 //! A transaction the wallet holds is not taken again, only where it now
 //! stands. The keychains walked past what the wallet knows are read
-//! whole, as before: those scripts are empty, or new to the wallet.
+//! whole, as before: those scripts are empty, or new to the wallet. So
+//! is a script of the wallet's that a transaction read here pays, and
+//! that the plan left out ([`crate::chain::ours`]): change spent since
+//! the last sync leads to the transaction spending it.
 //!
 //! A confirmation the wallet does not hold in the same block is proven
 //! before it is taken ([`prove`]): its merkle branch, and the header of
@@ -48,6 +51,8 @@ use futures_util::future::try_join_all;
 
 use super::page::PageTx;
 use super::{Client, Counts, PAGE, PARALLEL_REQUESTS};
+use crate::chain::address::SPENDS_LOOKED_UP;
+use crate::chain::ours::Ours;
 use crate::chain::proof::{
     Branch, HeaderReads, Proof, above_the_tip, chain_to_mark, chained, chains_up_to,
     check_confirmation, esplora_chains, height, recheck, work_proves,
@@ -158,6 +163,8 @@ struct Read {
     /// Transactions the wallet expected there that the server no longer
     /// lists.
     evicted: Vec<Txid>,
+    /// Spends the server left off its list were not all looked up.
+    cut: bool,
 }
 
 /// Whether a script walked past what the wallet knows was paid: a
@@ -190,10 +197,11 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
         scans,
         stop_gap,
         reading,
-        held,
+        mut held,
         // Esplora gives no status to check a history against.
         told: _,
     } = plan;
+    let mut ours = std::mem::take(&mut held.ours);
     // Before any history, and so never past it: the tip of the answer
     // is what the wallet counts itself synced up to.
     let limit = height_limit(network, start_time);
@@ -312,9 +320,31 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
             found.take(read);
         }
     }
+    covered.extend(moved);
 
+    // Then the scripts the transactions read pay, and what those lead
+    // to: each is read once, and the last link pays none unread.
+    loop {
+        let mut paid = ours.paid_by(&found.update.txs);
+        paid.retain(|script| covered.insert(script.clone()));
+        if paid.is_empty() {
+            break;
+        }
+        for batch in paid.chunks(PARALLEL_REQUESTS) {
+            let mut reads = Vec::with_capacity(batch.len());
+            for script in batch {
+                reads.push(read_scanned(client, script, &held, meeting.height));
+            }
+            for read in try_join_all(reads).await? {
+                found.take(read);
+            }
+        }
+    }
+    ours.reveal(&mut last_active);
+
+    let set_aside = found.cut;
     let mut update = found.update;
-    check_spent(client, &held, &covered, &update).await?;
+    check_spent(client, &held, &ours, &covered, &update).await?;
     prove(client, network, server_tip, &held, start_time, &mut update).await?;
     let chain = meeting.chain(&latest, &update.anchors)?;
     Ok(Synced {
@@ -325,7 +355,7 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
         },
         orders: Vec::new(),
         drop_above: dropped,
-        set_aside: false,
+        set_aside,
         tip_time: tip_header.time,
     })
 }
@@ -368,7 +398,7 @@ async fn read_script(
         let listed_mempool = txs.len();
         let mut read = Read {
             txs,
-            evicted: Vec::new(),
+            ..Read::default()
         };
         read.evicted = evicted(&read, &facts, &stats, listed_mempool, false);
         return Ok(read);
@@ -376,12 +406,16 @@ async fn read_script(
     let (mut read, listed_mempool, whole) =
         read_pages_down_to(client, script, held, Some((&facts, &stats))).await?;
     read.evicted = evicted(&read, &facts, &stats, listed_mempool, whole);
+    if (listed_mempool as u64) < u64::from(stats.mempool_stats.tx_count) {
+        read_hidden_spends(client, script, held, &facts, &mut read).await?;
+    }
     Ok(read)
 }
 
-/// A script of a keychain walked past what the wallet knows: one the
-/// wallet already holds, in a rescan, as a script of the plan is read;
-/// any other, every page, it being empty or new to the wallet.
+/// A script of a keychain walked past what the wallet knows, or found
+/// paid outside the plan: one the wallet already holds, in a rescan, as
+/// a script of the plan is read; any other, every page, it being empty
+/// or new to the wallet.
 async fn read_scanned(
     client: &Client,
     script: &ScriptBuf,
@@ -391,9 +425,80 @@ async fn read_scanned(
     if held.scripts.contains_key(script) {
         return read_script(client, script, held, Reading::Complete, agreed_up_to).await;
     }
-    read_pages_down_to(client, script, held, None)
-        .await
-        .map(|(read, _, _)| read)
+    let (mut read, listed_mempool, _) = read_pages_down_to(client, script, held, None).await?;
+    if listed_mempool >= MEMPOOL_PAGE {
+        read_hidden_spends(client, script, held, &ScriptFacts::default(), &mut read).await?;
+    }
+    Ok(read)
+}
+
+/// Unconfirmed transactions an Esplora server lists of a script, at most:
+/// there is no page after them.
+const MEMPOOL_PAGE: usize = 50;
+
+/// Reads the spends of the script's coins that the server left off its
+/// list, too many unconfirmed transactions being on the script: each coin
+/// the wallet holds there or this reading found, and that nothing read
+/// spends, is asked for (`/tx/:txid/outspend/:vout`), and the transaction
+/// that spends it read. Without them a coin spent whole would still count
+/// in the balance. The reading is said cut when there are more coins than
+/// [`SPENDS_LOOKED_UP`], or when the server cannot say of one.
+async fn read_hidden_spends(
+    client: &Client,
+    script: &ScriptBuf,
+    held: &Held,
+    facts: &ScriptFacts,
+    read: &mut Read,
+) -> Result<(), Fault> {
+    let mut coins: BTreeSet<OutPoint> = facts.unspent.iter().copied().collect();
+    let mut spent: HashSet<OutPoint> = HashSet::new();
+    for listed in &read.txs {
+        let tx = match (&listed.whole, held.txs.get(&listed.txid)) {
+            (Some((tx, _)), _) => tx,
+            (None, Some(tx)) => tx.as_ref(),
+            (None, None) => continue,
+        };
+        spent.extend(tx.input.iter().map(|input| input.previous_output));
+        coins.extend(
+            tx.output
+                .iter()
+                .zip(0..)
+                .filter(|(output, _)| output.script_pubkey == *script)
+                .map(|(_, vout)| OutPoint::new(listed.txid, vout)),
+        );
+    }
+    let coins: Vec<OutPoint> = coins
+        .into_iter()
+        .filter(|coin| !spent.contains(coin))
+        .collect();
+    read.cut = coins.len() > SPENDS_LOOKED_UP;
+    for batch in coins[..coins.len().min(SPENDS_LOOKED_UP)].chunks(PARALLEL_REQUESTS) {
+        let statuses = try_join_all(
+            batch
+                .iter()
+                .map(|coin| client.output_status(&coin.txid, coin.vout)),
+        )
+        .await?;
+        for (coin, status) in batch.iter().zip(statuses) {
+            let spender = match status {
+                Some(status) if !status.spent => continue,
+                Some(status) => status.txid,
+                None => None,
+            };
+            let Some(spender) = spender else {
+                read.cut = true;
+                continue;
+            };
+            if read.txs.iter().any(|tx| tx.txid == spender) {
+                continue;
+            }
+            match client.spender(&spender, coin).await? {
+                Some(tx) => read.txs.extend(listed(client, vec![tx], held)?),
+                None => read.cut = true,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads the pages of a script, newest first: every page, or with
@@ -447,7 +552,7 @@ async fn read_pages_down_to(
     Ok((
         Read {
             txs,
-            evicted: Vec::new(),
+            ..Read::default()
         },
         listed_mempool,
         whole,
@@ -543,6 +648,7 @@ fn enough(txs: &[Listed], facts: &ScriptFacts, held: &Held, stats: &ScriptHashSt
 async fn check_spent(
     client: &Client,
     held: &Held,
+    ours: &Ours,
     covered: &HashSet<ScriptBuf>,
     update: &TxUpdate<ConfirmationBlockTime>,
 ) -> Result<(), Fault> {
@@ -565,7 +671,7 @@ async fn check_spent(
                 }
             }
             None if covered.contains(&said.script_pubkey)
-                || held.ours.contains(&said.script_pubkey)
+                || ours.contains(&said.script_pubkey)
                 || held.scripts.contains_key(&said.script_pubkey) =>
             {
                 unpaid
@@ -599,6 +705,8 @@ struct Found {
     start_time: u64,
     update: TxUpdate<ConfirmationBlockTime>,
     taken: HashSet<Txid>,
+    /// One of the scripts was not read whole: see [`Read::cut`].
+    cut: bool,
 }
 
 impl Found {
@@ -607,6 +715,7 @@ impl Found {
             start_time,
             update: TxUpdate::default(),
             taken: HashSet::new(),
+            cut: false,
         }
     }
 
@@ -614,6 +723,7 @@ impl Found {
     /// the ones the wallet lacks with the coins they spend, and what left
     /// the mempool.
     fn take(&mut self, read: Read) {
+        self.cut |= read.cut;
         for tx in read.txs {
             let txid = tx.txid;
             if !self.taken.insert(txid) {
@@ -750,7 +860,7 @@ pub(crate) async fn prove_confirmations(
     // raise the bound it is held to.
     if too_high(tip) {
         match proven_tip(client, network).await {
-            Ok(again) => tip = tip.max(again),
+            Ok((again, _)) => tip = tip.max(again),
             Err(fault) if fault.is_outage() => return Err(fault),
             // A tip that does not hold either is no excuse for the
             // confirmation above the first one: it is refused for that.
@@ -1089,13 +1199,14 @@ async fn prove_height(
 /// its height, under any height a chain of `network` can have reached.
 /// What a watched address counts its confirmations from: the height
 /// alone would make each as deep as a server cared to say. One request.
-pub(crate) async fn proven_tip(client: &Client, network: Network) -> Result<u32, Fault> {
+/// With it, the time that tip carries.
+pub(crate) async fn proven_tip(client: &Client, network: Network) -> Result<(u32, u32), Fault> {
     let limit = height_limit(network, crate::now_secs());
-    let (latest, _) = latest_blocks(client, network, limit).await?;
+    let (latest, header) = latest_blocks(client, network, limit).await?;
     latest
         .keys()
         .next_back()
-        .copied()
+        .map(|tip| (*tip, header.time))
         .ok_or_else(|| Fault::other("unexpected response"))
 }
 

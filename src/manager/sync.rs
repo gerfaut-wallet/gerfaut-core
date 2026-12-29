@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chain::address::ListTop;
 use crate::chain::tor::TorUse;
-use crate::chain::{self, Endpoint, Spare};
+use crate::chain::{self, Endpoint, Fault, Spare};
 use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::network::Network;
 use crate::now_secs;
@@ -243,15 +244,16 @@ impl WalletManager {
     /// are tried in order until one answers, the server of a running
     /// live watch first: see `sync_wallet_read`.
     ///
-    /// Every revealed script is looked at, and nothing the wallet holds
-    /// is fetched again. An Electrum server is asked for the history of
-    /// each script, a list of txids cheaper than any check. An Esplora
-    /// server is asked for the counters of each script first, and for
-    /// its history only when they moved; the first sync of a wallet
-    /// since the vault was opened, and one a day after that, also lists
-    /// the unconfirmed transactions of each script that has some, since
-    /// a replacement paying the same amount leaves the counters as they
-    /// were.
+    /// Every revealed script is looked at, and those a transaction found
+    /// on the way pays, change spent again on another device among them;
+    /// nothing the wallet holds is fetched again. An Electrum server is
+    /// asked for the history of each script, a list of txids cheaper than
+    /// any check. An Esplora server is asked for the counters of each
+    /// script first, and for its history only when they moved; the first
+    /// sync of a wallet since the vault was opened, and one a day after
+    /// that, also lists the unconfirmed transactions of each script that
+    /// has some, since a replacement paying the same amount leaves the
+    /// counters as they were.
     pub async fn sync_wallet(&self, id: &str) -> CoreResult<SyncReport> {
         self.sync_wallet_with(id, &Spare::default()).await
     }
@@ -550,12 +552,11 @@ impl WalletManager {
         let mut attempts = Attempts::default();
         // What the wallet holds: what the server lists as it was is not
         // read again.
-        let held: Vec<AddressTx> = {
+        let held: AddressWatchState = {
             let state = self.state.lock().await;
             find_record(&state.payload, &meta.id)?
                 .address_state
-                .as_ref()
-                .map(|watch| watch.txs.clone())
+                .clone()
                 .unwrap_or_default()
         };
         for endpoint in endpoints {
@@ -572,10 +573,17 @@ impl WalletManager {
             .await;
             match fetched {
                 Err(detail) => attempts.failed(endpoint, &detail),
-                Ok(Some(watch)) => {
+                Ok(Some(read)) => {
                     let mut state = self.state.lock().await;
-                    let report =
-                        apply_address_state(&mut state, meta, watch, endpoint, started, true)?;
+                    let report = apply_address_state(
+                        &mut state,
+                        meta,
+                        read.state,
+                        read.confirmed,
+                        endpoint,
+                        started,
+                        true,
+                    )?;
                     drop(state);
                     self.answered_after(endpoint, &attempts.down);
                     return Ok((report, endpoint.clone()));
@@ -632,7 +640,8 @@ impl WalletManager {
                 let cursor = watch.history_cursor.clone()?;
                 let start = block_start(watch, &cursor).to_owned();
                 let held: HashSet<String> = watch.txs.iter().map(|tx| tx.txid.clone()).collect();
-                Some((cursor, start, held))
+                let mined = mined(&watch.txs);
+                Some((cursor, start, held, mined.len(), ListTop::of(mined)))
             });
             let (config, certs) = state.chain_setup(record.meta.network);
             (record.meta.clone(), config, certs, end)
@@ -643,7 +652,7 @@ impl WalletManager {
                 detail: "descriptor wallets already carry their full history".to_owned(),
             });
         };
-        let Some((cursor, start, held)) = end else {
+        let Some((cursor, start, held, confirmed, top)) = end else {
             return Ok(Some(0));
         };
         let endpoints = self.sync_endpoints(&meta, &config, &certs, None)?;
@@ -669,6 +678,25 @@ impl WalletManager {
             {
                 round = older(&cursor).await;
             }
+            // The end of the history, with more counted than the list holds:
+            // what confirmed since the last sync is for the next one to read.
+            if let (Ok(read), Some(top)) = (&mut round, &top)
+                && read.cursor.is_none()
+                && confirmed
+                    + read
+                        .txs
+                        .iter()
+                        .filter(|tx| !held.contains(&tx.txid))
+                        .count()
+                    < read.total
+            {
+                let above =
+                    chain::confirmed_above(endpoint, address, meta.network, proxy.as_deref(), top);
+                match above.await {
+                    Ok(above) => read.total = read.total.saturating_sub(above),
+                    Err(detail) => round = Err(detail),
+                }
+            }
             match round {
                 Err(detail) => attempts.failed(endpoint, &detail),
                 Ok(round) => {
@@ -688,8 +716,21 @@ impl WalletManager {
                         .filter(|tx| !known.contains(&tx.txid))
                         .collect();
                     let added = fresh.len() as u32;
+                    // The end of the history, and the server counts more
+                    // confirmed up to the top of the list than it holds.
+                    let short = round.cursor.is_none()
+                        && mined(&watch.txs).len() + fresh.len() < round.total;
+                    if short && fresh.is_empty() {
+                        drop(state);
+                        attempts.failed(endpoint, &Fault::other(chain::CUT_SHORT));
+                        continue;
+                    }
                     watch.txs.extend(fresh);
                     watch.history_cursor = round.cursor;
+                    if short {
+                        // The gap is above: an earlier version left it.
+                        start_over(watch);
+                    }
                     watch.truncated = watch.history_cursor.is_some();
                     let tx_count = watch.txs.len() as u32;
                     record.meta.cached.tx_count = tx_count;
@@ -962,6 +1003,7 @@ fn apply_address_state(
     state: &mut ManagerState,
     meta: &StoredMeta,
     mut watch: AddressWatchState,
+    confirmed: usize,
     endpoint: &Endpoint,
     started: Instant,
     complete: bool,
@@ -986,7 +1028,7 @@ fn apply_address_state(
         .address_state
         .as_ref()
     {
-        keep_older_history(&mut watch, previous);
+        keep_whole_history(&mut watch, previous, confirmed);
     }
     let tx_count_after = watch.txs.len() as u32;
     let now = now_secs();
@@ -1233,7 +1275,8 @@ fn config_label(endpoints: &[Endpoint]) -> String {
 /// An older transaction held without its height is one an older round
 /// could not prove, and no sync reads it again. What is kept stops above
 /// it, and the history goes on from there: "load older" reads it again,
-/// and what follows it.
+/// and what follows it. So it does above one an earlier version kept
+/// without the coin it spends ([`AddressTx::lacks_a_coin`]).
 ///
 /// What `watch` holds past the cursor are older transactions the sync
 /// read again, an earlier version having read them wrong: each takes the
@@ -1276,15 +1319,22 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
             .iter()
             .any(|tx| tx.txid == *cursor && tx.height == Some(oldest_fresh))
         && !stopped_at.is_some_and(|stop| {
+            // One held without its height below a confirmation is of the
+            // block too, as far as anyone can tell: its proof was unsure.
+            let settled = previous.txs.iter().position(|tx| tx.height.is_some());
+            let skipped = previous.txs[settled.unwrap_or(stop).min(stop)..=stop]
+                .iter()
+                .any(|tx| tx.height.is_none() && !known.contains(tx.txid.as_str()));
             let of_the_block: std::collections::HashSet<&str> = previous.txs[..=stop]
                 .iter()
                 .filter(|tx| tx.height.is_none_or(|height| height == oldest_fresh))
                 .map(|tx| tx.txid.as_str())
                 .collect();
-            previous.txs[..=stop]
-                .iter()
-                .filter(|tx| tx.height == Some(oldest_fresh))
-                .all(|tx| known.contains(tx.txid.as_str()))
+            !skipped
+                && previous.txs[..=stop]
+                    .iter()
+                    .filter(|tx| tx.height == Some(oldest_fresh))
+                    .all(|tx| known.contains(tx.txid.as_str()))
                 && watch
                     .txs
                     .iter()
@@ -1294,16 +1344,17 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
     {
         return;
     }
-    // The first one held unproven past the last the round lists. A round
-    // that read the whole history leaves none unread.
+    // The first one held unproven, or to read again, past the last the
+    // round lists. A round that read the whole history leaves none unread.
     let unproven = watch.history_cursor.as_ref().and_then(|_| {
         let past = 1 + previous
             .txs
             .iter()
             .rposition(|tx| known.contains(tx.txid.as_str()))?;
-        let first = previous.txs[past..]
-            .iter()
-            .position(|tx| tx.height.is_none())?;
+        let first = previous.txs[past..].iter().position(|tx| {
+            let read_again = reread.iter().any(|better| better.txid == tx.txid);
+            tx.height.is_none() || (tx.lacks_a_coin() && !read_again)
+        })?;
         Some(past + first)
     });
     let older: Vec<AddressTx> = previous.txs[..unproven.unwrap_or(previous.txs.len())]
@@ -1336,6 +1387,54 @@ pub(crate) fn keep_older_history(watch: &mut AddressWatchState, previous: &Addre
         None => previous.history_cursor.clone(),
     };
     watch.truncated = watch.history_cursor.is_some();
+}
+
+/// [`keep_older_history`], held to the count of the server: `confirmed`
+/// transactions make up the whole history. A list that would say it is
+/// whole with fewer, a server having cut it short once or an earlier
+/// version having lost one, keeps the round alone, and goes on from its
+/// cursor: "load older" reads the rest again.
+fn keep_whole_history(
+    watch: &mut AddressWatchState,
+    previous: &AddressWatchState,
+    confirmed: usize,
+) {
+    let cursor = watch.history_cursor.clone();
+    keep_older_history(watch, previous);
+    let listed = watch.txs.iter().filter(|tx| tx.height.is_some()).count();
+    if watch.history_cursor.is_none()
+        && listed < confirmed
+        && let Some(cursor) = cursor
+        && let Some(last) = watch.txs.iter().position(|tx| tx.txid == cursor)
+    {
+        watch.txs.truncate(last + 1);
+        watch.history_cursor = Some(cursor);
+        watch.truncated = true;
+    }
+}
+
+/// Cuts a list that lacks a transaction somewhere back to the round a sync
+/// reads, for "load older" to read all that follows again.
+fn start_over(watch: &mut AddressWatchState) {
+    let round = watch
+        .txs
+        .iter()
+        .enumerate()
+        .filter(|(_, tx)| tx.height.is_some())
+        .take(chain::electrum::address::CONFIRMED_PER_ROUND)
+        .last();
+    if let Some((last, tx)) = round {
+        watch.history_cursor = Some(tx.txid.clone());
+        watch.txs.truncate(last + 1);
+    }
+}
+
+/// The transactions of a list that count as confirmed for the server that
+/// gave it: those listed without a height below a confirmation are in a
+/// block too, their proof was unsure. The ones above it wait for a block.
+fn mined(txs: &[AddressTx]) -> &[AddressTx] {
+    let waiting = txs.iter().position(|tx| tx.height.is_some()).unwrap_or(0);
+    &txs[waiting..]
 }
 
 /// Where "load older" reads on from in a list that ends at `cursor`: the
@@ -1400,6 +1499,10 @@ fn finish_sync(
     Ok(())
 }
 
+#[cfg(test)]
+mod address;
+#[cfg(test)]
+mod chained;
 mod foretold;
 mod state;
 #[cfg(test)]

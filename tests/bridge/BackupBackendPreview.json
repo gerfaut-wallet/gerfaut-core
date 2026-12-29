@@ -4,13 +4,26 @@
     "backend": "electrum.example.org",
     "cleartext": false,
     "own_node": false,
-    "leaves_tor": true
+    "leaves_tor": true,
+    "automatic": false,
+    "tor": false
   },
   "cleartext": {
     "network": "signet",
     "backend": "umbrel.local",
     "cleartext": true,
     "own_node": true,
-    "leaves_tor": false
+    "leaves_tor": false,
+    "automatic": false,
+    "tor": false
+  },
+  "automatic": {
+    "network": "testnet4",
+    "backend": "mempool.space",
+    "cleartext": false,
+    "own_node": false,
+    "leaves_tor": false,
+    "automatic": true,
+    "tor": false
   }
 }

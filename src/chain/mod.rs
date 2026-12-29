@@ -5,6 +5,7 @@
 //! screen (`server_words`), and which redirections a client follows
 //! (`redirects`).
 
+pub(crate) mod address;
 pub(crate) mod check;
 pub mod connect;
 mod dial;
@@ -12,6 +13,7 @@ pub(crate) mod electrum;
 pub(crate) mod esplora;
 mod fault;
 pub(crate) mod net;
+pub(crate) mod ours;
 pub(crate) mod proof;
 pub mod public;
 pub(crate) mod tls;
@@ -35,6 +37,7 @@ pub(crate) use fault::{Fault, FaultKind, IoOutage};
 use crate::error::{CoreError, CoreResult};
 use crate::network::Network;
 use crate::wallet::AddressWatchState;
+use address::AddressRead;
 
 /// Where a wallet's chain data comes from.
 ///
@@ -137,6 +140,20 @@ impl BackendConfig {
             return None;
         }
         Some(server_words(id.strip_prefix("electrum:").unwrap_or(id)))
+    }
+
+    /// Whether this configuration reaches the public servers of
+    /// `network` in turn, rather than one server alone: none is chosen,
+    /// or the one chosen is no longer offered
+    /// ([`Self::retired_server`]). [`Self::label`] then names only the
+    /// first that is tried.
+    pub fn is_automatic(&self, network: Network) -> bool {
+        match self {
+            BackendConfig::Public { server, .. } => server
+                .as_deref()
+                .is_none_or(|id| public::find(network, id).is_none()),
+            BackendConfig::CustomEsplora { .. } | BackendConfig::CustomElectrum { .. } => false,
+        }
     }
 
     /// Whether the user said this server is their own node. Nothing
@@ -253,6 +270,11 @@ pub(crate) const BEHIND: &str = "the server is behind a confirmation the wallet 
 /// What a server far behind the wallet, whose tip is no block of today,
 /// is refused with ([`follows_far_below`]).
 pub(crate) const FAR_BEHIND: &str = "the server is far behind the wallet, its tip no recent block";
+
+/// What a server that stops listing a history before the end it counts is
+/// refused with.
+pub(crate) const CUT_SHORT: &str =
+    "the server lists fewer transactions of this address than it counts";
 
 /// How old, by the device's clock, the tip of a server far below the
 /// wallet's may be for the server to be followed: six hours. A block's
@@ -961,8 +983,8 @@ pub(crate) struct Held {
     /// Every script the wallet counts as its own: the ones it revealed,
     /// and the ones past them it looks ahead to. A coin on one of them
     /// is a coin of the wallet's, and what a transaction spending it
-    /// sends.
-    pub ours: HashSet<ScriptBuf>,
+    /// sends. A sync takes them, to read those it finds paid.
+    pub ours: ours::Ours,
     /// Every output of the graph's transactions and every coin it holds
     /// alone, added up: see [`check_amounts`].
     pub sats: u64,
@@ -1006,6 +1028,8 @@ pub(crate) struct ScriptFacts {
     pub expected: HashSet<Txid>,
     /// Those among them confirmed in the wallet's best chain.
     pub confirmed: HashSet<Txid>,
+    /// Its coins the wallet counts as unspent.
+    pub unspent: HashSet<OutPoint>,
     /// Its counters, as an Esplora server keeps them.
     pub counts: esplora::Counts,
 }
@@ -1024,8 +1048,9 @@ pub(crate) struct Synced {
     /// The histories an Electrum server listed, in its order, by script:
     /// the order its statuses hash them in.
     pub orders: Vec<(ScriptBuf, Vec<(Txid, i32)>)>,
-    /// A history was set aside unread ([`electrum::status`]): the sync
-    /// did not read every script it was to read.
+    /// A history was set aside unread ([`electrum::status`]), or some
+    /// spends a server left off its list could not be looked up: the sync
+    /// did not read every script it was to read, whole.
     pub set_aside: bool,
     /// The time the server's tip carries, unix seconds.
     pub tip_time: u32,
@@ -1127,16 +1152,17 @@ pub(crate) async fn fetch_address_state(
     address: &str,
     network: Network,
     proxy: Option<&str>,
-    held: &[crate::wallet::AddressTx],
+    held: &AddressWatchState,
     told: Option<&electrum::status::Told>,
     spare: &Spare,
-) -> Result<Option<AddressWatchState>, Fault> {
-    match endpoint {
+) -> Result<Option<AddressRead>, Fault> {
+    let txs = &held.txs;
+    let read = match endpoint {
         Endpoint::Esplora(url) => {
             let client = esplora::client_for_run(url, proxy)?;
             within(
                 scan_deadline(endpoint),
-                esplora::fetch_address_state(&client, address, network, held),
+                esplora::fetch_address_state(&client, address, network, txs),
             )
             .await
             .map(Some)
@@ -1144,11 +1170,15 @@ pub(crate) async fn fetch_address_state(
         Endpoint::Electrum(target) => {
             within(
                 scan_deadline(endpoint),
-                electrum::address::fetch_state(target, address, network, proxy, held, told, spare),
+                electrum::address::fetch_state(target, address, network, proxy, txs, told, spare),
             )
             .await
         }
+    }?;
+    if let Some(read) = &read {
+        address::refuse_behind(network, held, read, crate::now_secs())?;
     }
+    Ok(read)
 }
 
 // --- what is sent ----------------------------------------------------------
@@ -1583,7 +1613,9 @@ pub(crate) async fn tip_height(
         Endpoint::Esplora(url) => {
             let client = esplora::client(url, proxy).map_err(Failure::Transport)?;
             let height = if network == Network::Mainnet {
-                esplora::sync::proven_tip(&client, network).await
+                esplora::sync::proven_tip(&client, network)
+                    .await
+                    .map(|(tip, _)| tip)
             } else {
                 client.height().await.and_then(|height| {
                     if height > height_limit(network, crate::now_secs()) {
@@ -1680,6 +1712,34 @@ pub(crate) async fn fetch_address_history(
             within(
                 scan_deadline(endpoint),
                 electrum::address::fetch_history(target, address, network, from, proxy),
+            )
+            .await
+        }
+    }
+}
+
+/// How many confirmed transactions one endpoint lists of an address that a
+/// list whose top is `top` was read too early to hold.
+pub(crate) async fn confirmed_above(
+    endpoint: &Endpoint,
+    address: &str,
+    network: Network,
+    proxy: Option<&str>,
+    top: &address::ListTop,
+) -> Result<usize, Fault> {
+    match endpoint {
+        Endpoint::Esplora(url) => {
+            let client = esplora::client_for_run(url, proxy)?;
+            within(
+                scan_deadline(endpoint),
+                esplora::confirmed_above(&client, address, network, top),
+            )
+            .await
+        }
+        Endpoint::Electrum(target) => {
+            within(
+                scan_deadline(endpoint),
+                electrum::address::confirmed_above(target, address, network, proxy, top),
             )
             .await
         }

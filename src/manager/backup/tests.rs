@@ -74,6 +74,8 @@ async fn the_preview_names_what_the_settings_would_apply() {
                 cleartext: false,
                 own_node: false,
                 leaves_tor: false,
+                automatic: false,
+                tor: false,
             },
             BackupBackendPreview {
                 network: Network::Signet,
@@ -81,6 +83,8 @@ async fn the_preview_names_what_the_settings_would_apply() {
                 cleartext: false,
                 own_node: false,
                 leaves_tor: false,
+                automatic: false,
+                tor: false,
             },
         ]
     );
@@ -91,7 +95,7 @@ async fn the_preview_names_what_the_settings_would_apply() {
     let json = serde_json::to_string(&preview).unwrap();
     assert!(
         json.contains(
-            r#""backends":[{"network":"mainnet","backend":"node.example.org","cleartext":false,"own_node":false,"leaves_tor":false}"#
+            r#""backends":[{"network":"mainnet","backend":"node.example.org","cleartext":false,"own_node":false,"leaves_tor":false,"automatic":false,"tor":false}"#
         ),
         "{json}"
     );
@@ -720,6 +724,8 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
                 cleartext: false,
                 own_node: false,
                 leaves_tor: false,
+                automatic: false,
+                tor: false,
             },
             BackupBackendPreview {
                 network: Network::Testnet4,
@@ -727,6 +733,8 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
                 cleartext: false,
                 own_node: false,
                 leaves_tor: false,
+                automatic: false,
+                tor: false,
             },
         ]
     );
@@ -2322,4 +2330,47 @@ async fn a_long_name_in_a_backup_restores_cut_short() {
         .await
         .unwrap();
     assert_eq!(report.added[0].name, cut.trim_end());
+}
+
+/// What the preview says of a restore that puts the public servers in
+/// place: that they are tried in turn, not the name of the first one
+/// alone. One server chosen among them is still named alone, and one this
+/// version no longer offers is the rotation it falls back to.
+#[tokio::test]
+async fn the_preview_tells_the_rotation_from_one_public_server() {
+    let public = |server: Option<&str>, tor| BackendConfig::Public {
+        server: server.map(str::to_owned),
+        tor,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    for (config, automatic, tor) in [
+        (public(None, false), true, false),
+        (public(None, true), true, true),
+        (public(Some("mempool.space"), false), false, false),
+        (public(Some("retired.example"), false), true, false),
+    ] {
+        let payload = BackupPayload {
+            version: BACKUP_VERSION,
+            created_at: 1_700_000_000,
+            wallets: Vec::new(),
+            backends: Some([(Network::Mainnet, config.clone())].into_iter().collect()),
+            electrum_certs: None,
+            gap_limit: None,
+            timelock_alerts: None,
+        };
+        let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+        let preview = manager
+            .preview_backup(&text, BACKUP_PASSWORD)
+            .await
+            .unwrap();
+        let [backend] = &preview.backends[..] else {
+            panic!("{:?}", preview.backends);
+        };
+        assert_eq!(
+            (backend.automatic, backend.tor),
+            (automatic, tor),
+            "{config:?}"
+        );
+    }
 }

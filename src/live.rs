@@ -157,7 +157,8 @@ pub struct LiveTx {
     /// The txid this payment was first announced under, for this wallet,
     /// when `txid` is a fee bump the core recognised of it, however many
     /// bumps lie between: the first one announced, never an intermediate
-    /// one. `None` for a transaction announced under its own txid. A
+    /// one. When it replaced several payments and pays for them, the
+    /// largest. `None` for a transaction announced under its own txid. A
     /// [`TxStage::Dropped`] carries the txid the payment was announced
     /// under as its `txid`, and no `replaces`.
     #[serde(default)]
@@ -757,10 +758,13 @@ impl WalletManager {
     /// that spends an output a pending one of the wallet spent, one
     /// that came out at the mempool stage, and that moves the wallet the
     /// same way, in or out, and by nearly as much, is recorded as said.
-    /// Whichever of them confirms comes out once, confirmed. A
-    /// replacement that pays the wallet much less, or sends much more
-    /// out, comes out as a transaction of its own, and an incoming
-    /// payment it cut down, or stopped paying, comes out as dropped.
+    /// As much is measured from the amount that came out. Whichever of
+    /// them confirms comes out once, confirmed. A replacement that pays
+    /// the wallet much less, or sends much more out, comes out as a
+    /// transaction of its own, and an incoming payment it cut down, or
+    /// stopped paying, comes out as dropped. One that replaces several
+    /// payments stands for those its amount holds together, and each of
+    /// the others comes out as dropped.
     ///
     /// A wallet's first sync records nothing: its whole history is an
     /// import, not news. What was pending then is news when it

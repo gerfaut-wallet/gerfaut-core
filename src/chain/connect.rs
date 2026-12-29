@@ -67,13 +67,14 @@ fn reject(detail: impl Into<String>) -> CoreError {
 
 /// Splits `host[:port]`, keeping an IPv6 literal's own colons out of it.
 /// Its refusals quote the address: what reaches it has been through
-/// [`refuse_wallet_material`], so it holds no key, no seed and no space.
+/// [`refuse_wallet_material`], so it holds no key, no seed and no space,
+/// and what may still be a broken key is left out ([`named`]).
 fn split_host_port(rest: &str) -> Result<(String, Option<u16>), CoreError> {
     let port_of = |port: &str| {
         port.parse::<u16>()
             .ok()
             .filter(|p| *p > 0)
-            .ok_or_else(|| reject(format!("{port} is not a port number")))
+            .ok_or_else(|| reject(format!("{} is not a port number", named(rest, port))))
     };
     let (host, port) = match rest.strip_prefix('[') {
         Some(bracketed) => {
@@ -94,8 +95,9 @@ fn split_host_port(rest: &str) -> Result<(String, Option<u16>), CoreError> {
             Some((head, _)) if head.contains(':') => {
                 if !is_bare_ipv6(rest) {
                     return Err(reject(format!(
-                        "{rest} has more than one colon and is not an IPv6 address; \
-                         bracket it as [address]:port if it is"
+                        "{} has more than one colon and is not an IPv6 address; \
+                         bracket it as [address]:port if it is",
+                        named(rest, rest)
                     )));
                 }
                 (rest.to_owned(), None)
@@ -116,7 +118,7 @@ fn split_host_port(rest: &str) -> Result<(String, Option<u16>), CoreError> {
     // service to every later check, and an accepted certificate is
     // keyed the same whatever the spelling.
     let host = super::canonical_host(&host)
-        .map_err(|e| reject(format!("{host} is not a host name: {e}")))?;
+        .map_err(|e| reject(format!("{} is not a host name: {e}", named(rest, &host))))?;
     Ok((host, port))
 }
 
@@ -199,7 +201,8 @@ pub fn parse_backend(text: &str) -> CoreResult<ScannedBackend> {
                 Ok(electrum(host, port, false))
             }
             other => Err(reject(format!(
-                "{other}:// is not an address Gerfaut can connect to"
+                "{}:// is not an address Gerfaut can connect to",
+                named(text, other)
             ))),
         };
     }
@@ -230,7 +233,8 @@ pub fn parse_backend(text: &str) -> CoreResult<ScannedBackend> {
     let (host, port) = split_host_port(text)?;
     if !host.contains('.') && !host.contains(':') && host != "localhost" {
         return Err(reject(format!(
-            "{host} does not look like a server address"
+            "{} does not look like a server address",
+            named(text, &host)
         )));
     }
     // Nothing said whether the socket is encrypted. The port answers
@@ -255,7 +259,9 @@ pub fn parse_backend(text: &str) -> CoreResult<ScannedBackend> {
 /// resolver in the clear the first time the server was tried. The host
 /// is read as typed, since a base58 key or address only reads as one in
 /// its own case, and as the URL parser reads it. A private key or a
-/// seed phrase is refused first, unquoted ([`refuse_typed_secret`]).
+/// seed phrase is refused first, unquoted ([`refuse_typed_secret`]), and
+/// what is only as long as a key last ([`host_is_key_long`]), unquoted
+/// too.
 pub(crate) fn refuse_wallet_material(text: &str) -> CoreResult<()> {
     refuse_typed_secret(text, "server")?;
     let canonical = super::host_of(text);
@@ -266,7 +272,58 @@ pub(crate) fn refuse_wallet_material(text: &str) -> CoreResult<()> {
             )));
         }
     }
+    if host_is_key_long(text) {
+        return Err(reject(
+            "the host looks like a key, not the name of a server",
+        ));
+    }
     Ok(())
+}
+
+/// As many letters and digits as the shortest private key has, a WIF
+/// key, with one lost to a typo.
+const KEY_LEN: usize = 50;
+
+/// Whether the host of an address, as typed or as the URL parser reads
+/// it, is as long as a key ([`key_long`]).
+pub(crate) fn host_is_key_long(text: &str) -> bool {
+    [text, &percent_decoded(text)].into_iter().any(|form| {
+        let host = typed_words(form);
+        // The parser drops what does not show, such as a soft hyphen in
+        // the middle of a key.
+        key_long(host) || super::canonical_host(host).is_ok_and(|host| key_long(&host))
+    }) || super::host_of(text).as_deref().is_some_and(key_long)
+}
+
+/// Whether a name may be a private key that the check on keys lets
+/// through: one with a typo, whose checksum fails, or one in hex, which
+/// has none. A key is one run of letters and digits, and no server on
+/// one network is called by a single word that long. A dot beside it
+/// makes it part of a name: an onion address is longer, and has its
+/// ending.
+pub(crate) fn key_long(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    // Cut at everything but dots, a run beside one still shows it.
+    name.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .any(|run| run.len() >= KEY_LEN && !run.contains('.'))
+}
+
+/// Whether an address that could not be read may be quoted: not when it
+/// holds the letters and digits of a key, broken by whatever made it no
+/// address.
+pub(crate) fn quotable(address: &str) -> bool {
+    address.chars().filter(char::is_ascii_alphanumeric).count() < KEY_LEN
+}
+
+/// What a refusal calls the `part` of `address` it is about. A part
+/// too short to be half a key is always said, such as the wrong port
+/// after an onion address.
+fn named<'a>(address: &str, part: &'a str) -> &'a str {
+    if quotable(address) || part.len() < 10 {
+        part
+    } else {
+        "this"
+    }
 }
 
 /// Refuses an address typed by hand that holds a secret: a private key
@@ -292,6 +349,13 @@ pub(crate) fn refuse_typed_secret(text: &str, kind: &'static str) -> CoreResult<
             detail: "the address has a space in it".to_owned(),
         });
     }
+    // The words of a seed phrase between dots or dashes: no server is
+    // named by twelve short words and nothing else. The first may have a
+    // capital, which no host keeps.
+    let words = typed_words(&decoded)
+        .replace(|c: char| !c.is_ascii_alphanumeric(), " ")
+        .to_ascii_lowercase();
+    crate::input::reject_private_material(&words)?;
     Ok(())
 }
 
@@ -460,8 +524,12 @@ fn split_flag(text: &str) -> Option<(&str, &str)> {
 /// userinfo and the path in their own, since a server may care about
 /// those.
 fn esplora(text: &str) -> CoreResult<ScannedBackend> {
-    let parsed =
-        Url::parse(text).map_err(|e| reject(format!("{text} is not a server address: {e}")))?;
+    let parsed = Url::parse(text).map_err(|e| {
+        reject(format!(
+            "{} is not a server address: {e}",
+            named(text, text)
+        ))
+    })?;
     let host = super::host_of_parsed(&parsed).ok_or_else(|| reject("the address has no host"))?;
     let port = parsed.port();
     let onion = super::is_onion_host(&host);
@@ -970,6 +1038,163 @@ mod tests {
         }
     }
 
+    /// A key with a typo fails its checksum, and one in hex has none: to
+    /// the check on private keys they are the name of a server. Their
+    /// length gives them away, however the form wraps what was typed,
+    /// and the refusal quotes nothing of them.
+    #[test]
+    fn what_is_as_long_as_a_key_is_no_host() {
+        use ScannedBackendKind::{Electrum, Esplora};
+        let hex = "0123456789abcdef".repeat(4);
+        // Public vectors: a WIF key and the first extended private key of
+        // BIP-32, each with one character changed or lost.
+        let wif = "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ";
+        let xprv = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+        for key in [
+            hex.clone(),
+            hex.to_uppercase(),
+            hex[1..].to_owned(),
+            format!("{}K", &wif[..50]),
+            wif[1..].to_owned(),
+            xprv[1..].to_owned(),
+            // The words of a seed phrase, typed without their spaces.
+            "abandon".repeat(11) + "about",
+        ] {
+            let electrum = [
+                key.clone(),
+                format!("{key}:50002"),
+                format!("{key}:50001:t"),
+                format!("ssl://{key}:50002"),
+                format!("tcp://{key}.:50001"),
+                format!("ssl://user@{key}:50002"),
+                format!("ssl://{key}:50002:50002"),
+                format!("ssl://[{key}:50002]:50002"),
+                format!("ssl://[ssl://{key}:50002]:50002"),
+                format!("ssl://%{:02X}{}:50002", key.as_bytes()[0], &key[1..]),
+                format!("ssl://node-{key}:50002"),
+                format!("ssl://{key}-1.local:50002"),
+                // Cut in two by a character the URL parser drops.
+                format!("{}\u{200b}{}:50002:s", &key[..25], &key[25..]),
+                format!("ssl://{}\u{ad}{}:50002", &key[..25], &key[25..]),
+            ];
+            let esplora = [
+                format!("https://{key}"),
+                format!("https://{key}/api"),
+                format!("https:///{key}/api"),
+                format!("http://{key}:3000/api"),
+            ];
+            let typed = electrum
+                .iter()
+                .map(|text| (Electrum, text))
+                .chain(esplora.iter().map(|text| (Esplora, text)));
+            for (kind, text) in typed {
+                for error in [
+                    parse_backend(text).unwrap_err(),
+                    stored_form(kind, text).unwrap_err(),
+                    refuse_wallet_material(text).unwrap_err(),
+                ] {
+                    assert_eq!(
+                        error.to_string(),
+                        reject("the host looks like a key, not the name of a server").to_string(),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What is long without being a key stays the name of a server.
+    #[test]
+    fn a_long_or_a_short_host_still_reads() {
+        let onion = "a".repeat(56);
+        let label = "a".repeat(63);
+        let hex = "0123456789abcdef".repeat(4);
+        for (text, host) in [
+            (
+                format!("tcp://{onion}.onion:50001"),
+                format!("{onion}.onion"),
+            ),
+            (
+                format!("tcp://{}.ONION:50001", onion.to_uppercase()),
+                format!("{onion}.onion"),
+            ),
+            (
+                format!("tcp://www.{onion}.onion"),
+                format!("www.{onion}.onion"),
+            ),
+            (
+                format!("ssl://{label}.example.org:50002"),
+                format!("{label}.example.org"),
+            ),
+            (
+                format!("https://{label}.local/api"),
+                format!("{label}.local"),
+            ),
+            (
+                "ssl://my-very-long-server-name-in-the-attic-of-the-house:50002".to_owned(),
+                "my-very-long-server-name-in-the-attic-of-the-house".to_owned(),
+            ),
+            ("ssl://umbrel:50002".to_owned(), "umbrel".to_owned()),
+            (
+                "ssl://[2001:0db8:0000:0000:0000:0000:0000:0001]:50002".to_owned(),
+                "2001:db8::1".to_owned(),
+            ),
+            (
+                "ssl://192.168.1.20:50002".to_owned(),
+                "192.168.1.20".to_owned(),
+            ),
+            // A token in the path or a password is no host.
+            (
+                format!("https://node.example.org/{hex}/api"),
+                "node.example.org".to_owned(),
+            ),
+            (
+                format!("https://user:{hex}@node.example.org"),
+                "node.example.org".to_owned(),
+            ),
+        ] {
+            assert_eq!(ok(&text).host, host, "{text}");
+        }
+    }
+
+    /// A key may be broken by the very character that makes the address
+    /// no address, or sit where a port goes: a refusal that names what it
+    /// read leaves out what could be one.
+    #[test]
+    fn a_broken_key_is_not_quoted_by_the_other_refusals() {
+        let hex = "0123456789abcdef".repeat(4);
+        let (head, tail) = hex.split_at(32);
+        for text in [
+            format!("ssl://{head}|{tail}:50002"),
+            format!("ssl://{head}:{tail}:50002"),
+            format!("{head}:{tail}"),
+            format!("ssl://node.example.org:{hex}"),
+            format!("https://{head}|{tail}/api"),
+            format!("https://node.example.org:{hex}/api"),
+            format!("{head}-{tail}:50002"),
+            format!("{hex}://node.example.org"),
+        ] {
+            let error = parse_backend(&text).unwrap_err().to_string();
+            assert!(!error.contains(&head[..16]), "{text}: {error}");
+        }
+        // A seed phrase typed with something else than spaces is one.
+        for mark in [".", "-", "_", ","] {
+            // A phone's keyboard gives the first word a capital.
+            let seed = "Abandon".to_owned() + mark + &["abandon"; 10].join(mark) + mark + "about";
+            for text in [
+                format!("ssl://{seed}:50002"),
+                format!("ssl://[{seed}:50002]:50002"),
+                format!("https://{seed}/api"),
+            ] {
+                let error = parse_backend(&text).unwrap_err();
+                assert!(
+                    matches!(error, CoreError::PrivateMaterialRejected),
+                    "{text}: {error}"
+                );
+            }
+        }
+    }
+
     /// A server name in a refusal says which part was read wrong: once
     /// the address is known to hold no secret, it is still quoted.
     #[test]
@@ -980,6 +1205,14 @@ mod tests {
                 "node.example.org:50002:50002 has more than one colon",
             ),
             ("ssl://node.example.org:99999", "99999 is not a port number"),
+            (
+                "tcp://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:500001",
+                "500001 is not a port number",
+            ),
+            (
+                "ws://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:50001",
+                "ws:// is not an address",
+            ),
             (
                 "ssl://evil.com\\.onion:50002",
                 "evil.com\\.onion is not a host name",

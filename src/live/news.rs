@@ -24,7 +24,9 @@
 //! unconfirmed transaction that spends an output a pending transaction
 //! of the wallet spent, one already announced at the mempool stage,
 //! and that moves the wallet the same way (in, or out) and by nearly as
-//! much, is recorded as announced and not said. Whichever of them
+//! much, is recorded as announced and not said. As much is measured from
+//! the amount announced, not from the bump before, so small cuts in a
+//! row do not add up unsaid. Whichever of them
 //! confirms is said once, as confirmed, and names in `replaces` the
 //! txid the payment was first announced under, however many bumps lie
 //! between, so the app can put the confirmation in place of the pending
@@ -32,6 +34,12 @@
 //! same first txid. A replacement that moves the
 //! wallet by much less, or sends much more out, is no fee bump: it is
 //! said as a transaction of its own.
+//!
+//! One transaction may replace several payments. It stands for as many
+//! of them as its amount holds together, the largest first, and each
+//! of the others is said dropped. The record keeps the payments a
+//! transaction stands for ([`Announced::payments`]): if it goes in its
+//! turn, each of them is said dropped.
 //!
 //! An incoming payment announced at the mempool stage that leaves the
 //! wallet with nothing paying it nearly as much in its place, replaced
@@ -52,10 +60,11 @@
 //! Every function here works on the payload, under the lock of the
 //! caller, and does no I/O.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use crate::live::{ANNOUNCED_MAX, LiveTx};
-use crate::store::{Announced, TxStage, Unclaimed, Vanishing, VaultPayload};
+use crate::store::{Announced, AnnouncedPayment, TxStage, Unclaimed, Vanishing, VaultPayload};
 use crate::wallet::snapshot::NewTx;
 
 /// A transaction as a sync saw it: enough to tell a replacement from a
@@ -79,24 +88,47 @@ impl Seen {
         }
     }
 
-    /// Whether this transaction, which spends what `old` spent, is a fee
-    /// bump of it: it moves the wallet the same way, and by nearly as
-    /// much. A sender who pays the fee out of the amount takes a little
+    /// Whether this transaction moves the wallet the same way as what it
+    /// replaces, `replaced_sats` in all, and by nearly as much: a fee
+    /// bump. A sender who pays the fee out of the amount takes a little
     /// from it with each bump, a tenth at most and never more than
     /// [`BUMP_ALLOWANCE_SATS`]. One who cuts a payment down to a few
     /// sats, so that something still pays the wallet, has not bumped a
     /// fee, and neither has a replacement that sends much more out.
-    fn bumps(&self, old: &Seen) -> bool {
-        let allowance = (old.net_sats.unsigned_abs() / 10).min(BUMP_ALLOWANCE_SATS);
-        self.net_sats.signum() == old.net_sats.signum()
-            && i128::from(self.net_sats) >= i128::from(old.net_sats) - i128::from(allowance)
+    fn makes_up_for(&self, replaced_sats: i128) -> bool {
+        let net_sats = i128::from(self.net_sats);
+        let allowance = (replaced_sats.abs() / 10).min(BUMP_ALLOWANCE_SATS);
+        net_sats.signum() == replaced_sats.signum() && net_sats >= replaced_sats - allowance
+    }
+
+    /// Those of `payments`, all replaced by this transaction, it stands
+    /// for: as many as its amount holds together, the largest first. A
+    /// spend stands for one: what two of them sent out together is no
+    /// measure of what this one may send.
+    fn stands_for(&self, mut payments: Vec<AnnouncedPayment>) -> Vec<AnnouncedPayment> {
+        payments.sort_by(|a, b| {
+            let key = |payment: &AnnouncedPayment| Reverse(payment.net_sats);
+            key(a).cmp(&key(b)).then_with(|| a.txid.cmp(&b.txid))
+        });
+        let mut held: Vec<AnnouncedPayment> = Vec::new();
+        let mut held_sats = 0;
+        for payment in payments {
+            let same_way = payment.net_sats.signum() == self.net_sats.signum();
+            let with_it = held_sats + i128::from(payment.net_sats);
+            let room = held.is_empty() || self.net_sats > 0;
+            if same_way && room && self.makes_up_for(with_it) {
+                held_sats = with_it;
+                held.push(payment);
+            }
+        }
+        held
     }
 }
 
 /// The most a fee bump may take from what a transaction moves, in
 /// satoshis: well past the fee of a replacement, and far short of what
 /// is worth stealing.
-const BUMP_ALLOWANCE_SATS: u64 = 10_000;
+const BUMP_ALLOWANCE_SATS: i128 = 10_000;
 
 /// What one sync of a wallet moved.
 #[derive(Debug, Clone, Default)]
@@ -174,28 +206,79 @@ fn announced_as(payload: &VaultPayload, wallet_id: &str, txid: &str, stage: TxSt
         .any(|entry| entry.covers(wallet_id) && entry.txid == txid && entry.stage == stage)
 }
 
-/// Whether this transaction is announced at the mempool stage, or
-/// waiting to be, for this wallet.
-fn pending_said(payload: &VaultPayload, wallet_id: &str, txid: &str) -> bool {
-    announced_as(payload, wallet_id, txid, TxStage::Mempool)
-        || payload.unclaimed.iter().any(|entry| {
-            entry.wallet_id == wallet_id && entry.txid == txid && entry.stage == TxStage::Mempool
-        })
-}
-
 /// The txid the app was told of this transaction's payment under, for
 /// this wallet: its own, or the first one of the payment it is a fee
 /// bump of. `None` when it was never announced.
 fn announced_under(payload: &VaultPayload, wallet_id: &str, txid: &str) -> Option<String> {
-    payload
-        .announced
-        .iter()
-        .find(|entry| {
-            entry.covers(wallet_id)
-                && entry.txid == txid
-                && matches!(entry.stage, TxStage::Mempool | TxStage::Confirmed)
-        })
-        .map(|entry| entry.replaces.clone().unwrap_or_else(|| txid.to_owned()))
+    record_of(&payload.announced, wallet_id, txid).map(first_txid)
+}
+
+/// The last record of this transaction announced for this wallet, as
+/// pending or confirmed.
+fn record_of<'a>(announced: &'a [Announced], wallet_id: &str, txid: &str) -> Option<&'a Announced> {
+    announced.iter().rev().find(|entry| {
+        entry.covers(wallet_id)
+            && entry.txid == txid
+            && matches!(entry.stage, TxStage::Mempool | TxStage::Confirmed)
+    })
+}
+
+/// The txid announced first for the payment of this record.
+fn first_txid(entry: &Announced) -> String {
+    entry.replaces.as_ref().unwrap_or(&entry.txid).clone()
+}
+
+/// The payments announced for this wallet that this transaction stands
+/// for. A record from before amounts were kept stands for one, of the
+/// amount the wallet last held it at, `net_sats`. None when it was never
+/// announced.
+fn payments_of(
+    announced: &[Announced],
+    wallet_id: &str,
+    txid: &str,
+    net_sats: i64,
+) -> Vec<AnnouncedPayment> {
+    match record_of(announced, wallet_id, txid) {
+        None => Vec::new(),
+        Some(entry) if entry.payments.is_empty() => vec![AnnouncedPayment {
+            txid: first_txid(entry),
+            net_sats,
+        }],
+        Some(entry) => entry.payments.clone(),
+    }
+}
+
+/// The payments a transaction kept aside takes with it.
+fn payments_lost(announced: &[Announced], entry: &Vanishing) -> Vec<AnnouncedPayment> {
+    let mut lost = payments_of(announced, &entry.wallet_id, &entry.txid, entry.net_sats);
+    if lost.is_empty() {
+        lost.push(AnnouncedPayment {
+            txid: entry.told_as.clone(),
+            net_sats: entry.net_sats,
+        });
+    }
+    lost
+}
+
+/// Says each of these payments dropped, under the txid it was announced
+/// under and for the amount announced.
+fn push_dropped(
+    payload: &mut VaultPayload,
+    wallet_id: &str,
+    lost: Vec<AnnouncedPayment>,
+    now: u64,
+) {
+    for payment in lost {
+        push(
+            payload,
+            wallet_id,
+            &payment.txid,
+            payment.net_sats,
+            TxStage::Dropped,
+            None,
+            now,
+        );
+    }
 }
 
 /// The first txid of the payment `txid` is a fee bump of, when it is
@@ -215,34 +298,32 @@ fn unsay_arrival(payload: &mut VaultPayload, wallet_id: &str, txid: &str) -> boo
     payload.unclaimed.len() < before
 }
 
-/// A replacement takes the place of what it replaces: in the news still
-/// waiting, where the arrival of the one it replaces is, so the
-/// notification names the transaction that is there; in the record
-/// otherwise, so it is never said.
-fn replace(payload: &mut VaultPayload, wallet_id: &str, replaced: &Seen, by: &Seen) {
-    let waiting = payload.unclaimed.iter_mut().find(|entry| {
-        entry.wallet_id == wallet_id
-            && entry.txid == replaced.txid
-            && entry.stage == TxStage::Mempool
-    });
-    match waiting {
-        Some(entry) => {
-            entry.txid = by.txid.clone();
-            entry.net_sats = by.net_sats;
-        }
-        None => {
-            let first = announced_under(payload, wallet_id, &replaced.txid);
-            remember(
-                payload,
-                [Announced {
-                    wallet_id: wallet_id.to_owned(),
-                    txid: by.txid.clone(),
-                    stage: TxStage::Mempool,
-                    replaces: first,
-                }],
-            )
-        }
-    }
+/// Puts `by` in the place of the arrival of a transaction it bumps, in
+/// the news still waiting, so the notification names the transaction
+/// that is there. True when there was one.
+fn rename_arrival(
+    payload: &mut VaultPayload,
+    wallet_id: &str,
+    replaced: &[&Seen],
+    by: &Seen,
+) -> bool {
+    let waiting = replaced
+        .iter()
+        .filter(|old| by.makes_up_for(old.net_sats.into()))
+        .find_map(|old| {
+            payload.unclaimed.iter().position(|entry| {
+                entry.wallet_id == wallet_id
+                    && entry.txid == old.txid
+                    && entry.stage == TxStage::Mempool
+            })
+        });
+    let Some(at) = waiting else {
+        return false;
+    };
+    let entry = &mut payload.unclaimed[at];
+    entry.txid = by.txid.clone();
+    entry.net_sats = by.net_sats;
+    true
 }
 
 /// Whether this transaction was announced for this wallet at this stage
@@ -357,13 +438,50 @@ pub(crate) fn record(
         .cloned()
         .collect();
     let before = by_spent(&pending);
+    // The payments each of them stands for, read once however many
+    // transactions conflict with it, and whether it was announced as
+    // pending.
+    let mut promised: HashMap<&str, (Vec<AnnouncedPayment>, bool)> = HashMap::new();
+    if !moves.new.is_empty() {
+        for old in &pending {
+            promised.entry(&old.txid).or_insert_with(|| {
+                (
+                    payments_of(&payload.announced, wallet_id, &old.txid, old.net_sats),
+                    announced_as(payload, wallet_id, &old.txid, TxStage::Mempool),
+                )
+            });
+        }
+    }
+    // The payments announced that a transaction seen now stands for, by
+    // txid, and which one does: a payment has one transaction to stand
+    // for it.
+    let mut stood_for: HashMap<String, &str> = HashMap::new();
     for tx in &moves.new {
+        // Two that conflict may share several inputs.
+        let mut met = HashSet::new();
+        let replaced: Vec<&Seen> = conflicting(&before, tx)
+            .filter(|old| met.insert(old.txid.as_str()))
+            .collect();
+        let mut listed = HashSet::new();
+        let payments: Vec<AnnouncedPayment> = replaced
+            .iter()
+            .filter_map(|old| promised.get(old.txid.as_str()))
+            // One seen for the first time in a block takes the place of
+            // whatever notice there is, a confirmation's included.
+            .filter(|(_, as_pending)| tx.confirmed || *as_pending)
+            .flat_map(|(payments, _)| payments)
+            .filter(|payment| !stood_for.contains_key(&payment.txid))
+            .filter(|payment| listed.insert(payment.txid.as_str()))
+            .cloned()
+            .collect();
+        let payments = tx.stands_for(payments);
+        let first = payments.first().map(|payment| payment.txid.clone());
+        for payment in &payments {
+            stood_for.insert(payment.txid.clone(), &tx.txid);
+        }
         if tx.confirmed {
             // A fee bump seen for the first time in a block: its
             // confirmation takes the place of the pending notice.
-            let first = conflicting(&before, tx)
-                .find(|old| tx.bumps(old))
-                .and_then(|old| announced_under(payload, wallet_id, &old.txid));
             push(
                 payload,
                 wallet_id,
@@ -373,14 +491,20 @@ pub(crate) fn record(
                 first,
                 now,
             );
-            continue;
-        }
-        // A fee bump of what was announced: said.
-        let replaced = conflicting(&before, tx)
-            .find(|old| tx.bumps(old) && pending_said(payload, wallet_id, &old.txid));
-        match replaced {
-            Some(old) => replace(payload, wallet_id, old, tx),
-            None => push(
+        } else if first.is_some() {
+            // A fee bump of what was announced: said.
+            remember(
+                payload,
+                [Announced {
+                    wallet_id: wallet_id.to_owned(),
+                    txid: tx.txid.clone(),
+                    stage: TxStage::Mempool,
+                    replaces: first,
+                    payments,
+                }],
+            );
+        } else if !rename_arrival(payload, wallet_id, &replaced, tx) {
+            push(
                 payload,
                 wallet_id,
                 &tx.txid,
@@ -388,7 +512,7 @@ pub(crate) fn record(
                 TxStage::Mempool,
                 None,
                 now,
-            ),
+            );
         }
     }
     for old in &moves.gone {
@@ -408,33 +532,42 @@ pub(crate) fn record(
         vanish(payload, wallet_id, old, told_as, now);
     }
     // A payment gone, at this sync or an earlier one, that a transaction
-    // seen now replaces: paid instead by a fee bump, there is nothing to
-    // say; cut down, it is said dropped at once.
+    // seen now replaces: paid instead by one that stands for it, there is
+    // nothing to say; otherwise it is said dropped at once.
     let arrived = by_spent(&moves.new);
+    let announced = &payload.announced;
     let mut cut = Vec::new();
     payload.vanishing.retain(|entry| {
         if entry.wallet_id != wallet_id {
             return true;
         }
+        let mut lost = payments_lost(announced, entry);
+        let all = lost.len();
+        lost.retain(|payment| !stood_for.contains_key(&payment.txid));
         let old = seen_of(entry);
-        if conflicting(&arrived, &old).next().is_none() {
+        if lost.len() == all && conflicting(&arrived, &old).next().is_none() {
             return true;
         }
-        if !conflicting(&arrived, &old).any(|tx| tx.bumps(&old)) {
-            cut.push(entry.clone());
-        }
+        cut.extend(lost);
         false
     });
-    for entry in cut {
-        push(
-            payload,
-            wallet_id,
-            &entry.told_as,
-            entry.net_sats,
-            TxStage::Dropped,
-            None,
-            now,
-        );
+    push_dropped(payload, wallet_id, cut, now);
+    // The others a transaction stood for go to the record of the one that
+    // stands for them now, so a long list is not kept once for each bump.
+    // The first stays: it is the payment it was announced for.
+    if !stood_for.is_empty() {
+        for entry in &mut payload.announced {
+            if entry.wallet_id != wallet_id || entry.payments.len() < 2 {
+                continue;
+            }
+            let first = entry.payments[0].txid.clone();
+            entry.payments.retain(|payment| {
+                payment.txid == first
+                    || stood_for
+                        .get(&payment.txid)
+                        .is_none_or(|by| *by == entry.txid)
+            });
+        }
     }
 }
 
@@ -513,6 +646,7 @@ pub(crate) struct Recheck {
 /// the first missed it, and did not see either, is said dropped. One a
 /// sync did not read again waits, [`VANISHING_FOR`] at most.
 pub(crate) fn settle(payload: &mut VaultPayload, wallet_id: &str, recheck: &Recheck, now: u64) {
+    let announced = &payload.announced;
     let mut dropped = Vec::new();
     payload.vanishing.retain(|entry| {
         if entry.missed_at.saturating_add(VANISHING_FOR) < now {
@@ -526,22 +660,12 @@ pub(crate) fn settle(payload: &mut VaultPayload, wallet_id: &str, recheck: &Rech
         }
         let due = now >= entry.missed_at.saturating_add(DROPPED_AFTER);
         if due && recheck.reread.contains(&entry.txid) {
-            dropped.push(entry.clone());
+            dropped.extend(payments_lost(announced, entry));
             return false;
         }
         true
     });
-    for entry in dropped {
-        push(
-            payload,
-            wallet_id,
-            &entry.told_as,
-            entry.net_sats,
-            TxStage::Dropped,
-            None,
-            now,
-        );
-    }
+    push_dropped(payload, wallet_id, dropped, now);
 }
 
 /// How much news waits for a wallet.
@@ -593,6 +717,13 @@ pub(crate) fn claim(
             txid: tx.txid.clone(),
             stage: tx.stage,
             replaces: tx.replaces.clone(),
+            payments: match tx.stage {
+                TxStage::Mempool => vec![AnnouncedPayment {
+                    txid: tx.txid.clone(),
+                    net_sats: tx.net_sats,
+                }],
+                TxStage::Confirmed | TxStage::Dropped => Vec::new(),
+            },
         }),
     );
     claimed
@@ -1037,7 +1168,7 @@ mod tests {
         reread(&mut payload, "w", DROPPED_AFTER);
         let claimed = claim(&mut payload, "w", 10, NOW);
         assert_eq!(replacing_of(&claimed), [("a", TxStage::Dropped, None)]);
-        assert_eq!(claimed[0].net_sats, 49_800);
+        assert_eq!(claimed[0].net_sats, 50_000, "the amount announced");
         record(&mut payload, "w", false, &vanished, NOW);
         reread(&mut payload, "w", 2 * DROPPED_AFTER);
         assert!(claim(&mut payload, "w", 10, NOW).is_empty());
@@ -1369,6 +1500,286 @@ mod tests {
         let claimed = claim(&mut payload, "w", 10, NOW);
         assert_eq!(stages(&claimed), [("drained", TxStage::Mempool)]);
         assert_eq!(claimed[0].net_sats, -900_000);
+    }
+
+    /// `txs` arrived in the wallet `w` and were announced as pending.
+    fn all_announced(payload: &mut VaultPayload, txs: &[Seen]) {
+        record(payload, "w", false, &arrived(txs), NOW);
+        assert_eq!(claim(payload, "w", 10, NOW).len(), txs.len());
+    }
+
+    /// One transaction spending what each of `others` spends.
+    fn merging(others: &[&Seen], txid: &str, net_sats: i64, confirmed: bool) -> Seen {
+        Seen {
+            txid: txid.to_owned(),
+            net_sats,
+            confirmed,
+            spends: others.iter().flat_map(|tx| tx.spends.clone()).collect(),
+        }
+    }
+
+    /// A sync that sees `by` in the place of `gone`.
+    fn replaced(payload: &mut VaultPayload, gone: &[&Seen], by: &Seen) -> Vec<LiveTx> {
+        let gone: Vec<Seen> = gone.iter().map(|tx| (*tx).clone()).collect();
+        let moves = Moves {
+            new: vec![by.clone()],
+            pending_before: gone.clone(),
+            gone,
+            ..Moves::default()
+        };
+        record(payload, "w", false, &moves, NOW);
+        claim(payload, "w", 10, NOW)
+    }
+
+    /// A sync that no longer sees `tx`, then the one that settles it.
+    fn evicted(payload: &mut VaultPayload, tx: &Seen) -> Vec<LiveTx> {
+        let moves = Moves {
+            pending_before: vec![tx.clone()],
+            gone: vec![tx.clone()],
+            ..Moves::default()
+        };
+        record(payload, "w", false, &moves, NOW);
+        reread(payload, "w", DROPPED_AFTER);
+        claim(payload, "w", 10, NOW)
+    }
+
+    fn amounts(claimed: &[LiveTx]) -> Vec<(&str, TxStage, i64)> {
+        claimed
+            .iter()
+            .map(|tx| (tx.txid.as_str(), tx.stage, tx.net_sats))
+            .collect()
+    }
+
+    /// Two payments announced, replaced by one transaction that pays for
+    /// one of them only: it stands for that one, and the other is said
+    /// to be dropped, whether the replacement is pending or in a block.
+    #[test]
+    fn a_replacement_that_pays_for_one_of_two_payments_drops_the_other() {
+        let a = seen("a", 50_000, false);
+        let b = seen("b", 50_000, false);
+        let mut payload = VaultPayload::default();
+        all_announced(&mut payload, &[a.clone(), b.clone()]);
+        let c = merging(&[&a, &b], "c", 49_800, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[&a, &b], &c)),
+            [("b", TxStage::Dropped, 50_000)]
+        );
+        reread(&mut payload, "w", DROPPED_AFTER);
+        assert!(claim(&mut payload, "w", 10, NOW).is_empty());
+        let mined = Seen {
+            confirmed: true,
+            ..c
+        };
+        record(&mut payload, "w", false, &confirmed(&[mined]), NOW);
+        assert_eq!(
+            replacing_of(&claim(&mut payload, "w", 10, NOW)),
+            [("c", TxStage::Confirmed, Some("a"))]
+        );
+
+        let mut payload = VaultPayload::default();
+        all_announced(&mut payload, &[a.clone(), b.clone()]);
+        let c = merging(&[&a, &b], "c", 49_800, true);
+        assert_eq!(
+            replacing_of(&replaced(&mut payload, &[&a, &b], &c)),
+            [
+                ("c", TxStage::Confirmed, Some("a")),
+                ("b", TxStage::Dropped, None)
+            ]
+        );
+    }
+
+    /// The payment a replacement stands for is the one it can pay: the
+    /// largest that holds in its amount, whatever the order they came
+    /// in, and every other one is said dropped.
+    #[test]
+    fn a_replacement_stands_for_the_payments_its_amount_holds() {
+        let a = seen("a", 100_000, false);
+        let b = seen("b", 20_000, false);
+        let c = seen("c", 50_000, false);
+        let mut payload = VaultPayload::default();
+        all_announced(&mut payload, &[a.clone(), b.clone(), c.clone()]);
+        let d = merging(&[&a, &b, &c], "d", 70_000, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[&a, &b, &c], &d)),
+            [("a", TxStage::Dropped, 100_000)]
+        );
+    }
+
+    /// Two payments announced, replaced by one transaction that pays for
+    /// both: nothing to say. If it vanishes, or is cut down, each of the
+    /// payments it stood for is said dropped.
+    #[test]
+    fn a_replacement_that_pays_for_two_payments_stands_for_both() {
+        let a = seen("a", 50_000, false);
+        let b = seen("b", 30_000, false);
+        let c = merging(&[&a, &b], "c", 79_500, false);
+        let mut payload = VaultPayload::default();
+        all_announced(&mut payload, &[a.clone(), b.clone()]);
+        assert!(replaced(&mut payload, &[&a, &b], &c).is_empty());
+        assert_eq!(
+            amounts(&evicted(&mut payload, &c)),
+            [
+                ("a", TxStage::Dropped, 50_000),
+                ("b", TxStage::Dropped, 30_000)
+            ]
+        );
+
+        let mut payload = VaultPayload::default();
+        all_announced(&mut payload, &[a.clone(), b.clone()]);
+        assert!(replaced(&mut payload, &[&a, &b], &c).is_empty());
+        // The vault closes and opens in between.
+        let stored = serde_json::to_value(&payload).unwrap();
+        let mut payload: VaultPayload = serde_json::from_value(stored).unwrap();
+        let d = replacing(&c, "d", 30_000, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[&c], &d)),
+            [("a", TxStage::Dropped, 50_000)]
+        );
+        assert_eq!(
+            amounts(&evicted(&mut payload, &d)),
+            [("b", TxStage::Dropped, 30_000)]
+        );
+    }
+
+    /// Two payments a sync no longer saw, then one transaction in their
+    /// place that pays for one of them.
+    #[test]
+    fn a_late_replacement_of_two_payments_drops_the_one_it_does_not_pay() {
+        let a = seen("a", 50_000, false);
+        let b = seen("b", 50_000, false);
+        let mut payload = VaultPayload::default();
+        all_announced(&mut payload, &[a.clone(), b.clone()]);
+        let moves = Moves {
+            pending_before: vec![a.clone(), b.clone()],
+            gone: vec![a.clone(), b.clone()],
+            ..Moves::default()
+        };
+        record(&mut payload, "w", false, &moves, NOW);
+        assert!(claim(&mut payload, "w", 10, NOW).is_empty());
+        let c = merging(&[&a, &b], "c", 50_000, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[], &c)),
+            [("b", TxStage::Dropped, 50_000)]
+        );
+        assert!(payload.vanishing.is_empty());
+    }
+
+    /// What fee bumps may take is measured from the amount announced,
+    /// however many there are: a payment brought down little by little
+    /// is said once it is past that, and so is a spend that grows.
+    #[test]
+    fn small_cuts_in_a_row_are_measured_from_the_amount_announced() {
+        let mut payload = VaultPayload::default();
+        let a = seen("a", 100_000, false);
+        announced(&mut payload, &a);
+        let b = replacing(&a, "b", 90_000, false);
+        assert!(replaced(&mut payload, &[&a], &b).is_empty());
+        let c = replacing(&a, "c", 81_000, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[&b], &c)),
+            [
+                ("c", TxStage::Mempool, 81_000),
+                ("a", TxStage::Dropped, 100_000)
+            ]
+        );
+
+        let mut payload = VaultPayload::default();
+        let out = seen("out", -100_000, false);
+        announced(&mut payload, &out);
+        let more = replacing(&out, "more", -110_000, false);
+        assert!(replaced(&mut payload, &[&out], &more).is_empty());
+        let most = replacing(&out, "most", -120_000, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[&more], &most)),
+            [("most", TxStage::Mempool, -120_000)]
+        );
+    }
+
+    /// One payment replaced by two transactions that each pay as much:
+    /// one stands for it, the other is a payment nobody was told of.
+    #[test]
+    fn a_payment_is_stood_for_by_one_transaction() {
+        let mut payload = VaultPayload::default();
+        let mut a = seen("a", 50_000, false);
+        a.spends.push(("second-parent-of-a".to_owned(), 0));
+        announced(&mut payload, &a);
+        let half = |txid: &str, input: usize| Seen {
+            spends: vec![a.spends[input].clone()],
+            ..seen(txid, 50_000, false)
+        };
+        let moves = Moves {
+            new: vec![half("b", 0), half("c", 1)],
+            pending_before: vec![a.clone()],
+            gone: vec![a.clone()],
+            ..Moves::default()
+        };
+        record(&mut payload, "w", false, &moves, NOW);
+        assert_eq!(
+            amounts(&claim(&mut payload, "w", 10, NOW)),
+            [("c", TxStage::Mempool, 50_000)]
+        );
+    }
+
+    /// A server lists two transactions that spend the same coin, both in
+    /// the place of a payment announced. What replaces them in turn is
+    /// still measured from the amount announced.
+    #[test]
+    fn a_payment_replaced_twice_over_keeps_the_amount_announced() {
+        let mut payload = VaultPayload::default();
+        let a = seen("a", 100_000, false);
+        announced(&mut payload, &a);
+        let b = replacing(&a, "b", 90_000, false);
+        assert!(replaced(&mut payload, &[&a], &b).is_empty());
+        let c = replacing(&a, "c", 90_000, false);
+        let both = Moves {
+            new: vec![c.clone()],
+            pending_before: vec![b.clone()],
+            ..Moves::default()
+        };
+        record(&mut payload, "w", false, &both, NOW);
+        assert!(claim(&mut payload, "w", 10, NOW).is_empty());
+        let d = replacing(&a, "d", 81_000, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[&b, &c], &d)),
+            [
+                ("d", TxStage::Mempool, 81_000),
+                ("a", TxStage::Dropped, 100_000)
+            ]
+        );
+    }
+
+    /// Announced by a build that kept no amount: a fee bump is measured
+    /// from the payment as the wallet last held it, and two payments
+    /// replaced by one that pays for one of them are told apart.
+    #[test]
+    fn payments_announced_without_an_amount_are_replaced_as_before() {
+        let from_before = |txids: &[&str]| {
+            let mut stored = serde_json::to_value(VaultPayload::default()).unwrap();
+            stored["announced"] = txids
+                .iter()
+                .map(|txid| {
+                    serde_json::json!({ "wallet_id": "w", "txid": txid, "stage": "mempool" })
+                })
+                .collect();
+            serde_json::from_value::<VaultPayload>(stored).unwrap()
+        };
+        let a = seen("a", 50_000, false);
+        let b = seen("b", 50_000, false);
+
+        let mut payload = from_before(&["a"]);
+        let bump = replacing(&a, "bump", 49_800, false);
+        assert!(replaced(&mut payload, &[&a], &bump).is_empty());
+        assert_eq!(
+            amounts(&evicted(&mut payload, &bump)),
+            [("a", TxStage::Dropped, 50_000)]
+        );
+
+        let mut payload = from_before(&["a", "b"]);
+        let c = merging(&[&a, &b], "c", 50_000, false);
+        assert_eq!(
+            amounts(&replaced(&mut payload, &[&a, &b], &c)),
+            [("b", TxStage::Dropped, 50_000)]
+        );
     }
 
     /// Replaced by a transaction that pays the wallet and is already in

@@ -14,6 +14,7 @@ pub(crate) mod sync;
 use page::PageTx;
 
 use crate::broadcast::{SpentBy, SpentIn};
+use crate::chain::address::{AddressRead, ListTop, spent_unseen};
 use crate::chain::{Failure, Fault, IoOutage, PrevoutFacts, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
@@ -352,6 +353,25 @@ impl Client {
 
     async fn tx_status(&self, txid: &Txid) -> Result<api::TxStatus, Fault> {
         self.get_json(&format!("/tx/{txid}/status")).await
+    }
+
+    /// The transaction said to spend `coin`, `None` when the server does
+    /// not have it. One that spends another refuses the server.
+    async fn spender(&self, txid: &Txid, coin: &OutPoint) -> Result<Option<PageTx>, Fault> {
+        let tx: Option<PageTx> = self.get_json_opt(&format!("/tx/{txid}")).await?;
+        let spends = |tx: &PageTx| {
+            tx.txid == *txid
+                && tx
+                    .vin
+                    .iter()
+                    .any(|vin| OutPoint::new(vin.txid, vin.vout) == *coin)
+        };
+        match tx {
+            Some(tx) if !spends(&tx) => Err(Fault::other(
+                "the server answered with another transaction than the one asked for",
+            )),
+            tx => Ok(tx),
+        }
     }
 
     /// Whether an output is spent, `None` when the server cannot say.
@@ -735,12 +755,17 @@ fn find_cause<'e>(
 
 /// One round of address history: the transactions fetched and, when
 /// older ones remain, the cursor to continue from.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct HistoryRound {
     pub txs: Vec<AddressTx>,
     /// Txid to pass as `from` to fetch the next round; `None` when the
     /// history is exhausted.
     pub cursor: Option<String>,
+    /// Confirmed transactions the server counts of the address, in this
+    /// round or not.
+    pub total: usize,
+    /// Those of the round it did not prove, listed without their height.
+    pub unproven: usize,
 }
 
 /// Fetches the complete state of a single watched address. `held` is
@@ -751,44 +776,111 @@ pub(crate) async fn fetch_address_state(
     address: &str,
     network: Network,
     held: &[AddressTx],
-) -> Result<AddressWatchState, Fault> {
+) -> Result<AddressRead, Fault> {
     let address = parse_address(address, network)?;
     let our_script = address.script_pubkey();
     check_network(client, network).await?;
 
-    let tip_height = sync::proven_tip(client, network).await?;
+    let (tip_height, tip_time) = sync::proven_tip(client, network).await?;
     let stats = client.address_stats(&address).await?;
 
-    let round = history_round(
+    let mut round = history_round(
         client,
         &address,
         &our_script,
         network,
         tip_height,
         None,
-        Some(stats.chain_stats.tx_count as usize),
+        stats.chain_stats.tx_count as usize,
         held,
     )
     .await?;
 
+    let listed = client.address_utxos(&address).await?;
+    let waiting = round.txs.iter().filter(|tx| tx.height.is_none()).count() - round.unproven;
+    if (waiting as u64) < u64::from(stats.mempool_stats.tx_count) {
+        let unspent = listed
+            .iter()
+            .map(|utxo| OutPoint::new(utxo.txid, utxo.vout))
+            .collect();
+        let hidden = hidden_spends(client, &our_script, network, &round.txs, held, &unspent);
+        round.txs.splice(..0, hidden.await?);
+    }
     let utxos = coins(
         client,
         network,
         tip_height,
         &our_script,
-        client.address_utxos(&address).await?,
+        listed,
         &round,
         held,
     )
     .await?;
 
-    Ok(AddressWatchState {
-        txs: round.txs,
-        utxos,
-        tip_height,
-        truncated: round.cursor.is_some(),
-        history_cursor: round.cursor,
+    Ok(AddressRead {
+        tip_time,
+        confirmed: round.total.saturating_sub(round.unproven),
+        state: AddressWatchState {
+            txs: round.txs,
+            utxos,
+            tip_height,
+            truncated: round.cursor.is_some(),
+            history_cursor: round.cursor,
+        },
     })
+}
+
+/// The spends of the address the server left off its list, too many
+/// unconfirmed transactions being on it: those of the coins it no longer
+/// lists and that nothing read spends ([`spent_unseen`]), each asked for
+/// (`/tx/:txid/outspend/:vout`). The balance is right without them, the
+/// list lacks what left. Taken as unconfirmed: one that went into a block
+/// meanwhile is proven at the next sync.
+async fn hidden_spends(
+    client: &Client,
+    our_script: &bdk_wallet::bitcoin::ScriptBuf,
+    network: Network,
+    read: &[AddressTx],
+    held: &[AddressTx],
+    unspent: &std::collections::HashSet<OutPoint>,
+) -> Result<Vec<AddressTx>, Fault> {
+    let mut found: Vec<PageTx> = Vec::new();
+    for coin in spent_unseen(read, held, unspent) {
+        let spends = |tx: &PageTx| {
+            tx.vin
+                .iter()
+                .any(|vin| OutPoint::new(vin.txid, vin.vout) == coin)
+        };
+        if found.iter().any(spends) {
+            continue;
+        }
+        let status = client.output_status(&coin.txid, coin.vout).await?;
+        let Some(spender) = status.and_then(|status| status.txid) else {
+            continue;
+        };
+        found.extend(client.spender(&spender, &coin).await?);
+    }
+    name_coins(client, our_script, network, held, &mut found).await?;
+    let mut txs = Vec::with_capacity(found.len());
+    for tx in found {
+        let whole = tx.to_tx();
+        if whole.compute_txid() != tx.txid {
+            return Err(Fault::other(
+                "the server answered with another transaction than the one it listed",
+            ));
+        }
+        let tx = AddressTx {
+            height: None,
+            timestamp: None,
+            ..to_address_tx(tx, &whole, our_script, network)
+        };
+        client.keep(crate::chain::held_by(&tx))?;
+        txs.push(tx);
+    }
+    if !txs.is_empty() {
+        check_spent(client, our_script, &txs, &[read, held].concat()).await?;
+    }
+    Ok(txs)
 }
 
 /// The coins of the address, as far as what was read vouches for each,
@@ -970,7 +1062,8 @@ pub(crate) async fn fetch_address_history(
         .parse()
         .map_err(|_| format!("invalid history cursor: {from}"))?;
     check_network(client, network).await?;
-    let tip = sync::proven_tip(client, network).await?;
+    let (tip, _) = sync::proven_tip(client, network).await?;
+    let total = client.address_stats(&address).await?.chain_stats.tx_count as usize;
     history_round(
         client,
         &address,
@@ -978,10 +1071,41 @@ pub(crate) async fn fetch_address_history(
         network,
         tip,
         Some(from),
-        None,
+        total,
         &[],
     )
     .await
+}
+
+/// How many confirmed transactions the server lists that a list whose top
+/// is `top` was read too early to hold: the pages are read from the newest
+/// down to that top, a round of them at most.
+pub(crate) async fn confirmed_above(
+    client: &Client,
+    address: &str,
+    network: Network,
+    top: &ListTop,
+) -> Result<usize, Fault> {
+    let address = parse_address(address, network)?;
+    let mut above = 0;
+    let mut last_seen: Option<Txid> = None;
+    for _ in 0..HISTORY_PAGES_PER_ROUND {
+        let page = client.address_txs(&address, last_seen).await?;
+        let confirmed: Vec<(Txid, u32)> = page
+            .iter()
+            .filter(|tx| tx.status.confirmed)
+            .filter_map(|tx| Some((tx.txid, tx.status.block_height?)))
+            .collect();
+        above += confirmed
+            .iter()
+            .filter(|(txid, height)| top.is_under(txid, *height))
+            .count();
+        match confirmed.last() {
+            Some((txid, height)) if *height >= top.height => last_seen = Some(*txid),
+            _ => break,
+        }
+    }
+    Ok(above)
 }
 
 /// Refuses a server whose genesis block is not the network's. Testnet,
@@ -1032,7 +1156,9 @@ pub(crate) fn parse_address(address: &str, network: Network) -> Result<Address, 
 /// what the wallet holds below would come to more than the server counts,
 /// or holds one the wallet could not prove, the pages are read on. As
 /// long as no server proves that one, each sync reads down to it again,
-/// a round at most: the price of not leaving it out.
+/// a round at most: the price of not leaving it out. One an earlier
+/// version kept without its coin ([`AddressTx::lacks_a_coin`]) does not
+/// count as held, and is read again the same way, once.
 #[allow(
     clippy::too_many_arguments,
     reason = "two callers in this file, each with its own paging state; a struct would only rename them"
@@ -1044,12 +1170,19 @@ async fn history_round(
     network: Network,
     tip: u32,
     from: Option<Txid>,
-    confirmed_total: Option<usize>,
+    total: usize,
     held: &[AddressTx],
 ) -> Result<HistoryRound, Fault> {
+    // An older round starts who knows how far down the count.
+    let whole = from.is_none().then_some(total);
     let known: std::collections::HashMap<&str, Option<u32>> = held
         .iter()
         .map(|tx| (tx.txid.as_str(), tx.height))
+        .collect();
+    let lacking: std::collections::HashSet<&str> = held
+        .iter()
+        .filter(|tx| tx.lacks_a_coin())
+        .map(|tx| tx.txid.as_str())
         .collect();
     let held_times: std::collections::HashMap<(&str, Option<u32>), Option<u64>> = held
         .iter()
@@ -1088,32 +1221,35 @@ async fn history_round(
                 }
             }
             let tx = to_address_tx(tx, &whole, our_script, network);
-            all_held &= known.get(tx.txid.as_str()) == Some(&tx.height);
+            all_held &= known.get(tx.txid.as_str()) == Some(&tx.height)
+                && !lacking.contains(tx.txid.as_str());
             client.keep(crate::chain::held_by(&tx))?;
             txs.push(tx);
         }
         Ok::<_, Fault>((confirmed, last_seen, all_held))
     };
-    let (mut confirmed_so_far, mut last, mut all_held) =
-        read(client.address_txs(address, from).await?, &mut txs)?;
+    let mut page = client.address_txs(address, from).await?;
+    name_coins(client, our_script, network, held, &mut page).await?;
+    let (mut confirmed_so_far, mut last, mut all_held) = read(page, &mut txs)?;
     // The transactions the server sent this round, ahead of those filled
     // from what the wallet holds.
     let mut sent = txs.len();
     let mut cursor: Option<String> = None;
     let mut pages = 1usize;
     loop {
-        // The whole history is in hand: `confirmed_total` counts it from
-        // the address stats, so no probing request is needed.
-        if let Some(total) = confirmed_total
-            && confirmed_so_far >= total
-        {
+        // The whole history is in hand: the address stats count it, so no
+        // probing request is needed.
+        if whole.is_some_and(|total| confirmed_so_far >= total) {
             break;
         }
         let Some(last_seen) = last else {
+            if whole.is_some() {
+                return Err(Fault::other(crate::chain::CUT_SHORT));
+            }
             break;
         };
         if all_held
-            && let Some(total) = confirmed_total
+            && let Some(total) = whole
             && let Some(filled) = fill_from_held(client, &mut txs, held, confirmed_so_far, total)?
         {
             confirmed_so_far += filled;
@@ -1130,11 +1266,17 @@ async fn history_round(
             cursor = Some(last_seen.to_string());
             break;
         }
-        let page = client.address_txs(address, Some(last_seen)).await?;
+        let mut page = client.address_txs(address, Some(last_seen)).await?;
         pages += 1;
         if page.is_empty() {
+            // The pages ended before the count did: the rest would be
+            // left out without a word.
+            if whole.is_some() {
+                return Err(Fault::other(crate::chain::CUT_SHORT));
+            }
             break;
         }
+        name_coins(client, our_script, network, held, &mut page).await?;
         (confirmed_so_far, last, all_held) = read(page, &mut txs)?;
         sent = txs.len();
     }
@@ -1145,6 +1287,7 @@ async fn history_round(
         .zip(times)
         .map(|((txid, block), time)| ((txid.to_string(), block.height), time))
         .collect();
+    let mut unproven = 0;
     for tx in &mut txs {
         let Some(height) = tx.height else {
             continue;
@@ -1154,6 +1297,7 @@ async fn history_round(
             Some(None) => {
                 tx.height = None;
                 tx.timestamp = None;
+                unproven += 1;
             }
             None => {
                 if let Some(time) = held_times.get(&(tx.txid.as_str(), Some(height))) {
@@ -1162,7 +1306,89 @@ async fn history_round(
             }
         }
     }
-    Ok(HistoryRound { txs, cursor })
+    Ok(HistoryRound {
+        txs,
+        cursor,
+        total,
+        unproven,
+    })
+}
+
+/// Gives each input of a page the coin it spends where the server left it
+/// out, as some do past the first inputs of a transaction: from the
+/// transaction when the wallet holds it, else off the one that paid the
+/// coin (`/tx/:txid/raw`). A server that does not have that one, or whose
+/// does not pay the coin, is refused: a spend from the address would read
+/// as a payment received of its change. Only a coinbase spends no coin,
+/// whatever the server says is one.
+async fn name_coins(
+    client: &Client,
+    our_script: &bdk_wallet::bitcoin::ScriptBuf,
+    network: Network,
+    held: &[AddressTx],
+    page: &mut [PageTx],
+) -> Result<(), Fault> {
+    use std::collections::{BTreeSet, HashMap};
+    let unnamed =
+        |vin: &page::PageVin| vin.prevout.is_none() && !OutPoint::new(vin.txid, vin.vout).is_null();
+    for tx in page.iter_mut().filter(|tx| tx.vin.iter().any(unnamed)) {
+        let txid = tx.txid.to_string();
+        let Some(held) = held.iter().find(|held| held.txid == txid) else {
+            continue;
+        };
+        for (vin, known) in tx.vin.iter_mut().zip(&held.inputs) {
+            let same =
+                known.prev_txid == Some(vin.txid.to_string()) && known.prev_vout == Some(vin.vout);
+            let script = match (known.is_mine, &known.address) {
+                (true, _) => Some(our_script.clone()),
+                (false, Some(address)) => parse_address(address, network)
+                    .ok()
+                    .map(|address| address.script_pubkey()),
+                (false, None) => None,
+            };
+            if unnamed(vin)
+                && same
+                && let (Some(value), Some(scriptpubkey)) = (known.value_sats, script)
+            {
+                vin.prevout = Some(page::PageOut {
+                    value,
+                    scriptpubkey,
+                });
+            }
+        }
+    }
+    let paying: BTreeSet<Txid> = page
+        .iter()
+        .flat_map(|tx| &tx.vin)
+        .filter(|vin| unnamed(vin))
+        .map(|vin| vin.txid)
+        .collect();
+    let paying: Vec<Txid> = paying.into_iter().collect();
+    for batch in paying.chunks(PARALLEL_REQUESTS) {
+        let txs =
+            futures_util::future::try_join_all(batch.iter().map(|txid| client.tx(txid))).await?;
+        let mut paid: HashMap<Txid, Transaction> = HashMap::new();
+        for (txid, tx) in batch.iter().zip(txs) {
+            let tx = tx
+                .filter(|tx| tx.compute_txid() == *txid)
+                .ok_or_else(Fault::coin_not_paid)?;
+            client.keep(tx.total_size())?;
+            paid.insert(*txid, tx);
+        }
+        for vin in page.iter_mut().flat_map(|tx| &mut tx.vin) {
+            if let (true, Some(tx)) = (unnamed(vin), paid.get(&vin.txid)) {
+                let out = tx
+                    .output
+                    .get(vin.vout as usize)
+                    .ok_or_else(Fault::coin_not_paid)?;
+                vin.prevout = Some(page::PageOut {
+                    value: out.value.to_sat(),
+                    scriptpubkey: out.script_pubkey.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a server that says a coin a transaction it sent this round
@@ -1286,9 +1512,10 @@ struct SaidCoin {
 /// more than the server counts: what the wallet holds below is then not
 /// the server's history, and the pages are read on. So are they when one
 /// the round takes is held without its height, its proof having been
-/// unsure, to prove it again, and when those held do not fill the round
-/// though the server counts more: one is missing, as an earlier version
-/// dropped those it could not prove.
+/// unsure, to prove it again, or without a coin it spends, to read it
+/// again, and when those held do not fill the round though the server
+/// counts more: one is missing, as an earlier version dropped those it
+/// could not prove.
 fn fill_from_held(
     client: &Client,
     txs: &mut Vec<AddressTx>,
@@ -1315,7 +1542,8 @@ fn fill_from_held(
     let room = (HISTORY_PAGES_PER_ROUND * PAGE).saturating_sub(confirmed_so_far);
     let wanted = room.min(total - confirmed_so_far);
     let older: Vec<AddressTx> = older.into_iter().take(room).cloned().collect();
-    if older.len() < wanted || older.iter().any(|tx| tx.height.is_none()) {
+    let whole = |tx: &AddressTx| tx.height.is_some() && !tx.lacks_a_coin();
+    if older.len() < wanted || !older.iter().all(whole) {
         return Ok(None);
     }
     for tx in &older {
@@ -1386,7 +1614,7 @@ fn to_address_tx(
     // Electrum: none for a coinbase, nor for an input without its coin.
     // The server's own figure for it would be one more claim, which
     // nothing checks against the coins.
-    let is_coinbase = tx.vin.first().is_some_and(|vin| vin.is_coinbase);
+    let is_coinbase = whole.is_coinbase();
     let paid_in = tx.vin.iter().try_fold(0u64, |sum, vin| {
         sum.checked_add(vin.prevout.as_ref()?.value)
     });
@@ -1545,7 +1773,9 @@ async fn spend_proven(
     let proof = async {
         let tip = match proofs.tip {
             Some(tip) => tip,
-            None => *proofs.tip.insert(sync::proven_tip(client, network).await?),
+            None => *proofs
+                .tip
+                .insert(sync::proven_tip(client, network).await?.0),
         };
         sync::prove_confirmations(client, network, tip, &[(txid, block)]).await
     };
@@ -1574,7 +1804,7 @@ pub(crate) async fn tx_standing(
 ) -> Result<TxStanding, Fault> {
     // Proven as a sync proves it: a height alone would make the
     // transaction as deep as the server cared to say.
-    let tip_height = sync::proven_tip(client, network).await?;
+    let (tip_height, _) = sync::proven_tip(client, network).await?;
     let found = client.knows_tx(txid).await?;
     if !found {
         return Ok(TxStanding {
@@ -2188,6 +2418,59 @@ mod error_tests {
         let mut held = whole.txs.clone();
         held.swap(24, 25);
         assert_eq!(fetch(&held).await, (whole, 1));
+    }
+
+    /// A coin the server lists without its script or its value is read off
+    /// the transaction that paid it: a spend from the address is one,
+    /// whoever's the other coins are. Once held, nothing is asked again. A
+    /// server that does not have that transaction either is refused.
+    #[tokio::test]
+    async fn a_coin_listed_without_its_value_is_read_where_it_was_paid() {
+        use crate::testkit::{
+            ADDRESS, ADDRESS_SCRIPT, FakeMempool, esplora_listed, nowhere, script, transaction,
+        };
+        let server = FakeMempool::start(false, 0).await;
+        let paid = transaction(&[nowhere(1, 0)], &[(ADDRESS_SCRIPT, 60_000)]);
+        let theirs = transaction(&[nowhere(2, 0)], &[(&script(8), 5_000)]);
+        let coins = [&paid, &theirs].map(|tx| OutPoint::new(tx.compute_txid(), 0));
+        let spend = transaction(&coins, &[(&script(9), 20_000), (ADDRESS_SCRIPT, 44_000)]);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.address_txs = vec![
+                esplora_listed(&spend, Some(499), |_| None),
+                esplora_listed(&paid, Some(498), |_| Some((script(7), 61_000))),
+            ];
+            state.raw.insert(
+                theirs.compute_txid().to_string(),
+                bdk_wallet::bitcoin::consensus::encode::serialize(&theirs),
+            );
+        }
+        let base = format!("http://{}/api", server.address);
+        let fetch = async |held: &[AddressTx]| {
+            let client = client_for_run(&base, None).unwrap();
+            fetch_address_state(&client, ADDRESS, Network::Signet, held).await
+        };
+        let raws = || {
+            let state = server.state.lock().unwrap();
+            let raw = state.paths.iter().filter(|path| path.ends_with("/raw"));
+            raw.count()
+        };
+
+        let state = fetch(&[]).await.unwrap();
+        let read = &state.txs[0];
+        assert_eq!((read.net_sats, read.fee_sats), (-16_000, Some(1_000)));
+        let mine: Vec<bool> = read.inputs.iter().map(|input| input.is_mine).collect();
+        assert_eq!(mine, [true, false]);
+        let asked = raws();
+        assert_eq!(fetch(&state.txs).await.unwrap(), state);
+        assert_eq!(raws(), asked);
+
+        server.state.lock().unwrap().raw.clear();
+        let refused = fetch(&[]).await.unwrap_err();
+        assert!(
+            refused.contains(crate::chain::proof::COIN_NOT_PAID),
+            "{refused}"
+        );
     }
 
     /// A server that redirects is not followed: an Esplora instance

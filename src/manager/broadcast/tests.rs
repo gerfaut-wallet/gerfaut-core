@@ -1961,3 +1961,51 @@ async fn a_transaction_no_server_got_is_said_not_sent() {
         assert_eq!(error.code(), code, "{error}");
     }
 }
+
+/// A transaction a server was handed without a verdict may be on the
+/// network, and stays so through every try that fails after it: the next
+/// one reaches no server, or finds no way to any, or a node refuses it.
+/// Only a server that takes it ends the doubt, and another transaction
+/// never had it.
+#[tokio::test]
+async fn a_failed_retry_does_not_take_back_that_it_may_have_been_sent() {
+    use crate::testkit::FakeElectrum;
+
+    let server = FakeElectrum::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    manager
+        .set_backend(Network::Regtest, server.backend())
+        .await
+        .unwrap();
+    let send = async |n: u8| {
+        manager
+            .broadcast_transaction(Network::Regtest, &signed(n))
+            .await
+            .map_err(|error| error.code())
+    };
+    let cut = |method: Option<&'static str>| server.state.lock().unwrap().cut = method;
+
+    cut(Some("blockchain.transaction.broadcast"));
+    assert_eq!(send(1).await.unwrap_err(), ErrorCode::BroadcastUnanswered);
+
+    cut(Some("server.version"));
+    assert_eq!(send(1).await.unwrap_err(), ErrorCode::BroadcastUnanswered);
+    assert_eq!(send(2).await.unwrap_err(), ErrorCode::BroadcastUnsent);
+
+    cut(None);
+    let refusal = "sendrawtransaction RPC error -26: min relay fee not met";
+    server
+        .state
+        .lock()
+        .unwrap()
+        .refuse
+        .insert("blockchain.transaction.broadcast", refusal.to_owned());
+    assert_eq!(send(1).await.unwrap_err(), ErrorCode::BroadcastUnanswered);
+    assert_eq!(send(2).await.unwrap_err(), ErrorCode::Broadcast);
+
+    server.state.lock().unwrap().refuse.clear();
+    send(1).await.unwrap();
+    cut(Some("server.version"));
+    assert_eq!(send(1).await.unwrap_err(), ErrorCode::BroadcastUnsent);
+}

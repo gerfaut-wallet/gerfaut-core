@@ -380,7 +380,8 @@ fn take_address(
         coin.timestamp = Some(time);
     }
     taken.tip_height = taken.tip_height.max(top.last_height());
-    apply_address_state(state, meta, taken, server, started, false).map(Some)
+    // No history was read, and the server counted nothing of it.
+    apply_address_state(state, meta, taken, 0, server, started, false).map(Some)
 }
 
 #[cfg(test)]

@@ -146,6 +146,9 @@ pub(crate) fn parse(url: &str) -> Result<(bool, String, u16), String> {
     // resolver was asked for it in the clear.
     let host =
         crate::chain::canonical_host(host).map_err(|_| format!("{host} is not a server name"))?;
+    if crate::chain::connect::key_long(&host) {
+        return Err("the host looks like a key, not the name of a server".to_owned());
+    }
     Ok((tls, host, port))
 }
 

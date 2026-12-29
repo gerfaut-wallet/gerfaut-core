@@ -338,7 +338,8 @@ impl WalletManager {
     /// A failure says how far the transaction went: refused, never handed
     /// to anyone, or handed over with no verdict in return, in which case
     /// it may be on the network ([`CoreError::BroadcastUnanswered`]), what
-    /// another server says of it and what fails afterwards aside.
+    /// another server says of it and what fails afterwards aside, a later
+    /// call for the same transaction included.
     ///
     /// Settings that change the way to the servers meanwhile are followed
     /// from the next server on. The one it is being handed to is waited
@@ -356,7 +357,8 @@ impl WalletManager {
                 detail: "the transaction is not fully signed".to_owned(),
             });
         }
-        let mut turns: Vec<Turn> = Vec::new();
+        let sent = (network, decoded.tx.compute_txid());
+        let mut turns = self.unanswered().get(&sent).cloned().unwrap_or_default();
         'way: loop {
             // The servers of the way left behind have nothing to say any
             // more, except those that may have the transaction.
@@ -375,8 +377,9 @@ impl WalletManager {
                 match chain::broadcast(endpoint, &decoded.tx, proxy.as_deref()).await {
                     Ok(()) => {
                         self.note_send(endpoint, &failures);
+                        self.unanswered().remove(&sent);
                         let report = BroadcastReport {
-                            txid: decoded.tx.compute_txid().to_string(),
+                            txid: sent.1.to_string(),
                             backend: endpoint.label(),
                             at: now_secs(),
                         };
@@ -386,6 +389,14 @@ impl WalletManager {
                     Err(failure) => {
                         let turn = Turn::of(endpoint, &failure);
                         let refused = turn.end == TurnEnd::Refused;
+                        if turn.end == TurnEnd::NoVerdict {
+                            // A server's last word replaces its earlier one.
+                            turns.retain(|held| !held.is_doubt_of(&turn.host));
+                            let mut unanswered = self.unanswered();
+                            let doubts = unanswered.entry(sent).or_default();
+                            doubts.retain(|held| !held.is_doubt_of(&turn.host));
+                            doubts.push(turn.clone());
+                        }
                         turns.push(turn);
                         if refused {
                             break;
@@ -399,6 +410,15 @@ impl WalletManager {
             }
             return Err(broadcast_failure(&turns));
         }
+    }
+
+    /// The turns of the transactions handed over with no verdict in return,
+    /// for as long as the application runs. Only a server that takes one
+    /// removes it.
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, Unanswered> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The servers a broadcast is handed to, in order, and the Tor proxy
@@ -687,7 +707,7 @@ enum TurnEnd {
 /// The turn of one server that did not take a transaction, and what it
 /// said, or what went wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Turn {
+pub(super) struct Turn {
     host: String,
     detail: String,
     end: TurnEnd,
@@ -706,7 +726,16 @@ impl Turn {
             end,
         }
     }
+
+    /// Whether this is `host` leaving a transaction without a verdict.
+    fn is_doubt_of(&self, host: &str) -> bool {
+        self.end == TurnEnd::NoVerdict && self.host == host
+    }
 }
+
+/// The servers that may have each transaction: see
+/// [`WalletManager::broadcast_transaction`].
+pub(super) type Unanswered = HashMap<(Network, Txid), Vec<Turn>>;
 
 /// Why no server took a transaction. One that may have it outweighs one
 /// that refused it: what a node turns down, another may have passed on.

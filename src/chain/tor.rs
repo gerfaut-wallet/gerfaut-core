@@ -516,6 +516,7 @@ async fn resolve_with(
     embedded: Option<impl AsyncFnOnce() -> CoreResult<socks::Access>>,
 ) -> CoreResult<TorRoute> {
     let system = settings.system_socks();
+    let named = shown(system);
     let via_system = || TorRoute {
         socks: system.to_owned(),
         via: TorVia::System,
@@ -557,7 +558,7 @@ async fn resolve_with(
                 Ok(via_system())
             } else {
                 Err(CoreError::Tor(format!(
-                    "no Tor proxy answers at {system}; start Tor, or let Gerfaut use its \
+                    "no Tor proxy answers at {named}; start Tor, or let Gerfaut use its \
                      built-in one"
                 )))
             }
@@ -579,21 +580,21 @@ async fn resolve_with(
                 (Some(start), _) => start().await.map(via_embedded),
                 (None, SystemProxy::Loopback(LoopbackOwner::OtherAccount)) => {
                     Err(CoreError::Tor(format!(
-                        "another account on this computer runs the proxy at {system}, and this \
+                        "another account on this computer runs the proxy at {named}, and this \
                          build has no built-in Tor; if that proxy is yours, choose System Tor"
                     )))
                 }
                 (None, SystemProxy::Loopback(_)) => Err(CoreError::Tor(format!(
-                    "Gerfaut can't tell which account runs the proxy at {system}, and this \
+                    "Gerfaut can't tell which account runs the proxy at {named}, and this \
                      build has no built-in Tor; if that proxy is yours, choose System Tor"
                 ))),
                 (None, _) if trust_loopback_socks => Err(CoreError::Tor(format!(
-                    "Tor is not running on this device ({system} does not answer) and this \
+                    "Tor is not running on this device ({named} does not answer) and this \
                      build has no built-in Tor"
                 ))),
                 (None, _) => Err(CoreError::Tor(format!(
                     "this build has no built-in Tor; to use a Tor app running on this device, \
-                     choose it in the settings ({system})"
+                     choose it in the settings ({named})"
                 ))),
             }
         }
@@ -609,11 +610,14 @@ async fn resolve_with(
 
 /// Whether a SOCKS5 proxy answers at `address`: connect, offer "no
 /// authentication", expect it accepted. Anything else, silence past the
-/// budget included, is a no. So is an onion address, kept from before
-/// [`parse_socks_address`] refused one, without a look at it: the
-/// connection would ask the system resolver for its name.
+/// budget included, is a no. So is an onion or a Bitcoin address, a seed phrase, or what looks like a key, kept from before [`parse_socks_address`] refused one, without a
+/// look at it: the connection would ask the system resolver for its name.
 pub(crate) async fn probe(address: &str) -> bool {
-    if names_an_onion(address) {
+    if names_an_onion(address)
+        || names_a_key(address)
+        || super::connect::refuse_typed_secret(address, "tor proxy").is_err()
+        || names_in(address).any(|name| super::connect::wallet_material(name).is_some())
+    {
         return false;
     }
     let greeting = async {
@@ -781,7 +785,7 @@ async fn activity_with(
                     via: TorVia::System,
                 };
             }
-            Some(format!("no Tor proxy answers at {system}"))
+            Some(format!("no Tor proxy answers at {}", shown(system)))
         }
         Some(Err(error)) => Some(error),
         None => None,
@@ -811,6 +815,23 @@ fn names_in(address: &str) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
+/// Whether an address holds what is as long as a key, in any place.
+fn names_a_key(address: &str) -> bool {
+    super::connect::host_is_key_long(address) || names_in(address).any(super::connect::key_long)
+}
+
+/// The proxy's address as an error says it: not a key or a seed phrase,
+/// broken or whole, kept from before [`parse_socks_address`] refused one.
+fn shown(address: &str) -> &str {
+    if super::connect::quotable(address)
+        && super::connect::refuse_typed_secret(address, "tor proxy").is_ok()
+    {
+        address
+    } else {
+        "the address in the settings"
+    }
+}
+
 /// Whether an address holds the name of a hidden service, in any place.
 fn names_an_onion(address: &str) -> bool {
     names_in(address).any(super::is_onion_host)
@@ -821,8 +842,8 @@ fn names_an_onion(address: &str) -> bool {
 /// screen, not at the next sync. A private key or a seed phrase typed
 /// in its place is refused as private material, as in a server address,
 /// and a space unquoted: stored, the words would go to the resolver. So
-/// would an onion address, a Bitcoin address or an extended key, refused
-/// for what they are: a proxy is reached before there is any Tor. An
+/// would an onion address, a Bitcoin address, an extended key or what is
+/// as long as a private one, refused for what they are: a proxy is reached before there is any Tor. An
 /// IPv6 address typed without its brackets is read as a connection reads
 /// it, the port after the last colon, and stored between brackets, the
 /// one form every client of the core reads the same way.
@@ -842,6 +863,11 @@ pub fn parse_socks_address(value: &str) -> CoreResult<String> {
         return Err(invalid(&format!(
             "the host is {what}, not the address of a proxy"
         )));
+    }
+    if names_a_key(value) {
+        return Err(invalid(
+            "the host looks like a key, not the address of a proxy",
+        ));
     }
     let (host, port) = value
         .rsplit_once(':')
@@ -864,6 +890,9 @@ pub fn parse_socks_address(value: &str) -> CoreResult<String> {
                 "an IPv6 address goes between brackets, as in [::1]:9050",
             )),
         };
+    }
+    if !bracketed && super::canonical_host(host).is_err() {
+        return Err(invalid("the host is not the name of a machine"));
     }
     Ok(value.to_owned())
 }
@@ -1510,6 +1539,7 @@ mod tests {
             "host:65536",
             "host:tor",
             "127.0.0.1 :9050",
+            "or|bot:9050",
         ] {
             assert!(
                 matches!(
@@ -1565,6 +1595,63 @@ mod tests {
         let at_once = tokio::time::timeout(Duration::ZERO, probe(&onion)).await;
         assert_eq!(at_once, Ok(false), "the onion was looked up");
         assert!(names_an_onion("x.onion:9050") && !names_an_onion(&proxy));
+        // Nor is a key, kept from before its length gave it away.
+        let key = format!("{}:9050", "K".repeat(52));
+        let at_once = tokio::time::timeout(Duration::ZERO, probe(&key)).await;
+        assert_eq!(at_once, Ok(false), "the key was looked up");
+        // Nor a seed phrase with dots between its words.
+        let seed = ["abandon"; 11].join(".") + ".about:9050";
+        let at_once = tokio::time::timeout(Duration::ZERO, probe(&seed)).await;
+        assert_eq!(at_once, Ok(false), "the seed was looked up");
+        // Nor a Bitcoin address, stored by the same versions.
+        let coin = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq:9050";
+        let at_once = tokio::time::timeout(Duration::ZERO, probe(coin)).await;
+        assert_eq!(at_once, Ok(false), "the address was looked up");
+    }
+
+    /// The words that say no proxy answers name its address, which a
+    /// vault from before the check may hold a key in: they leave it out.
+    #[tokio::test]
+    async fn a_key_kept_as_a_proxy_is_not_quoted() {
+        let key = format!("{}:9050", "0123456789abcdef".repeat(4));
+        let broken = format!("{0}|{0}:9050", "0123456789abcdef".repeat(2));
+        let seed = ["abandon"; 11].join(".") + ".about:9050";
+        for (key, mode, trusted) in [
+            (&key, TorMode::System, true),
+            (&key, TorMode::Auto, true),
+            (&key, TorMode::Auto, false),
+            (&broken, TorMode::System, true),
+            (&seed, TorMode::System, true),
+        ] {
+            let error = resolve_with(
+                &settings(mode, Some(key)),
+                trusted,
+                probe,
+                this_account,
+                unseen,
+                NO_STARTER,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("the address in the settings"), "{error}");
+            assert!(!error.contains(&key[..16]), "{error}");
+        }
+        let lost = activity_with(
+            &settings(TorMode::System, Some(&key)),
+            true,
+            EmbeddedTor::Idle,
+            false,
+            Some(Ok(TorVia::System)),
+            probe,
+        )
+        .await;
+        assert_eq!(
+            lost,
+            TorActivity::Failed {
+                error: "no Tor proxy answers at the address in the settings".to_owned()
+            }
+        );
     }
 
     /// A seed phrase or a private key typed into the proxy field, port
@@ -1579,6 +1666,8 @@ mod tests {
             format!("[{seed}]:9050"),
             format!("socks5h://{seed}:9050"),
             format!("{}:9050", seed.replace(' ', "%20")),
+            format!("{}:9050", seed.replace(' ', "-")),
+            format!("A{}:9050", seed[1..].replace(' ', ".")),
             format!("{tprv}:9050"),
             format!("{wif}:9150"),
         ] {
@@ -1588,6 +1677,25 @@ mod tests {
                 "{text}: {error}"
             );
         }
+        // With a typo or in hex, a key is told by its length.
+        let hex = "0123456789abcdef".repeat(4);
+        for text in [
+            format!("{hex}:9050"),
+            hex.clone(),
+            format!("{}.:9050", hex.to_uppercase()),
+            format!("[{hex}]:9050"),
+            format!("socks5h://{hex}:9050"),
+            format!("{hex}@127.0.0.1:9050"),
+            format!("{}:9150", &wif[1..]),
+        ] {
+            assert_eq!(
+                parse_socks_address(&text).unwrap_err().to_string(),
+                "invalid tor proxy: the host looks like a key, not the address of a proxy",
+                "{text}"
+            );
+        }
+        let long = format!("{}.lan:9050", "a".repeat(63));
+        assert_eq!(parse_socks_address(&long).unwrap(), long);
         let near = format!("{}:9050", ["abandon"; 11].join(" "));
         let error = parse_socks_address(&near).unwrap_err().to_string();
         assert!(error.contains("has a space in it"), "{error}");

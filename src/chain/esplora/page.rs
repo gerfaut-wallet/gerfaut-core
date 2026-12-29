@@ -42,7 +42,6 @@ pub(crate) struct PageVin {
     #[serde(default, deserialize_with = "compact_witness")]
     pub witness: Witness,
     pub sequence: u32,
-    pub is_coinbase: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

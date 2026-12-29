@@ -220,10 +220,10 @@ pub enum TxStage {
     /// An incoming payment announced at the [`TxStage::Mempool`] stage
     /// left the mempool, and nothing the wallet holds pays nearly as
     /// much in its place: the sender replaced it with a transaction
-    /// that pays elsewhere, or pays the wallet much less, or it was
-    /// evicted. The money it announced is not coming, unless it is
-    /// broadcast again, in which case its confirmation is announced as
-    /// usual.
+    /// that pays elsewhere, or pays the wallet much less, or pays only
+    /// for another payment it replaced too, or it was evicted. The money
+    /// it announced is not coming, unless it is broadcast again, in which
+    /// case its confirmation is announced as usual.
     Dropped,
 }
 
@@ -244,6 +244,22 @@ pub struct Announced {
     /// [`crate::live::LiveTx::replaces`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// At the [`TxStage::Mempool`] stage, the payments the app was told
+    /// of that this transaction stands for: itself, or those it
+    /// replaced and pays for, the largest first. Once another stands for
+    /// them, the first is left here. Empty at the other stages, and in a
+    /// record written before amounts were kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payments: Vec<AnnouncedPayment>,
+}
+
+/// A payment as the app was told of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnouncedPayment {
+    /// The transaction it was announced under.
+    pub txid: String,
+    /// The amount announced, net effect on the wallet, in satoshis.
+    pub net_sats: i64,
 }
 
 impl Announced {

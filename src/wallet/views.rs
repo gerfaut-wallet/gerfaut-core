@@ -476,13 +476,7 @@ pub(crate) fn held(
             .floating_txouts()
             .map(|(outpoint, _)| outpoint)
             .collect(),
-        ours: wallet
-            .spk_index()
-            .inner()
-            .all_spks()
-            .values()
-            .cloned()
-            .collect(),
+        ours: crate::chain::ours::Ours::of(wallet),
         ..Held::default()
     };
     held.sats = held
@@ -523,6 +517,7 @@ pub(crate) fn script_facts(
         .map(|(index, script)| (script.as_script(), index))
         .collect();
     let mut facts = vec![crate::chain::ScriptFacts::default(); scripts.len()];
+    let mut spent = std::collections::HashSet::new();
     for wtx in wallet.transactions() {
         let txid = wtx.tx_node.txid;
         let confirmed = wtx.chain_position.is_confirmed();
@@ -530,14 +525,16 @@ pub(crate) fn script_facts(
         // paid to it, and coins of it spent.
         let mut touched: std::collections::BTreeMap<usize, crate::chain::esplora::Tally> =
             Default::default();
-        for output in &wtx.tx_node.tx.output {
+        for (output, vout) in wtx.tx_node.tx.output.iter().zip(0..) {
             if let Some(&index) = position.get(output.script_pubkey.as_script()) {
+                facts[index].unspent.insert(OutPoint::new(txid, vout));
                 let tally = touched.entry(index).or_default();
                 tally.funded += 1;
                 tally.funded_sats = tally.funded_sats.saturating_add(output.value.to_sat());
             }
         }
         for input in &wtx.tx_node.tx.input {
+            spent.insert(input.previous_output);
             if let Some(previous) = graph.get_txout(input.previous_output)
                 && let Some(&index) = position.get(previous.script_pubkey.as_script())
             {
@@ -561,6 +558,9 @@ pub(crate) fn script_facts(
             side.spent += tally.spent;
             side.spent_sats = side.spent_sats.saturating_add(tally.spent_sats);
         }
+    }
+    for facts in &mut facts {
+        facts.unspent.retain(|coin| !spent.contains(coin));
     }
     facts
 }

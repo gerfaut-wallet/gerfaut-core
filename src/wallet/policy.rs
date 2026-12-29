@@ -2361,6 +2361,22 @@ mod tests {
         assert!(snapshot.branches[0].spendable_now, "keys need no coin");
     }
 
+    /// The one path of a wallet is its primary one, though it waits: its
+    /// lock is part of it, and it stays locked until then.
+    #[test]
+    fn the_only_way_to_spend_is_primary_even_when_it_waits() {
+        let descriptor = format!("wsh(and_v(v:pk({A}/0/*),after(900000)))");
+        let snapshot = wsh(&descriptor, Vec::new());
+        assert_eq!(
+            roles(&snapshot),
+            [(BranchRole::Primary, "Primary", "Key A after block 900,000")]
+        );
+        let branch = &snapshot.branches[0];
+        assert_eq!(branch.timelocks.len(), 1);
+        assert!(branch.timelocks[0].required);
+        assert!(matches!(branch.state, BranchState::Locked { .. }));
+    }
+
     /// A wallet whose every path waits still has a way to spend: the
     /// nearest one is its primary path, lock and all.
     #[test]

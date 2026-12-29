@@ -1664,6 +1664,59 @@ mod servers {
         }
     }
 
+    /// A watched address follows no server behind what it holds, over
+    /// Electrum and Esplora, as a descriptor wallet does not: one two
+    /// hundred blocks below, its tip months old, whatever it lists; one
+    /// two blocks below that does not list a payment the wallet holds
+    /// above its tip.
+    #[tokio::test]
+    async fn an_address_follows_no_server_behind_it() {
+        use crate::chain::{BEHIND, Endpoint, FAR_BEHIND, Spare};
+        let electrum = mainnet().await;
+        let esplora = mainnet_mempool(10).await;
+        let servers = [
+            Endpoint::Electrum(Target::new(format!("tcp://{}", electrum.address), None)),
+            Endpoint::Esplora(format!("http://{}/api", esplora.address)),
+        ];
+        let paid = |height: u32| crate::wallet::AddressTx {
+            txid: "ab".repeat(32),
+            net_sats: 5_000_000,
+            fee_sats: None,
+            height: Some(height),
+            timestamp: None,
+            vsize: 140,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            extras: None,
+        };
+        for (tip_height, txs, said) in [
+            (963_847, Vec::new(), Some(FAR_BEHIND)),
+            (963_847, vec![paid(963_800)], Some(FAR_BEHIND)),
+            (963_649, vec![paid(963_648)], Some(BEHIND)),
+            (963_649, Vec::new(), None),
+        ] {
+            let held = crate::wallet::AddressWatchState {
+                txs,
+                tip_height,
+                ..Default::default()
+            };
+            for server in &servers {
+                let read = crate::chain::fetch_address_state(
+                    server,
+                    MAINNET_ADDRESS,
+                    Network::Mainnet,
+                    None,
+                    &held,
+                    None,
+                    &Spare::default(),
+                )
+                .await;
+                let refused = read.err().map(|fault| fault.to_string());
+                assert_eq!(refused.as_deref(), said, "{tip_height}");
+            }
+        }
+    }
+
     /// The real block 1 of mainnet, mined.
     const BLOCK_1: &str = "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e36299";
 
@@ -2159,7 +2212,10 @@ mod servers {
             &crate::chain::Spare::default(),
         )
         .await
-        .map(|state| state.expect("nothing is set aside with no status heard"))
+        .map(|read| {
+            read.expect("nothing is set aside with no status heard")
+                .state
+        })
     }
 
     /// A payment to the address, with the transaction it spends, listed
@@ -3398,7 +3454,9 @@ mod servers {
         } else {
             SIGNET_ADDRESS
         };
-        crate::chain::esplora::fetch_address_state(&esplora(server), address, network, &[]).await
+        crate::chain::esplora::fetch_address_state(&esplora(server), address, network, &[])
+            .await
+            .map(|read| read.state)
     }
 
     /// A watched address over Esplora: a confirmation is proven, one in a
@@ -3502,6 +3560,7 @@ mod servers {
         let round = crate::chain::esplora::HistoryRound {
             txs: whole.txs[..1].to_vec(),
             cursor: Some(whole.txs[0].txid.clone()),
+            ..Default::default()
         };
         let client = esplora(&server);
         // The block the old payment is in, as the server lists it.

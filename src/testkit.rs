@@ -180,6 +180,50 @@ pub(crate) fn esplora_payment_to(
     })
 }
 
+/// `tx` as Esplora lists it, in the block at `height` when it has one:
+/// `coin` tells the script in hex and the value of each coin it spends,
+/// and one it does not tell is listed without either.
+pub(crate) fn esplora_listed(
+    tx: &Transaction,
+    height: Option<u32>,
+    coin: impl Fn(&OutPoint) -> Option<(String, u64)>,
+) -> Value {
+    let vin: Vec<Value> = tx
+        .input
+        .iter()
+        .map(|input| {
+            let spent = input.previous_output;
+            json!({
+                "txid": spent.txid.to_string(), "vout": spent.vout, "scriptsig": "",
+                "sequence": input.sequence.0, "is_coinbase": false,
+                "prevout": coin(&spent)
+                    .map(|(script, value)| json!({ "scriptpubkey": script, "value": value })),
+            })
+        })
+        .collect();
+    let vout: Vec<Value> = tx
+        .output
+        .iter()
+        .map(|out| {
+            json!({
+                "scriptpubkey": out.script_pubkey.to_hex_string(),
+                "value": out.value.to_sat(),
+            })
+        })
+        .collect();
+    json!({
+        "txid": tx.compute_txid().to_string(), "version": 2, "locktime": 0,
+        "vin": vin, "vout": vout,
+        "status": match height {
+            Some(height) => json!({
+                "confirmed": true, "block_height": height,
+                "block_hash": "33".repeat(32), "block_time": 1_700_000_000 + height,
+            }),
+            None => json!({ "confirmed": false }),
+        },
+    })
+}
+
 /// A P2WPKH script over twenty bytes of `n`: nobody's key.
 pub(crate) fn script(n: u8) -> String {
     format!("0014{}", format!("{n:02x}").repeat(20))
@@ -1174,6 +1218,9 @@ pub(crate) struct MempoolState {
     /// Esplora spells them, for a sync to read: the unconfirmed ones,
     /// then the confirmed ones, newest first.
     pub address_txs: Vec<Value>,
+    /// The confirmed transactions of a history listed at most, however
+    /// many its counters say there are.
+    pub listed_up_to: Option<usize>,
     /// Pages of that history read so far.
     pub history_pages: usize,
     /// Every path the REST side was asked for, in order.
@@ -1422,15 +1469,20 @@ impl MempoolState {
         tx
     }
 
-    /// A page of a history, as Esplora pages it: the unconfirmed
-    /// transactions and the first 25 confirmed ones, the 25 confirmed
+    /// A page of a history, as Esplora pages it: 50 unconfirmed
+    /// transactions at most and the first 25 confirmed ones, the 25 confirmed
     /// ones after the txid a path ends with, or the unconfirmed ones
     /// alone.
     fn history_page(&self, chain_headers: &Headers, history: &[Value], path: &str) -> Vec<Value> {
         let confirmed = |tx: &&Value| tx["status"]["confirmed"] == true;
-        let chain = history.iter().filter(confirmed);
+        let chain = history
+            .iter()
+            .filter(confirmed)
+            .take(self.listed_up_to.unwrap_or(usize::MAX));
+        // A page holds no more of them, however many wait.
+        let unconfirmed = history.iter().filter(|tx| !confirmed(tx)).take(50);
         let page: Vec<&Value> = if path.ends_with("/txs/mempool") {
-            history.iter().filter(|tx| !confirmed(tx)).collect()
+            unconfirmed.collect()
         } else {
             match path.rsplit_once("/txs/chain/") {
                 Some((_, after)) => chain
@@ -1438,11 +1490,7 @@ impl MempoolState {
                     .skip(1)
                     .take(25)
                     .collect(),
-                None => history
-                    .iter()
-                    .filter(|tx| !confirmed(tx))
-                    .chain(chain.take(25))
-                    .collect(),
+                None => unconfirmed.chain(chain.take(25)).collect(),
             }
         };
         page.into_iter()
@@ -1805,6 +1853,7 @@ impl FakeMempool {
                     .scripts
                     .values()
                     .flatten()
+                    .chain(&state.address_txs)
                     .find(|tx| tx["txid"] == txid)?;
                 Some((state.as_listed(&chain, tx), txid == rest))
             }) {

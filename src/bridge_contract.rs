@@ -2128,6 +2128,8 @@ fn files() -> Vec<Fixture> {
         cleartext: false,
         own_node: false,
         leaves_tor: true,
+        automatic: false,
+        tor: false,
     };
     let cleartext = BackupBackendPreview {
         network: Network::Signet,
@@ -2135,6 +2137,17 @@ fn files() -> Vec<Fixture> {
         cleartext: true,
         own_node: true,
         leaves_tor: false,
+        automatic: false,
+        tor: false,
+    };
+    let automatic = BackupBackendPreview {
+        network: Network::Testnet4,
+        backend: "mempool.space".to_owned(),
+        cleartext: false,
+        own_node: false,
+        leaves_tor: false,
+        automatic: true,
+        tor: false,
     };
     let caught_up = CaughtUpWallet {
         wallet_id: SAVINGS.to_owned(),
@@ -2186,6 +2199,7 @@ fn files() -> Vec<Fixture> {
             vec![
                 ("electrum", backend.clone()),
                 ("cleartext", cleartext.clone()),
+                ("automatic", automatic.clone()),
             ],
         ),
         fixture(
@@ -2197,7 +2211,7 @@ fn files() -> Vec<Fixture> {
                         created_at: NOW - 86_400,
                         wallets: previews.clone(),
                         has_settings: true,
-                        backends: vec![backend, cleartext],
+                        backends: vec![backend, cleartext, automatic],
                         electrum_hosts: vec!["electrum.example.org:50002".to_owned()],
                         gap_limit: Some(35),
                         timelock_alerts: Some(timelock_alerts()),
