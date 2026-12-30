@@ -346,6 +346,19 @@ impl PriceKeeper {
         for (host, failure) in &round.failures {
             self.hold_host(*host, failure, now);
         }
+        let lacks = if round.quote.is_some() {
+            Lacking::ExchangeRate
+        } else {
+            Lacking::Price
+        };
+        // Why this round went without it: the last to fail of those who
+        // give it.
+        let gives = |host: Host| (host == Host::Rates) == (lacks == Lacking::ExchangeRate);
+        let kind = round
+            .failures
+            .iter()
+            .rfind(|(host, _)| gives(*host))
+            .map_or(TroubleKind::Unreachable, |(_, failure)| failure.kind);
         if let Some(rates) = round.rates {
             self.free(Host::Rates);
             self.rates = Some(rates);
@@ -366,19 +379,19 @@ impl PriceKeeper {
         });
         match self.blocked_by(currency, now, false) {
             Some(block) => self.reading_under(block, currency, now),
-            // The rates went out of date during the round: the next ask
-            // goes out at once.
+            // A wait ended during the round, or the rates went out of
+            // date: the next ask goes out at once.
             None => {
                 let hold = Hold {
                     failures: 0,
-                    kind: TroubleKind::Unreachable,
+                    kind,
                     since: now,
                     next_try: now,
                     asked_for: false,
                 };
                 let block = Block {
                     hold: &hold,
-                    lacks: Lacking::ExchangeRate,
+                    lacks,
                     until: now,
                 };
                 self.reading_under(block, currency, now)
@@ -1082,6 +1095,36 @@ mod tests {
             trouble(&keeper.settle(INR, round, T0)).lacks,
             Lacking::Price
         );
+    }
+
+    /// The first source was left out of a round that lasted past the end
+    /// of its wait: nobody waits then, and it is still a price that is
+    /// missing, for the reason the second source gave. The rates that
+    /// failed beside it had others in hand to stand in for them.
+    #[test]
+    fn a_wait_that_ends_during_a_round_does_not_blame_the_rates() {
+        for currency in [EUR, INR] {
+            let mut keeper = PriceKeeper {
+                rates: Some(rupees(T0 - 86_400)),
+                ..PriceKeeper::default()
+            };
+            keeper.settle(
+                currency,
+                failed(&[FIRST], TroubleKind::Unreachable, None),
+                T0,
+            );
+            let slow = Round {
+                failures: vec![
+                    (SECOND, failure(TroubleKind::Refused, None)),
+                    (Host::Rates, failure(TroubleKind::RateLimited, Some(600))),
+                ],
+                ..Round::default()
+            };
+            let reading = keeper.settle(currency, slow, T0 + 65);
+            let trouble = trouble(&reading);
+            assert_eq!(trouble.lacks, Lacking::Price, "{currency:?}");
+            assert_eq!(trouble.kind, TroubleKind::Refused, "{currency:?}");
+        }
     }
 
     /// What a chart has in memory no wait holds back.
