@@ -182,7 +182,8 @@ impl WalletManager {
     ///
     /// A source that asked to be left alone is not asked, and with none
     /// left to ask the series is refused, with nothing resolved and
-    /// nothing sent. A wait asked for here holds the price too.
+    /// nothing sent, unless it is in memory. A wait asked for here holds
+    /// the price too.
     ///
     /// The hourly series is closed by the last quote the price kept, at
     /// its own time, rather than by a request of its own that nothing
@@ -194,7 +195,7 @@ impl WalletManager {
             let now = now_secs();
             let sources = books
                 .keeper
-                .sources_for_a_chart(currency, now)
+                .sources_for_a_chart(self.prices.archive.needs(currency, range, now), now)
                 .map_err(|until| price::waiting_error(until.saturating_sub(now)))?;
             (
                 sources,

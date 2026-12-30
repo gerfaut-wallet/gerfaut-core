@@ -22,6 +22,11 @@ use crate::format::{civil_date, days_from_civil};
 /// they are published once or a few times a day.
 pub(crate) const RATES_REFRESH_SECS: u64 = 12 * 3600;
 
+/// How long a price goes without waiting for newer rates that do not
+/// come. Past it, it leaves them the time a slow answer takes, rather
+/// than let the ones in hand run out.
+const RATES_LATE_SECS: u64 = 3 * 86_400;
+
 /// How long rates stand in while newer ones cannot be had. A currency
 /// moves little in a week, where a price of last week misleads.
 pub(crate) const RATES_KEEP_SECS: u64 = 7 * 86_400;
@@ -57,6 +62,12 @@ impl DollarRates {
     /// Whether newer rates are not due yet.
     pub fn is_recent(&self, now: u64) -> bool {
         self.at <= now && now - self.at < RATES_REFRESH_SECS
+    }
+
+    /// Whether newer rates have been due for so long that the price waits
+    /// for them.
+    pub fn is_late(&self, now: u64) -> bool {
+        self.at.abs_diff(now) >= RATES_LATE_SECS
     }
 
     /// Whether every rate can price something: what the vault gives back

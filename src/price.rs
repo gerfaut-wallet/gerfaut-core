@@ -30,8 +30,8 @@ mod rates;
 
 pub(crate) use keeper::{Failure, Plan, PriceKeeper, worth_storing};
 pub use keeper::{
-    KEEP_SECS, MAX_BACKOFF_SECS, MAX_RETRY_AFTER_SECS, PriceReading, PriceTrouble, TroubleKind,
-    backoff_secs,
+    KEEP_SECS, Lacking, MAX_BACKOFF_SECS, MAX_RETRY_AFTER_SECS, PriceReading, PriceTrouble,
+    TroubleKind, backoff_secs,
 };
 pub(crate) use rates::DollarRates;
 
@@ -460,6 +460,10 @@ const TURN_SECS: (u64, u64) = (8, 20);
 /// waits for their answer.
 const LONG_TURN_SECS: (u64, u64) = (15, 45);
 
+/// How long a price already here waits for newer exchange rates, when
+/// the ones in hand convert it.
+const GRACE_SECS: (u64, u64) = (2, 5);
+
 /// The seconds of `turn` on the route taken.
 fn turn_secs(turn: (u64, u64), proxy: Option<&str>) -> u64 {
     if proxy.is_some() { turn.1 } else { turn.0 }
@@ -479,6 +483,20 @@ async fn within<T>(
                 detail: format!("no answer within {secs} s"),
             })
         })
+}
+
+/// `asking` and what `side` brings meanwhile, or at most `grace` seconds
+/// after it.
+async fn beside<A, B>(
+    asking: impl Future<Output = A>,
+    side: impl Future<Output = Result<B, Failure>>,
+    grace: u64,
+) -> (A, Result<B, Failure>) {
+    let (mut asking, mut side) = (std::pin::pin!(asking), std::pin::pin!(side));
+    tokio::select! {
+        answer = &mut asking => (answer, within(grace, side).await),
+        brought = &mut side => (asking.await, brought),
+    }
 }
 
 /// Asks `sources` in turn until one answers, with whoever failed before
@@ -505,6 +523,19 @@ where
         }
     }
     (failures, None)
+}
+
+/// What a price calls for beside the sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RatesNeed {
+    /// No exchange rate, or one that is recent.
+    Nothing,
+    /// Newer ones: those in hand still convert it, so it does not wait
+    /// for them past [`GRACE_SECS`].
+    Newer,
+    /// Ones the price waits for: nothing in hand converts it, or not for
+    /// much longer.
+    Awaited,
 }
 
 /// What one round of asks brought.
@@ -539,26 +570,32 @@ impl Round {
 
 /// Asks for the current BTC price in `currency`, through `proxy` when
 /// the manager resolved one: `sources` in turn until one gives it, and
-/// at the same time the rates of the day when `with_rates`.
+/// at the same time the rates of the day, as `rates` says.
 pub(crate) async fn ask(
     currency: FiatCurrency,
     sources: &[PriceSource],
-    with_rates: bool,
+    rates: RatesNeed,
     proxy: Option<&str>,
     endpoints: &Endpoints,
 ) -> Round {
     let quoting = first_answer(sources, turn_secs(TURN_SECS, proxy), |source| {
         quote_from(source, currency.quoted_in(), proxy, endpoints)
     });
-    let rating = async {
-        if with_rates {
-            let asking = rates_of_the_day(currency, proxy, endpoints);
-            Some(within(turn_secs(LONG_TURN_SECS, proxy), asking).await)
-        } else {
-            None
+    let rating = within(
+        turn_secs(LONG_TURN_SECS, proxy),
+        rates_of_the_day(currency, proxy, endpoints),
+    );
+    let ((mut failures, quote), rated) = match rates {
+        RatesNeed::Nothing => (quoting.await, None),
+        RatesNeed::Newer => {
+            let (quoted, rated) = beside(quoting, rating, turn_secs(GRACE_SECS, proxy)).await;
+            (quoted, Some(rated))
+        }
+        RatesNeed::Awaited => {
+            let (quoted, rated) = tokio::join!(quoting, rating);
+            (quoted, Some(rated))
         }
     };
-    let ((mut failures, quote), rated) = tokio::join!(quoting, rating);
     let rates = match rated {
         Some(Err(failure)) => {
             failures.push((Host::Rates, failure));
@@ -735,7 +772,26 @@ impl Kept {
 #[derive(Debug, Default)]
 pub(crate) struct Archive(std::sync::Mutex<Vec<(Kept, u64, Series)>>);
 
+/// What a chart has to ask for: the rest is in the [`Archive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChartNeeds {
+    pub prices: bool,
+    /// Never for a currency the sources quote.
+    pub rates: bool,
+}
+
 impl Archive {
+    /// What a chart of `currency` over `range` has to ask for at `now`.
+    pub fn needs(&self, currency: FiatCurrency, range: PriceRange, now: u64) -> ChartNeeds {
+        let rates = Kept::Rates(currency, rates::Span::of(range));
+        ChartNeeds {
+            prices: self
+                .fresh(Kept::Prices(currency.quoted_in()), now)
+                .is_none(),
+            rates: currency.is_converted() && self.fresh(rates, now).is_none(),
+        }
+    }
+
     fn held(&self) -> std::sync::MutexGuard<'_, Vec<(Kept, u64, Series)>> {
         self.0
             .lock()

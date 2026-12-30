@@ -18,18 +18,22 @@
     },
     "trouble": {
       "kind": "rate_limited",
+      "lacks": "price",
       "since": 1750000060,
       "next_try": 1750000180,
-      "lasting": false
+      "lasting": false,
+      "retry": false
     }
   },
   "missing": {
     "state": "missing",
     "trouble": {
       "kind": "unreachable",
+      "lacks": "price",
       "since": 1750000060,
       "next_try": 1750000900,
-      "lasting": true
+      "lasting": true,
+      "retry": true
     }
   }
 }

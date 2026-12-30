@@ -16,7 +16,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{DollarRates, FiatCurrency, Host, PriceQuote, PriceSource, REFRESH_SECS, Round};
+use super::{
+    ChartNeeds, DollarRates, FiatCurrency, Host, PriceQuote, PriceSource, REFRESH_SECS, RatesNeed,
+    Round,
+};
 
 /// How long the last quote in a currency stands in for the price while
 /// no source gives one. Past it the amounts show no fiat: a price that old is
@@ -81,6 +84,8 @@ impl PriceReading {
 pub struct PriceTrouble {
     /// What went wrong with the host that is asked again soonest.
     pub kind: TroubleKind,
+    /// What no host gives.
+    pub lacks: Lacking,
     /// Unix seconds of the first round in a row without a price.
     pub since: u64,
     /// Unix seconds before which the core asks no one again: an ask
@@ -89,6 +94,20 @@ pub struct PriceTrouble {
     /// Whether the screens say it: two rounds in a row gave no price, or
     /// Tor, which no wait fixes, is missing. A single one is quiet.
     pub lasting: bool,
+    /// Whether a person's "Try again" reaches a host before `next_try`.
+    /// It reaches none when every one it needs asked for its wait.
+    pub retry: bool,
+}
+
+/// What a price on screen is short of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lacking {
+    /// The price itself: no source gives one.
+    Price,
+    /// The exchange rate of a converted currency: the sources may well
+    /// answer, and a currency they quote has its price.
+    ExchangeRate,
 }
 
 /// What went wrong with the last ask.
@@ -158,12 +177,20 @@ struct Dry {
 pub(crate) enum Plan {
     /// Nothing to send: this answers it.
     Answer(PriceReading),
-    /// `sources` in turn, and beside them the rates of the day when
-    /// `rates`.
+    /// `sources` in turn, and the rates of the day beside them, as
+    /// `rates` says.
     Ask {
         sources: Vec<PriceSource>,
-        rates: bool,
+        rates: RatesNeed,
     },
+}
+
+/// What stands between a currency and its price.
+#[derive(Debug, Clone, Copy)]
+struct Block<'a> {
+    hold: &'a Hold,
+    lacks: Lacking,
+    until: u64,
 }
 
 /// The last quote in each currency, the rates of the day, and the hold
@@ -220,44 +247,63 @@ impl PriceKeeper {
         !currency.is_converted() || self.dollar_rate(currency, now).is_some()
     }
 
-    /// Whether `currency` calls for newer rates.
-    fn wants_rates(&self, currency: FiatCurrency, now: u64) -> bool {
-        currency.is_converted()
-            && !(self.can_convert(currency, now)
-                && self
-                    .rates
-                    .as_ref()
-                    .is_some_and(|rates| rates.is_recent(now)))
+    /// What a price in `currency` calls for beside the sources.
+    fn rates_need(&self, currency: FiatCurrency, now: u64) -> RatesNeed {
+        if !currency.is_converted() {
+            return RatesNeed::Nothing;
+        }
+        match &self.rates {
+            Some(rates) if self.can_convert(currency, now) && !rates.is_late(now) => {
+                if rates.is_recent(now) {
+                    RatesNeed::Nothing
+                } else {
+                    RatesNeed::Newer
+                }
+            }
+            _ => RatesNeed::Awaited,
+        }
     }
 
     /// What keeps a price in `currency` from being had at `now`: when
-    /// every source waits, the one free soonest; when no rate converts
-    /// it, the wait of the rates. A price needs both, so the later one.
-    fn blocked_by(&self, currency: FiatCurrency, now: u64, forced: bool) -> Option<&Hold> {
+    /// every source waits, the one free soonest, and of two free at the
+    /// same time the one that did not ask for its wait; when no rate
+    /// converts it, the rates. It needs both, so it waits for the later,
+    /// and the price is what is said of the two.
+    fn blocked_by(&self, currency: FiatCurrency, now: u64, forced: bool) -> Option<Block<'_>> {
         let sources: Option<Vec<&Hold>> = PriceSource::ALL
             .into_iter()
             .map(|source| self.waiting(Host::Source(source), now, forced))
             .collect();
-        let source = sources.and_then(|holds| holds.into_iter().min_by_key(|hold| hold.next_try));
+        let source = sources.and_then(|holds| {
+            holds
+                .into_iter()
+                .min_by_key(|hold| (hold.next_try, hold.asked_for))
+        });
         let rates = if self.can_convert(currency, now) {
             None
         } else {
             self.waiting(Host::Rates, now, forced)
         };
-        source
-            .into_iter()
-            .chain(rates)
-            .max_by_key(|hold| hold.next_try)
+        let (hold, lacks) = match (source, rates) {
+            (Some(hold), _) => (hold, Lacking::Price),
+            (None, Some(hold)) => (hold, Lacking::ExchangeRate),
+            (None, None) => return None,
+        };
+        let until = rates.map_or(hold.next_try, |rates| rates.next_try.max(hold.next_try));
+        Some(Block { hold, lacks, until })
     }
 
-    /// The reading in `currency` while `hold` stands in the way.
-    fn reading_under(&self, hold: &Hold, currency: FiatCurrency, now: u64) -> PriceReading {
+    /// The reading in `currency` while `block` stands in the way.
+    fn reading_under(&self, block: Block<'_>, currency: FiatCurrency, now: u64) -> PriceReading {
+        let Block { hold, lacks, until } = block;
         let trouble = PriceTrouble {
             kind: hold.kind,
+            lacks,
             since: self.dry.map_or(hold.since, |dry| dry.since),
-            next_try: hold.next_try,
+            next_try: until,
             lasting: hold.kind == TroubleKind::Tor
                 || self.dry.is_some_and(|dry| dry.rounds >= ROUNDS_TO_SAY),
+            retry: self.blocked_by(currency, now, true).is_none(),
         };
         match self.latest(currency, now) {
             Some(quote) => PriceReading::Kept { quote, trouble },
@@ -276,16 +322,20 @@ impl PriceKeeper {
             let quote = quote.clone();
             return Plan::Answer(PriceReading::Fresh { quote });
         }
-        if let Some(hold) = self.blocked_by(currency, now, forced) {
-            return Plan::Answer(self.reading_under(hold, currency, now));
+        if let Some(block) = self.blocked_by(currency, now, forced) {
+            return Plan::Answer(self.reading_under(block, currency, now));
         }
+        let rates = if self.waiting(Host::Rates, now, forced).is_some() {
+            RatesNeed::Nothing
+        } else {
+            self.rates_need(currency, now)
+        };
         Plan::Ask {
             sources: PriceSource::ALL
                 .into_iter()
                 .filter(|&source| self.waiting(Host::Source(source), now, forced).is_none())
                 .collect(),
-            rates: self.wants_rates(currency, now)
-                && self.waiting(Host::Rates, now, forced).is_none(),
+            rates,
         }
     }
 
@@ -315,20 +365,24 @@ impl PriceKeeper {
             rounds: rounds.saturating_add(1),
         });
         match self.blocked_by(currency, now, false) {
-            Some(hold) => self.reading_under(hold, currency, now),
+            Some(block) => self.reading_under(block, currency, now),
             // The rates went out of date during the round: the next ask
             // goes out at once.
-            None => self.reading_under(
-                &Hold {
+            None => {
+                let hold = Hold {
                     failures: 0,
                     kind: TroubleKind::Unreachable,
                     since: now,
                     next_try: now,
                     asked_for: false,
-                },
-                currency,
-                now,
-            ),
+                };
+                let block = Block {
+                    hold: &hold,
+                    lacks: Lacking::ExchangeRate,
+                    until: now,
+                };
+                self.reading_under(block, currency, now)
+            }
         }
     }
 
@@ -424,21 +478,25 @@ impl PriceKeeper {
         self.holds.retain(|(held, _)| *held != host);
     }
 
-    /// The sources a price series in `currency` is asked of at `now`, in
-    /// order: none that asked to be left alone, and one that just failed
-    /// after the others. In `Err`, when the wait that leaves none, or
-    /// the one the rates asked for, ends.
+    /// The sources a price series is asked of at `now`, in order: none
+    /// that asked to be left alone, and one that just failed after the
+    /// others. In `Err`, when the wait that leaves none, or the one the
+    /// rates asked for, ends. What `needs` leaves out is in memory, and
+    /// no wait holds it back.
     pub fn sources_for_a_chart(
         &self,
-        currency: FiatCurrency,
+        needs: ChartNeeds,
         now: u64,
     ) -> Result<Vec<PriceSource>, u64> {
         // As if a person asked: a chart is, by opening it.
         let waits = |host: Host| self.waiting(host, now, true).map(|hold| hold.next_try);
-        if currency.is_converted()
+        if needs.rates
             && let Some(until) = waits(Host::Rates)
         {
             return Err(until);
+        }
+        if !needs.prices {
+            return Ok(PriceSource::ALL.to_vec());
         }
         let mut free: Vec<PriceSource> = PriceSource::ALL
             .into_iter()
@@ -569,7 +627,18 @@ mod tests {
         }
     }
 
-    fn asks(sources: &[Host], rates: bool) -> Plan {
+    /// What a first chart in euros has to ask for.
+    const PRICES: ChartNeeds = ChartNeeds {
+        prices: true,
+        rates: false,
+    };
+    /// The same in rupees.
+    const BOTH: ChartNeeds = ChartNeeds {
+        prices: true,
+        rates: true,
+    };
+
+    fn asks(sources: &[Host], rates: RatesNeed) -> Plan {
         Plan::Ask {
             sources: sources
                 .iter()
@@ -668,12 +737,15 @@ mod tests {
     #[test]
     fn nothing_is_asked_before_the_wait_is_over() {
         let mut keeper = PriceKeeper::default();
-        assert_eq!(keeper.plan(EUR, T0, false), asks(&[FIRST, SECOND], false));
+        assert_eq!(
+            keeper.plan(EUR, T0, false),
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
+        );
         keeper.settle(EUR, silence(), T0);
         assert!(sends_nothing(&keeper, T0 + 59, false));
         assert_eq!(
             keeper.plan(EUR, T0 + 60, false),
-            asks(&[FIRST, SECOND], false)
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
         );
         keeper.settle(EUR, silence(), T0 + 60);
         assert!(sends_nothing(&keeper, T0 + 179, false));
@@ -698,11 +770,17 @@ mod tests {
             matches!(&reading, PriceReading::Fresh { quote } if quote.source == PriceSource::MempoolEmzy),
             "{reading:?}"
         );
-        assert_eq!(keeper.plan(EUR, T0 + 60, false), asks(&[SECOND], false));
-        assert_eq!(keeper.plan(EUR, T0 + 60, true), asks(&[SECOND], false));
+        assert_eq!(
+            keeper.plan(EUR, T0 + 60, false),
+            asks(&[SECOND], RatesNeed::Nothing)
+        );
+        assert_eq!(
+            keeper.plan(EUR, T0 + 60, true),
+            asks(&[SECOND], RatesNeed::Nothing)
+        );
         assert_eq!(
             keeper.plan(EUR, T0 + 600, false),
-            asks(&[FIRST, SECOND], false)
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
         );
 
         // The second then fails too: that is the first round without a
@@ -735,7 +813,7 @@ mod tests {
         assert_eq!(trouble(&reading).next_try, T0 + 600);
         assert!(sends_nothing(&keeper, T0 + 599, true));
         assert!(!sends_nothing(&keeper, T0 + 600, false));
-        assert_eq!(keeper.sources_for_a_chart(EUR, T0 + 10), Err(T0 + 600));
+        assert_eq!(keeper.sources_for_a_chart(PRICES, T0 + 10), Err(T0 + 600));
 
         let mut keeper = PriceKeeper::default();
         let reading = keeper.settle(EUR, limited(86_400), T0);
@@ -753,7 +831,7 @@ mod tests {
             T0,
         );
         assert!(sends_nothing(&keeper, T0 + 5, true));
-        assert_eq!(keeper.sources_for_a_chart(EUR, T0 + 5), Err(T0 + 60));
+        assert_eq!(keeper.sources_for_a_chart(PRICES, T0 + 5), Err(T0 + 60));
     }
 
     /// A source that did not answer may be tried again at once by a
@@ -764,12 +842,12 @@ mod tests {
         keeper.settle(EUR, silence(), T0);
         assert_eq!(
             keeper.plan(EUR, T0 + 5, true),
-            asks(&[FIRST, SECOND], false)
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
         );
         let mut keeper = PriceKeeper::default();
         keeper.settle(EUR, failed(&[FIRST], TroubleKind::Unreachable, None), T0);
         assert_eq!(
-            keeper.sources_for_a_chart(EUR, T0 + 5),
+            keeper.sources_for_a_chart(PRICES, T0 + 5),
             Ok(vec![PriceSource::MempoolEmzy, PriceSource::MempoolSpace])
         );
     }
@@ -806,7 +884,7 @@ mod tests {
         assert!(!sends_nothing(&keeper, T0 + 30, false));
         assert_eq!(
             keeper.plan(FiatCurrency::Usd, T0 + 1, false),
-            asks(&[FIRST, SECOND], false)
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
         );
     }
 
@@ -829,7 +907,7 @@ mod tests {
             T0 + 60,
         );
         assert!(!sends_nothing(&keeper, T0 - day, true));
-        assert!(keeper.sources_for_a_chart(EUR, T0 - day).is_ok());
+        assert!(keeper.sources_for_a_chart(PRICES, T0 - day).is_ok());
         // Within the hold, it holds.
         assert!(sends_nothing(&keeper, T0 + 65, true));
     }
@@ -843,9 +921,12 @@ mod tests {
         let mut keeper = PriceKeeper::default();
         keeper.settle(EUR, answered(T0), T0);
         keeper.note_wait(FIRST, &limited, T0 + 60);
-        assert_eq!(keeper.plan(EUR, T0 + 61, true), asks(&[SECOND], false));
+        assert_eq!(
+            keeper.plan(EUR, T0 + 61, true),
+            asks(&[SECOND], RatesNeed::Nothing)
+        );
         keeper.note_wait(SECOND, &limited, T0 + 60);
-        assert_eq!(keeper.sources_for_a_chart(EUR, T0 + 61), Err(T0 + 360));
+        assert_eq!(keeper.sources_for_a_chart(PRICES, T0 + 61), Err(T0 + 360));
         let Plan::Answer(held) = keeper.plan(EUR, T0 + 61, true) else {
             panic!("asked all the same");
         };
@@ -871,7 +952,10 @@ mod tests {
     #[test]
     fn a_converted_price_takes_the_rate_of_the_day() {
         let mut keeper = PriceKeeper::default();
-        assert_eq!(keeper.plan(INR, T0, false), asks(&[FIRST, SECOND], true));
+        assert_eq!(
+            keeper.plan(INR, T0, false),
+            asks(&[FIRST, SECOND], RatesNeed::Awaited)
+        );
         let reading = keeper.settle(INR, dollars(T0, Some(rupees(T0))), T0);
         let expected = PriceQuote {
             rate: 8_370_000.0,
@@ -882,11 +966,14 @@ mod tests {
         assert_eq!(reading, PriceReading::Fresh { quote: expected });
         assert_eq!(
             keeper.plan(INR, T0 + 60, false),
-            asks(&[FIRST, SECOND], false)
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
         );
 
         let later = T0 + 12 * 3600;
-        assert_eq!(keeper.plan(INR, later, false), asks(&[FIRST, SECOND], true));
+        assert_eq!(
+            keeper.plan(INR, later, false),
+            asks(&[FIRST, SECOND], RatesNeed::Newer)
+        );
         let without_rates = Round {
             failures: vec![(Host::Rates, failure(TroubleKind::Unreachable, None))],
             ..dollars(later, None)
@@ -896,11 +983,17 @@ mod tests {
         // The rates wait on their own, the price does not.
         assert_eq!(
             keeper.plan(INR, later + 30, false),
-            asks(&[FIRST, SECOND], false)
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
         );
         assert_eq!(
             keeper.plan(INR, later + 60, false),
-            asks(&[FIRST, SECOND], true)
+            asks(&[FIRST, SECOND], RatesNeed::Newer)
+        );
+        // Three days without newer ones: the price waits for them, well
+        // before those in hand run out.
+        assert_eq!(
+            keeper.plan(INR, T0 + 3 * 86_400, false),
+            asks(&[FIRST, SECOND], RatesNeed::Awaited)
         );
     }
 
@@ -920,18 +1013,94 @@ mod tests {
             "{reading:?}"
         );
         assert_eq!(trouble(&reading).kind, TroubleKind::RateLimited);
+        assert_eq!(trouble(&reading).lacks, Lacking::ExchangeRate);
+        assert!(!trouble(&reading).retry, "the rates asked for their wait");
         assert_eq!(trouble(&reading).next_try, T0 + 300);
         assert_eq!(
             keeper.plan(INR, T0 + 60, true),
             Plan::Answer(reading.clone())
         );
-        assert_eq!(keeper.sources_for_a_chart(INR, T0 + 60), Err(T0 + 300));
+        assert_eq!(keeper.sources_for_a_chart(BOTH, T0 + 60), Err(T0 + 300));
 
         assert_eq!(
             keeper.plan(EUR, T0 + 60, false),
-            asks(&[FIRST, SECOND], false)
+            asks(&[FIRST, SECOND], RatesNeed::Nothing)
         );
-        assert!(keeper.sources_for_a_chart(EUR, T0 + 60).is_ok());
+        assert!(keeper.sources_for_a_chart(PRICES, T0 + 60).is_ok());
+    }
+
+    /// Both sources failed at the same time, and only the first asked for
+    /// its wait: a person may still reach the second, so that is what is
+    /// said. When both asked, nothing is left to try.
+    #[test]
+    fn a_wait_one_source_asked_for_leaves_the_other_to_try() {
+        let mixed = |second| Round {
+            failures: vec![
+                (FIRST, failure(TroubleKind::RateLimited, None)),
+                (SECOND, failure(second, None)),
+            ],
+            ..Round::default()
+        };
+        let mut keeper = PriceKeeper::default();
+        let reading = keeper.settle(EUR, mixed(TroubleKind::Unreachable), T0);
+        assert_eq!(trouble(&reading).kind, TroubleKind::Unreachable);
+        assert!(trouble(&reading).retry);
+        assert_eq!(
+            keeper.plan(EUR, T0 + 5, true),
+            asks(&[SECOND], RatesNeed::Nothing)
+        );
+
+        let mut keeper = PriceKeeper::default();
+        let reading = keeper.settle(EUR, mixed(TroubleKind::RateLimited), T0);
+        assert!(!trouble(&reading).retry);
+    }
+
+    /// A server error that names its wait is held to it: a "Try again"
+    /// would send nothing, and the reading says so.
+    #[test]
+    fn a_named_wait_leaves_nothing_to_try() {
+        let mut keeper = PriceKeeper::default();
+        let down = |wait| failed(&[FIRST, SECOND], TroubleKind::Unreachable, wait);
+        assert!(!trouble(&keeper.settle(EUR, down(Some(1800)), T0)).retry);
+        assert!(sends_nothing(&keeper, T0 + 5, true));
+
+        let mut keeper = PriceKeeper::default();
+        assert!(trouble(&keeper.settle(EUR, down(None), T0)).retry);
+    }
+
+    /// Nobody answers: the price is what is missing, whatever the rates
+    /// do, and it waits for both.
+    #[test]
+    fn with_nobody_there_the_price_is_what_is_missing() {
+        let mut keeper = PriceKeeper::default();
+        let round = failed(
+            &[FIRST, SECOND, Host::Rates],
+            TroubleKind::Unreachable,
+            None,
+        );
+        assert_eq!(
+            trouble(&keeper.settle(INR, round, T0)).lacks,
+            Lacking::Price
+        );
+    }
+
+    /// What a chart has in memory no wait holds back.
+    #[test]
+    fn a_chart_waits_only_for_what_it_asks() {
+        let mut keeper = PriceKeeper::default();
+        let hosts = [FIRST, SECOND, Host::Rates];
+        keeper.settle(INR, failed(&hosts, TroubleKind::RateLimited, Some(600)), T0);
+        assert_eq!(keeper.sources_for_a_chart(BOTH, T0 + 5), Err(T0 + 600));
+        let nothing = ChartNeeds {
+            prices: false,
+            rates: false,
+        };
+        assert!(keeper.sources_for_a_chart(nothing, T0 + 5).is_ok());
+        let rates = ChartNeeds {
+            rates: true,
+            ..nothing
+        };
+        assert_eq!(keeper.sources_for_a_chart(rates, T0 + 5), Err(T0 + 600));
     }
 
     /// The vault takes an answer every quarter of an hour, at once in a

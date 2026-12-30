@@ -406,6 +406,33 @@ async fn a_converted_currency_is_priced_from_the_dollar() {
     );
 }
 
+/// Rates due for a renewal that does not come: those in hand convert the
+/// price, which does not wait out their whole turn.
+#[tokio::test]
+async fn silent_rates_do_not_hold_the_price_back() {
+    let source = fake_host(vec![price()]).await;
+    let frankfurter = fake_host(vec![rates(), Answer::Silence]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    price_in(&manager, FiatCurrency::Inr).await;
+    play(&manager, &source.base, &nowhere(), &frankfurter.base);
+    manager.fetch_price().await.unwrap();
+    manager.prices.age_by(24 * 3600);
+
+    let started = Instant::now();
+    let reading = manager.fetch_price().await.unwrap();
+    assert!(
+        matches!(&reading, PriceReading::Fresh { quote } if quote.rate == 8_415_000.0),
+        "{reading:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(frankfurter.requests(), 2);
+}
+
 /// The rates do not come, or come without the currency, and none is
 /// known: a price in dollars is not shown as rupees, and the rates are
 /// left alone for a while. The euro, which needs none, does not ask for

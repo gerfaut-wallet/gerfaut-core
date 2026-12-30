@@ -74,8 +74,8 @@ use crate::manager::{SyncAllReport, SyncFailure, WalletSync, WalletSyncState};
 use crate::network::Network;
 use crate::prefs::{Preferences, PreferencesChange, Unit};
 use crate::price::{
-    CurrencyEntry, FiatCurrency, PriceHistory, PricePoint, PriceQuote, PriceRange, PriceReading,
-    PriceSource, PriceTrouble, SourceEntry, TroubleKind, price_table,
+    CurrencyEntry, FiatCurrency, Lacking, PriceHistory, PricePoint, PriceQuote, PriceRange,
+    PriceReading, PriceSource, PriceTrouble, SourceEntry, TroubleKind, price_table,
 };
 use crate::store::{Settings, TxStage};
 use crate::timelock::{
@@ -3002,15 +3002,19 @@ fn prices() -> Vec<Fixture> {
     // answered for ten minutes, said.
     let quiet = PriceTrouble {
         kind: TroubleKind::RateLimited,
+        lacks: Lacking::Price,
         since: NOW + 60,
         next_try: NOW + 180,
         lasting: false,
+        retry: false,
     };
     let lasting = PriceTrouble {
         kind: TroubleKind::Unreachable,
+        lacks: Lacking::Price,
         since: NOW + 60,
         next_try: NOW + 900,
         lasting: true,
+        retry: true,
     };
     let readings = vec![
         (
@@ -3079,6 +3083,13 @@ fn prices() -> Vec<Fixture> {
                 Unreachable,
                 Refused,
                 Tor,
+            }),
+        ),
+        variants(
+            "Lacking",
+            every!(Lacking {
+                Price,
+                ExchangeRate,
             }),
         ),
         fixture(
