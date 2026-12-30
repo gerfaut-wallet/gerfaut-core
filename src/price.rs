@@ -713,16 +713,17 @@ pub(crate) async fn ask_history(
     (failures, history)
 }
 
-/// The points of `range`, thinned to what a chart shows.
+/// The points of `range`, thinned to what a chart shows. One dated after
+/// now would close the series in place of the price.
 fn charted(
     mut points: Vec<PricePoint>,
     currency: FiatCurrency,
     range: PriceRange,
 ) -> Result<PriceHistory, Failure> {
-    points.retain(|p| p.rate.is_finite() && p.rate > 0.0);
+    let now = now_secs();
+    points.retain(|p| p.t <= now && plausible(p.rate));
     points.sort_by_key(|p| p.t);
     points.dedup_by_key(|p| p.t);
-    let now = now_secs();
     if let Some(cutoff) = range.cutoff_secs() {
         let oldest = now.saturating_sub(cutoff);
         points.retain(|p| p.t >= oldest);

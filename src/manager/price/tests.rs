@@ -463,6 +463,31 @@ async fn without_a_rate_no_price_is_made_up() {
     assert_eq!(frankfurter.requests(), 2);
 }
 
+/// A point dated after now, or worth what no price can be, is left out:
+/// the chart still ends on the price, and measures from a real one.
+#[tokio::test]
+async fn a_chart_leaves_out_what_no_price_can_be() {
+    let hour = now_secs() / 3600 * 3600;
+    let source = fake_host(vec![
+        price(),
+        ok(format!(
+            r#"{{"prices":[{{"time":4000000000,"EUR":5}},{{"time":{},"EUR":80000}},{{"time":{},"EUR":1e-300}}]}}"#,
+            hour - 3600,
+            hour - 7200
+        )),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    price_in(&manager, FiatCurrency::Eur).await;
+    play(&manager, &source.base, &nowhere(), &nowhere());
+    manager.fetch_price().await.unwrap();
+
+    let history = manager.fetch_price_history(PriceRange::Day).await.unwrap();
+    let rates: Vec<f64> = history.points.iter().map(|point| point.rate).collect();
+    assert_eq!(rates, [80_000.0, 84_000.5]);
+}
+
 /// A chart in a converted currency takes the rate of each day, closes on
 /// the price beside it, and is drawn again without a request.
 #[tokio::test]
