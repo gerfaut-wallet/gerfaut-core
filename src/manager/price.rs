@@ -190,28 +190,30 @@ impl WalletManager {
     /// would hold back.
     pub async fn fetch_price_history(&self, range: PriceRange) -> CoreResult<PriceHistory> {
         let currency = self.preferences().await.fiat_currency;
-        let (sources, endpoints, closing) = {
-            let books = self.prices.books();
+        let free_sources = || {
             let now = now_secs();
-            let sources = books
-                .keeper
-                .sources_for_a_chart(self.prices.archive.needs(currency, range, now), now)
-                .map_err(|until| price::waiting_error(until.saturating_sub(now)))?;
-            (
-                sources,
-                books.endpoints.clone(),
-                books.keeper.latest(currency, now),
-            )
+            let needs = self.prices.archive.needs(currency, range, now);
+            let sources = self.prices.books().keeper.sources_for_a_chart(needs, now);
+            sources.map_err(|until| price::waiting_error(until.saturating_sub(now)))
         };
-        let (sources, endpoints, closing) = (&sources, &endpoints, closing.as_ref());
+        free_sources()?;
+        let (endpoints, closing) = {
+            let books = self.prices.books();
+            let closing = books.keeper.latest(currency, now_secs());
+            (books.endpoints.clone(), closing)
+        };
+        let (free_sources, endpoints, closing) = (&free_sources, &endpoints, closing.as_ref());
         let (failures, history) = self
             .on_current_side_route(|| async move {
                 let proxy = self.beside_syncs_proxy(TorUse::Price).await?;
+                // Read again: Tor takes a while to start, and a series in
+                // memory may have run out meanwhile.
+                let sources = free_sources()?;
                 Ok::<_, CoreError>(
                     price::ask_history(
                         currency,
                         range,
-                        sources,
+                        &sources,
                         closing,
                         proxy.as_deref(),
                         endpoints,

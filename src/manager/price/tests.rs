@@ -488,6 +488,31 @@ async fn a_chart_leaves_out_what_no_price_can_be() {
     assert_eq!(rates, [80_000.0, 84_000.5]);
 }
 
+/// A series with nothing to draw is a source that did not answer: the
+/// next one gives the chart, and no empty series is kept in its place.
+#[tokio::test]
+async fn a_series_of_impossible_points_leaves_its_place_to_the_next_source() {
+    let hour = now_secs() / 3600 * 3600;
+    let first = fake_host(vec![ok(
+        r#"{"prices":[{"time":4000000000,"EUR":80000},{"time":4000003600,"EUR":81000}]}"#,
+    )])
+    .await;
+    let second = fake_host(vec![ok(format!(
+        r#"{{"prices":[{{"time":{},"EUR":80000}},{{"time":{},"EUR":79000}}]}}"#,
+        hour - 3600,
+        hour - 7200
+    ))])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    price_in(&manager, FiatCurrency::Eur).await;
+    play(&manager, &first.base, &second.base, &nowhere());
+
+    let history = manager.fetch_price_history(PriceRange::Day).await.unwrap();
+    let rates: Vec<f64> = history.points.iter().map(|point| point.rate).collect();
+    assert_eq!(rates, [79_000.0, 80_000.0]);
+}
+
 /// A chart in a converted currency takes the rate of each day, closes on
 /// the price beside it, and is drawn again without a request.
 #[tokio::test]

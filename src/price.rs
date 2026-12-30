@@ -268,8 +268,7 @@ pub struct PriceTable {
     /// that, whatever the apps ask ([`PriceReading`]).
     pub refresh_secs: u64,
     /// Seconds a price stands in while no source gives one
-    /// ([`KEEP_SECS`]): a chart an app keeps after a failed refresh is
-    /// held no longer either.
+    /// ([`KEEP_SECS`]).
     pub keep_secs: u64,
 }
 
@@ -713,17 +712,15 @@ pub(crate) async fn ask_history(
     (failures, history)
 }
 
-/// The points of `range`, thinned to what a chart shows. One dated after
-/// now would close the series in place of the price.
+/// The points of `range`, thinned to what a chart shows.
 fn charted(
     mut points: Vec<PricePoint>,
     currency: FiatCurrency,
     range: PriceRange,
 ) -> Result<PriceHistory, Failure> {
-    let now = now_secs();
-    points.retain(|p| p.t <= now && plausible(p.rate));
     points.sort_by_key(|p| p.t);
     points.dedup_by_key(|p| p.t);
+    let now = now_secs();
     if let Some(cutoff) = range.cutoff_secs() {
         let oldest = now.saturating_sub(cutoff);
         points.retain(|p| p.t >= oldest);
@@ -830,7 +827,7 @@ async fn price_series(
     }
     let url = history_url(endpoints.base(source, proxy), currency);
     let value = get_json(&url, proxy, HISTORY_MAX).await?;
-    let series = parse_history(&value, currency).ok_or_else(misshapen)?;
+    let series = parse_history(&value, currency, now).ok_or_else(misshapen)?;
     let series = std::sync::Arc::new(series);
     archive.keep(what, now, series.clone());
     Ok(series)
@@ -878,14 +875,21 @@ fn history_url(base: &str, currency: FiatCurrency) -> String {
 }
 
 /// A source's historical prices: `{"prices": [{"time": s, "USD": n, ...}]}`,
-/// with -1 where it has none.
-fn parse_history(value: &serde_json::Value, currency: FiatCurrency) -> Option<Vec<PricePoint>> {
+/// with -1 where it has none. A point dated after `now`, or worth what no
+/// price can be, is left out.
+fn parse_history(
+    value: &serde_json::Value,
+    currency: FiatCurrency,
+    now: u64,
+) -> Option<Vec<PricePoint>> {
     let points: Vec<PricePoint> = value["prices"]
         .as_array()?
         .iter()
         .filter_map(|row| {
-            let t = row["time"].as_u64()?;
-            let rate = row[currency.code()].as_f64().filter(|rate| *rate > 0.0)?;
+            let t = row["time"].as_u64().filter(|t| *t <= now)?;
+            let rate = row[currency.code()]
+                .as_f64()
+                .filter(|rate| plausible(*rate))?;
             Some(PricePoint { t, rate })
         })
         .collect();
@@ -1099,12 +1103,12 @@ mod tests {
             ],
             "exchangeRates": {}
         });
-        let points = parse_history(&value, FiatCurrency::Eur).unwrap();
+        let points = parse_history(&value, FiatCurrency::Eur, now_secs()).unwrap();
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].rate, 32400.0);
-        let usd = parse_history(&value, FiatCurrency::Usd).unwrap();
+        let usd = parse_history(&value, FiatCurrency::Usd, now_secs()).unwrap();
         assert_eq!(usd.len(), 2);
-        assert_eq!(parse_history(&value, FiatCurrency::Jpy), None);
+        assert_eq!(parse_history(&value, FiatCurrency::Jpy, now_secs()), None);
     }
 
     #[test]
