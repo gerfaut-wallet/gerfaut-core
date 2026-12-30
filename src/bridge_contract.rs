@@ -74,7 +74,7 @@ use crate::manager::{SyncAllReport, SyncFailure, WalletSync, WalletSyncState};
 use crate::network::Network;
 use crate::prefs::{Preferences, PreferencesChange, Unit};
 use crate::price::{
-    CurrencyEntry, CurrencyReach, FiatCurrency, PriceHistory, PricePoint, PriceQuote, PriceRange,
+    CurrencyEntry, FiatCurrency, Lacking, PriceHistory, PricePoint, PriceQuote, PriceRange,
     PriceReading, PriceSource, PriceTrouble, SourceEntry, TroubleKind, price_table,
 };
 use crate::store::{Settings, TxStage};
@@ -2765,7 +2765,6 @@ fn settings() -> Vec<Fixture> {
         masked: true,
         fiat: true,
         fiat_currency: FiatCurrency::Chf,
-        price_source: PriceSource::MempoolSpace,
         notify_new_tx: true,
         notify_timelocks: true,
         explorer_ack: true,
@@ -2897,7 +2896,6 @@ fn settings() -> Vec<Fixture> {
                         masked: Some(true),
                         fiat: Some(true),
                         fiat_currency: Some(FiatCurrency::Chf),
-                        price_source: Some(PriceSource::MempoolSpace),
                         notify_new_tx: Some(true),
                         notify_timelocks: Some(true),
                         explorer_ack: Some(true),
@@ -3004,15 +3002,19 @@ fn prices() -> Vec<Fixture> {
     // answered for ten minutes, said.
     let quiet = PriceTrouble {
         kind: TroubleKind::RateLimited,
+        lacks: Lacking::Price,
         since: NOW + 60,
         next_try: NOW + 180,
         lasting: false,
+        retry: false,
     };
     let lasting = PriceTrouble {
         kind: TroubleKind::Unreachable,
+        lacks: Lacking::Price,
         since: NOW + 60,
         next_try: NOW + 900,
         lasting: true,
+        retry: true,
     };
     let readings = vec![
         (
@@ -3045,46 +3047,30 @@ fn prices() -> Vec<Fixture> {
         variants(
             "PriceSource",
             every!(PriceSource {
-                Coingecko,
                 MempoolSpace,
-            }),
-        ),
-        variants(
-            "CurrencyReach",
-            every!(CurrencyReach {
-                Every,
-                CoingeckoOnly,
+                MempoolEmzy,
             }),
         ),
         variants("FiatCurrency", FiatCurrency::ALL.to_vec()),
         fixture(
             "CurrencyEntry",
             vec![
-                ("every_source", entry(FiatCurrency::Eur)),
-                ("coingecko_only", entry(FiatCurrency::Inr)),
+                ("quoted", entry(FiatCurrency::Eur)),
+                ("converted", entry(FiatCurrency::Inr)),
             ],
         ),
         fixture("SourceEntry", sources),
-        fixture(
-            "Credit",
-            vec![(
-                "coingecko",
-                PriceSource::Coingecko
-                    .credit()
-                    .expect("CoinGecko asks for one"),
-            )],
-        ),
         fixture("PriceTable", vec![("table", table.clone())]),
         fixture(
             "PriceQuote",
             vec![
-                ("mempool_space", quote),
+                ("quoted", quote),
                 (
-                    "coingecko",
+                    "converted",
                     PriceQuote {
                         rate: 1_532_870.0,
                         currency: FiatCurrency::Try,
-                        source: PriceSource::Coingecko,
+                        source: PriceSource::MempoolEmzy,
                         at: NOW,
                     },
                 ),
@@ -3097,6 +3083,13 @@ fn prices() -> Vec<Fixture> {
                 Unreachable,
                 Refused,
                 Tor,
+            }),
+        ),
+        variants(
+            "Lacking",
+            every!(Lacking {
+                Price,
+                ExchangeRate,
             }),
         ),
         fixture(
@@ -3123,7 +3116,6 @@ fn prices() -> Vec<Fixture> {
                     PriceHistory {
                         points: points.clone(),
                         currency: FiatCurrency::Eur,
-                        source: PriceSource::Coingecko,
                         range: PriceRange::Day,
                         at: NOW,
                     },
@@ -3133,7 +3125,6 @@ fn prices() -> Vec<Fixture> {
                     PriceHistory {
                         points,
                         currency: FiatCurrency::Eur,
-                        source: PriceSource::MempoolSpace,
                         range: PriceRange::Year,
                         at: NOW,
                     },

@@ -57,13 +57,23 @@ fn holds(then: &Value, now: &Value) -> bool {
     }
 }
 
+/// The settings 0.1.1 answered, but for the one that is a choice no
+/// longer: the source of the price, CoinGecko in this vault.
+fn settings_still_kept() -> Value {
+    let mut settings = answered("settings.json");
+    let preferences = settings["preferences"].as_object_mut().unwrap();
+    let source = preferences.remove("price_source");
+    assert_eq!(source, Some("coingecko".into()));
+    settings
+}
+
 /// Every wallet and every setting as 0.1.1 answered them, the sync that
-/// failed among them: nothing dropped, nothing reset to a default.
+/// failed among them: nothing else dropped, nothing reset to a default.
 async fn assert_v0_1_1_vault(manager: &WalletManager) {
     let wallets = serde_json::to_value(manager.list_wallets(None).await).unwrap();
     assert!(holds(&answered("wallets.json"), &wallets), "{wallets:#}");
     let settings = serde_json::to_value(manager.settings().await).unwrap();
-    assert!(holds(&answered("settings.json"), &settings), "{settings:#}");
+    assert!(holds(&settings_still_kept(), &settings), "{settings:#}");
     let updates = manager.update_status("0.1.1").await;
     assert!(!updates.automatic);
     assert!(!updates.candidates, "no candidate for who never asked");

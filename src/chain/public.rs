@@ -330,6 +330,11 @@ pub(crate) struct Onion {
 pub(crate) const MEMPOOL_ONION: &str =
     "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/api";
 
+/// The onion of mempool.emzy.de, which its site names. The price goes
+/// there when mempool.space gives none.
+pub(crate) const EMZY_ONION: &str =
+    "http://mempool4t6mypeemozyterviq3i5de4kpoua65r3qkn5i3kknu5l2cad.onion/api";
+
 /// Mainnet: the Esplora instances in the order of the rotation, then
 /// the Electrum servers of Blockstream, the one Blockstream Green
 /// connects to first.
@@ -347,7 +352,7 @@ const ONION_MAINNET: &[Onion] = &[
     Onion {
         operator: "mempool.emzy.de",
         protocol: Esplora,
-        url: "http://mempool4t6mypeemozyterviq3i5de4kpoua65r3qkn5i3kknu5l2cad.onion/api",
+        url: EMZY_ONION,
     },
     Onion {
         operator: "blockstream.info",
