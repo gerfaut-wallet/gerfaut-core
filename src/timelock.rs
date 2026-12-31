@@ -40,7 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::chain::TIP_LAG_MAX;
 use crate::live::notice::in_words;
 use crate::wallet::policy::{
-    BLOCK_SECONDS, BranchRole, CoinState, Moment, PolicySnapshot, Remaining, TimelockRef,
+    BLOCK_SECONDS, BranchRole, BranchTone, CoinState, Moment, Nearness, PolicySnapshot, Remaining,
+    TimelockRef,
 };
 
 const DAY: u64 = 86_400;
@@ -54,6 +55,10 @@ pub const MAX_THRESHOLD_BLOCKS: u32 = MAX_THRESHOLD_DAYS * 144;
 /// The reminders kept, and the furthest one can be.
 pub const MAX_REMINDERS: usize = 8;
 pub const MAX_REMINDER_DAYS: u32 = 365;
+
+/// The last stretch before a path opens: a week, or the furthest reminder
+/// under it. A threshold no longer than that has no last stretch.
+const IMMINENT_SECONDS: u64 = 7 * DAY;
 
 /// How old the last sync of a wallet may be for its timelocks to be
 /// announced. The live watch reads every wallet once a day, so a day
@@ -283,9 +288,22 @@ impl WalletTimelockAlerts {
         *self == WalletTimelockAlerts::default()
     }
 
-    /// Under how many seconds left a timelock of this wallet is near.
-    pub(crate) fn close_seconds(&self, settings: &TimelockAlerts) -> u64 {
-        self.threshold.unwrap_or(settings.threshold).seconds()
+    /// How near a timelock of this wallet is near, and about to open.
+    /// Read off the threshold and the reminders alone: neither the alerts
+    /// nor the notifications have to be on for a colour to follow them.
+    pub(crate) fn near(&self, settings: &TimelockAlerts) -> Nearness {
+        let close = self.threshold.unwrap_or(settings.threshold).seconds();
+        // The reminders come furthest first.
+        let last = settings
+            .reminders
+            .iter()
+            .map(|days| u64::from(*days) * DAY)
+            .find(|left| *left <= IMMINENT_SECONDS && *left < close)
+            .unwrap_or(IMMINENT_SECONDS);
+        Nearness {
+            close,
+            imminent: (last < close).then_some(last),
+        }
     }
 }
 
@@ -322,6 +340,9 @@ pub struct TimelockAlert {
     pub path: String,
     pub role: BranchRole,
     pub standing: TimelockStanding,
+    /// The tone the policy page shows that coin in, so that a list and
+    /// the page never disagree on how near it is.
+    pub tone: BranchTone,
     /// The coins of the wallet the standing is true of, out of `of`
     /// coins in a block: open, or opening in as long, in the words a
     /// notice says it. One that is near too but opens weeks later is
@@ -349,6 +370,7 @@ pub struct TimelockAlert {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Rules {
     paths: AlertPaths,
+    near: Nearness,
     /// What a coin crosses on its way to open, in seconds left, the
     /// threshold first, then each reminder under it.
     limits: Vec<u64>,
@@ -360,7 +382,8 @@ impl Rules {
         if !wallet.enabled {
             return None;
         }
-        let threshold = wallet.close_seconds(settings);
+        let near = wallet.near(settings);
+        let threshold = near.close;
         let mut limits = vec![threshold];
         limits.extend(
             settings
@@ -371,13 +394,14 @@ impl Rules {
         );
         Some(Rules {
             paths: wallet.paths.unwrap_or(settings.paths),
+            near,
             limits,
         })
     }
 
-    /// Under how many seconds left a timelock is near.
-    pub(crate) fn threshold(&self) -> u64 {
-        self.limits[0]
+    /// How near a timelock is near, for the policy to be read by.
+    pub(crate) fn near(&self) -> Nearness {
+        self.near
     }
 
     /// The last limit crossed with this much left; `None` above the
@@ -421,6 +445,7 @@ struct Near {
     /// The path, by its place in the snapshot.
     branch: usize,
     standing: TimelockStanding,
+    tone: BranchTone,
 }
 
 impl Near {
@@ -525,6 +550,7 @@ pub(crate) fn read(
                 left,
                 branch: index,
                 standing,
+                tone: coin.tone,
             });
         }
     }
@@ -589,6 +615,7 @@ impl Reading {
             path,
             role,
             standing: lead.standing,
+            tone: lead.tone,
             coins: self.near.iter().filter(|near| near.said_with(lead)).count() as u32,
             of: self.coins,
             badge: false,

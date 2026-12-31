@@ -45,6 +45,45 @@ fn rules(settings: &TimelockAlerts) -> Rules {
     Rules::of(settings, &WalletTimelockAlerts::default()).unwrap()
 }
 
+/// The last stretch is the furthest reminder of a week or less, and a
+/// week without one; it always leaves the threshold some room.
+#[test]
+fn the_last_stretch_follows_the_reminders() {
+    let stretch = |days: u32, reminders: &[u32]| {
+        let settings = TimelockAlerts {
+            threshold: Threshold::Days { value: days },
+            reminders: reminders.to_vec(),
+            ..TimelockAlerts::default()
+        };
+        let near = WalletTimelockAlerts::default().near(&settings);
+        assert_eq!(near.close, u64::from(days) * DAY);
+        near.imminent.map(|left| left / DAY)
+    };
+    assert_eq!(stretch(30, &[]), Some(7));
+    assert_eq!(stretch(30, &[14, 7, 3, 1]), Some(7));
+    assert_eq!(stretch(30, &[3, 1]), Some(3));
+    assert_eq!(stretch(30, &[14]), Some(7));
+    // A week is no nearer than the threshold itself.
+    assert_eq!(stretch(5, &[]), None);
+    assert_eq!(stretch(7, &[7]), None);
+    assert_eq!(stretch(5, &[7, 3]), Some(3));
+}
+
+/// An alert carries the tone the policy page gives the coin it is about.
+#[test]
+fn an_alert_has_the_tone_of_its_coin() {
+    let tone = |left: u32| {
+        let settings = settings();
+        let rules = rules(&settings);
+        let reading = read_aged(&two_paths(), vec![coin("aa", left)], &rules, 0);
+        alert(&reading, &settings).map(|alert| alert.tone)
+    };
+    assert_eq!(tone(40 * BLOCKS_A_DAY), None);
+    assert_eq!(tone(12 * BLOCKS_A_DAY), Some(BranchTone::Pending));
+    assert_eq!(tone(2 * BLOCKS_A_DAY), Some(BranchTone::Imminent));
+    assert_eq!(tone(0), Some(BranchTone::Confirmed));
+}
+
 /// A wallet read `age` seconds after its last sync.
 fn read_aged(descriptor: &str, coins: Vec<Coin>, rules: &Rules, age: u64) -> Reading {
     read_marked(descriptor, coins, rules, age, &TimelockMarks::default())
@@ -64,7 +103,7 @@ fn read_marked(
         coins,
         tip_height: Some(TIP),
         moment: marks.moment(NOW, NOW + age),
-        close_seconds: rules.threshold(),
+        near: rules.near(),
     })
     .unwrap();
     read(&snapshot, &held, rules, NOW)
@@ -315,7 +354,7 @@ fn the_recovery_alone_is_every_path_when_its_name_can_move() {
             coins,
             tip_height: Some(tip),
             moment: Moment::at(NOW),
-            close_seconds: rules.threshold(),
+            near: rules.near(),
         })
         .unwrap();
         summed(alert(&read(&snapshot, &held, &rules, NOW), &recovery))

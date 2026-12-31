@@ -370,10 +370,10 @@ impl WalletManager {
                 now,
                 ..record.timelocks.moment(stamp.at, now)
             });
-        let close_seconds = record
+        let near = record
             .meta
             .timelock_alerts
-            .close_seconds(&state.payload.settings.timelock_alerts);
+            .near(&state.payload.settings.timelock_alerts);
         match &record.meta.kind {
             WalletKind::Descriptors {
                 external, script, ..
@@ -385,7 +385,7 @@ impl WalletManager {
                     coins: views::coins(engine),
                     tip_height: synced.then(|| views::tip_height(engine)),
                     moment,
-                    close_seconds,
+                    near,
                 })
             }
             WalletKind::SingleAddress { address } => {

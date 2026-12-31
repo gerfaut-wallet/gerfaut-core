@@ -11,6 +11,7 @@
         "unlocks_at_unix": 1751036800
       }
     },
+    "tone": "pending",
     "coins": 1,
     "of": 2,
     "badge": true,
@@ -24,6 +25,7 @@
     "path": "Recovery",
     "role": "recovery",
     "standing": {"kind": "open"},
+    "tone": "confirmed",
     "coins": 1,
     "of": 1,
     "badge": true,
@@ -44,6 +46,7 @@
         "unlocks_at_unix": 1751036800
       }
     },
+    "tone": "pending",
     "coins": 1,
     "of": 2,
     "badge": false,
@@ -64,6 +67,7 @@
         "unlocks_at_unix": 1751036800
       }
     },
+    "tone": "pending",
     "coins": 1,
     "of": 2,
     "badge": true,

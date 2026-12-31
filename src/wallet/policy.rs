@@ -73,10 +73,21 @@ pub struct PolicyInput<'a> {
     pub tip_height: Option<u32>,
     /// The time the locks are read at.
     pub moment: Moment,
-    /// Under this many seconds left, a branch reads as close rather than
-    /// far off; at them exactly, not yet. The threshold the person set
-    /// for the wallet: see [`crate::timelock::Threshold`].
-    pub close_seconds: u64,
+    /// How near a branch reads as close, then as about to open: what the
+    /// person set for the wallet's alerts.
+    pub near: Nearness,
+}
+
+/// How much is left when a lock reads as close rather than far off, and
+/// when it reads as about to open. In seconds, each crossed under it,
+/// not at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nearness {
+    /// The threshold of the alerts: see [`crate::timelock::Threshold`].
+    pub close: u64,
+    /// The last step before the opening, always under `close`. `None`
+    /// when the threshold leaves no room for one.
+    pub imminent: Option<u64>,
 }
 
 /// The time a policy is read at, all in unix seconds. The chain is
@@ -314,10 +325,11 @@ pub enum BranchState {
 
 /// The tone a branch's state is shown in.
 ///
-/// Colour comes at two thresholds only, and the core draws both so the
+/// Colour comes in three steps, and the core draws them all so the
 /// applications have no table of their own to keep: a branch open now,
-/// and one that opens in under the threshold it was given, thirty days
-/// unless the person set another. A lock further off, a wait
+/// one that opens in under the threshold it was given, thirty days
+/// unless the person set another, and one in its last stretch, a week
+/// unless a reminder says less ([`Nearness`]). A lock further off, a wait
 /// of unknown length, a branch with no coin to count from and one that
 /// needs a secret are all neutral. No branch puts funds at risk, so
 /// none is ever an alert.
@@ -328,17 +340,18 @@ pub enum BranchTone {
     Confirmed,
     /// Opens in under the threshold: the branch, or its next coin.
     Pending,
+    /// The same, in the last stretch before it opens.
+    Imminent,
     /// Anything else.
     Neutral,
 }
 
 impl BranchState {
-    /// The tone this state is shown in, `close` being how many seconds
-    /// left are near.
-    pub fn tone(&self, close: u64) -> BranchTone {
+    /// The tone this state is shown in.
+    pub fn tone(&self, near: Nearness) -> BranchTone {
         match self {
             BranchState::SpendableNow => BranchTone::Confirmed,
-            BranchState::Locked { until } => until.tone(close),
+            BranchState::Locked { until } => until.tone(near),
             BranchState::PerCoin {
                 unlocked,
                 waiting,
@@ -348,7 +361,7 @@ impl BranchState {
                 if *locked == 0 && *waiting == 0 && *unlocked > 0 {
                     BranchTone::Confirmed
                 } else {
-                    next.map_or(BranchTone::Neutral, |next| next.tone(close))
+                    next.map_or(BranchTone::Neutral, |next| next.tone(near))
                 }
             }
             BranchState::NoCoins | BranchState::NeedsPreimage => BranchTone::Neutral,
@@ -377,6 +390,14 @@ pub struct PolicyBranch {
     pub spendable_now: bool,
     /// The tone `state` is shown in, so that no screen decides it.
     pub tone: BranchTone,
+    /// The wait of the coin that opens first, `next` in the state, when
+    /// it is one counted from the coin itself: what is left of it is a
+    /// share of this. `None` when a fixed height or date is what that
+    /// coin waits for, even beside a relative lock it is done with: that
+    /// one has no start to measure from. `None` too when nothing is
+    /// locked, or for an unknown time.
+    #[serde(default)]
+    pub wait: Option<CoinWait>,
     /// Where each coin stands on this branch, in the order of the
     /// wallet's coins: the coin-by-coin reading `state` sums up, so
     /// that the nearest locked coin is `next` and the counts match.
@@ -387,6 +408,16 @@ pub struct PolicyBranch {
     /// coin has a say in, and when the wallet holds no coin.
     #[serde(default)]
     pub coins: Vec<CoinStanding>,
+}
+
+/// A wait counted from a coin's own confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoinWait {
+    /// The whole of it, in seconds, blocks at ten minutes each.
+    pub total_seconds: u64,
+    /// Whether moving the coin starts it over, and can be done now:
+    /// another path of the wallet, one with a key, can spend that coin.
+    pub restartable: bool,
 }
 
 /// Where one coin stands on one branch.
@@ -403,12 +434,12 @@ pub enum CoinState {
 }
 
 impl CoinState {
-    /// The tone this state is shown in, by the thresholds of a branch.
-    pub fn tone(&self, close: u64) -> BranchTone {
+    /// The tone this state is shown in, by the steps of a branch.
+    pub fn tone(&self, near: Nearness) -> BranchTone {
         match self {
             CoinState::Unlocked => BranchTone::Confirmed,
             CoinState::Waiting => BranchTone::Neutral,
-            CoinState::Locked { until } => until.tone(close),
+            CoinState::Locked { until } => until.tone(near),
         }
     }
 }
@@ -480,18 +511,22 @@ pub fn analyze(input: PolicyInput<'_>) -> CoreResult<PolicySnapshot> {
     let clock = Clock {
         tip: input.tip_height,
         moment: input.moment,
-        close: input.close_seconds,
+        near: input.near,
     };
     let drafts = disjuncts(&policy)
         .into_iter()
         .map(|branch| draft(&branch, &book, &input.coins, &clock))
         .collect::<CoreResult<Vec<Draft>>>()?;
     let roles = assign_roles(&drafts);
+    let waits: Vec<Option<CoinWait>> = (0..drafts.len())
+        .map(|index| coin_wait(&drafts, index))
+        .collect();
     let mut placed: Vec<((u8, u64), PolicyBranch)> = drafts
         .into_iter()
         .zip(roles)
+        .zip(waits)
         .enumerate()
-        .map(|(index, (draft, (role, label)))| {
+        .map(|(index, ((draft, (role, label)), wait))| {
             // The roles were handed out by the same distance: a branch
             // no lock holds back is as near as can be.
             let place = (role.reading_rank(), draft.distance.unwrap_or(0));
@@ -501,7 +536,8 @@ pub fn analyze(input: PolicyInput<'_>) -> CoreResult<PolicySnapshot> {
                 label,
                 summary: summary(&draft.condition, &book),
                 spendable_now: matches!(draft.state, BranchState::SpendableNow),
-                tone: draft.state.tone(input.close_seconds),
+                tone: draft.state.tone(input.near),
+                wait,
                 condition: draft.condition,
                 timelocks: draft.timelocks,
                 state: draft.state,
@@ -962,11 +998,11 @@ fn render(policy: &Semantic, book: &KeyBook) -> String {
 // --- timelocks -----------------------------------------------------------
 
 /// The chain as the analysis sees it: the tip, `None` before the first
-/// sync, the time it is read at, and how many seconds left are near.
+/// sync, the time it is read at, and how near is near.
 struct Clock {
     tip: Option<u32>,
     moment: Moment,
-    close: u64,
+    near: Nearness,
 }
 
 #[derive(Clone, Copy)]
@@ -994,8 +1030,7 @@ impl Lock {
                 u64::from(height.saturating_sub(clock.tip.unwrap_or(0))) * BLOCK_SECONDS
             }
             Lock::Absolute(AbsoluteLock::Time { unix }) => unix.saturating_sub(clock.moment.now),
-            Lock::Relative(RelativeLock::Blocks { blocks }) => u64::from(blocks) * BLOCK_SECONDS,
-            Lock::Relative(RelativeLock::Seconds { seconds }) => seconds,
+            Lock::Relative(lock) => lock.seconds(),
         }
     }
 }
@@ -1025,11 +1060,14 @@ impl Remaining {
         }
     }
 
-    /// Pending under `close` seconds; neutral further off, or when the
-    /// distance is not known.
-    fn tone(&self, close: u64) -> BranchTone {
+    /// Pending once close, imminent in the last stretch; neutral further
+    /// off, or when the distance is not known.
+    fn tone(&self, near: Nearness) -> BranchTone {
         match self.remaining_seconds {
-            Some(seconds) if seconds < close => BranchTone::Pending,
+            Some(seconds) if near.imminent.is_some_and(|limit| seconds < limit) => {
+                BranchTone::Imminent
+            }
+            Some(seconds) if seconds < near.close => BranchTone::Pending,
             _ => BranchTone::Neutral,
         }
     }
@@ -1089,6 +1127,14 @@ impl AbsoluteLock {
 }
 
 impl RelativeLock {
+    /// The whole wait, in seconds, blocks at ten minutes each.
+    fn seconds(self) -> u64 {
+        match self {
+            RelativeLock::Blocks { blocks } => u64::from(blocks) * BLOCK_SECONDS,
+            RelativeLock::Seconds { seconds } => seconds,
+        }
+    }
+
     /// Where one coin stands against this lock. Unconfirmed, or without
     /// the timestamp a time lock needs, the coin is waiting: its count
     /// has not started.
@@ -1208,8 +1254,9 @@ fn lock_state(lock: Lock, coins: &[Coin], clock: &Clock) -> LockState {
 enum Estimate {
     /// Met now.
     Open,
-    /// Met later, by this much.
-    Later(Remaining),
+    /// Met later, by this much. With it, the whole wait of the lock that
+    /// decides, in seconds, when that one counts from a coin.
+    Later(Remaining, Option<u64>),
     /// A relative lock on a coin not confirmed yet: the count has not
     /// started, and the figure is anyone's guess.
     Waiting,
@@ -1223,7 +1270,7 @@ impl Estimate {
     fn rank(self) -> (u8, u64, u32) {
         match self {
             Estimate::Open => (0, 0, 0),
-            Estimate::Later(remaining) => {
+            Estimate::Later(remaining, _) => {
                 let (unknown, seconds, blocks) = remaining.rank();
                 (1 + unknown, seconds, blocks)
             }
@@ -1304,13 +1351,13 @@ fn estimate(condition: &Condition, lens: &Lens<'_>, clock: &Clock) -> Estimate {
         match (lens, lock) {
             (_, Lock::Absolute(lock)) => match lock.remaining(clock) {
                 None => Estimate::Open,
-                Some(remaining) => Estimate::Later(remaining),
+                Some(remaining) => Estimate::Later(remaining, None),
             },
             (Lens::NoCoin(estimate), Lock::Relative(_)) => *estimate,
             (Lens::Coin(coin), Lock::Relative(lock)) => match lock.on_coin(coin, clock) {
                 CoinState::Unlocked => Estimate::Open,
                 CoinState::Waiting => Estimate::Waiting,
-                CoinState::Locked { until } => Estimate::Later(until),
+                CoinState::Locked { until } => Estimate::Later(until, Some(lock.seconds())),
             },
         }
     })
@@ -1321,7 +1368,7 @@ fn estimate(condition: &Condition, lens: &Lens<'_>, clock: &Clock) -> Estimate {
 fn coin_state(condition: &Condition, coin: &Coin, clock: &Clock) -> CoinState {
     match estimate(condition, &Lens::Coin(coin), clock) {
         Estimate::Open => CoinState::Unlocked,
-        Estimate::Later(until) => CoinState::Locked { until },
+        Estimate::Later(until, _) => CoinState::Locked { until },
         // A preimage branch gets no reading per coin (see `draft`), and
         // a reading over a coin never values a lock as `NoCoins`: left
         // is the count that has not started.
@@ -1453,7 +1500,7 @@ fn branch_state(condition: &Condition, coins: &[CoinState], clock: &Clock) -> Br
     match worst {
         Estimate::Never => return BranchState::NeedsPreimage,
         Estimate::Open => return BranchState::SpendableNow,
-        Estimate::Later(until) if best == worst => return BranchState::Locked { until },
+        Estimate::Later(until, _) if best == worst => return BranchState::Locked { until },
         _ => {}
     }
     if coins.is_empty() {
@@ -1482,6 +1529,55 @@ struct Draft {
     /// How far off the branch is, in seconds, when a lock holds it
     /// back; `None` when none does.
     distance: Option<u64>,
+    /// The coin that opens first, by its place, and the whole wait of
+    /// the lock it opens with, when that one counts from the coin.
+    next: Option<(usize, u64)>,
+}
+
+impl Draft {
+    /// Whether whoever holds the keys of this path can spend the coin at
+    /// `index` now.
+    fn spends_now(&self, index: usize) -> bool {
+        let open = match self.coins.get(index) {
+            Some(coin) => coin.state == CoinState::Unlocked,
+            None => matches!(self.state, BranchState::SpendableNow),
+        };
+        self.has_key && open
+    }
+}
+
+/// The wait of the first coin the draft at `index` opens for, and
+/// whether another path can move that coin today.
+fn coin_wait(drafts: &[Draft], index: usize) -> Option<CoinWait> {
+    let (coin, total_seconds) = drafts[index].next?;
+    let restartable = drafts
+        .iter()
+        .enumerate()
+        .any(|(other, draft)| other != index && draft.spends_now(coin));
+    Some(CoinWait {
+        total_seconds,
+        restartable,
+    })
+}
+
+/// The coin behind the `next` of a branch, and the whole wait that ends
+/// then. Which one it is stays the count's to say: `states` is where
+/// each of `coins` stands, as the count read them.
+fn next_coin(
+    condition: &Condition,
+    coins: &[Coin],
+    states: &[CoinState],
+    next: Remaining,
+    clock: &Clock,
+) -> Option<(usize, u64)> {
+    next.remaining_seconds?;
+    let index = states
+        .iter()
+        .position(|state| *state == CoinState::Locked { until: next })?;
+    match estimate(condition, &Lens::Coin(coins.get(index)?), clock) {
+        Estimate::Later(_, wait) => Some((index, wait?)),
+        _ => None,
+    }
 }
 
 fn draft(policy: &Semantic, book: &KeyBook, coins: &[Coin], clock: &Clock) -> CoreResult<Draft> {
@@ -1512,6 +1608,12 @@ fn draft(policy: &Semantic, book: &KeyBook, coins: &[Coin], clock: &Clock) -> Co
             .collect()
     };
     let state = branch_state(&condition, &per_coin, clock);
+    let next = match state {
+        BranchState::PerCoin {
+            next: Some(next), ..
+        } => next_coin(&condition, coins, &per_coin, next, clock),
+        _ => None,
+    };
     let standings = match state {
         BranchState::NeedsPreimage => Vec::new(),
         _ => coins
@@ -1519,12 +1621,13 @@ fn draft(policy: &Semantic, book: &KeyBook, coins: &[Coin], clock: &Clock) -> Co
             .zip(per_coin)
             .map(|(coin, state)| CoinStanding {
                 outpoint: coin.outpoint.clone(),
-                tone: state.tone(clock.close),
+                tone: state.tone(clock.near),
                 state,
             })
             .collect(),
     };
     Ok(Draft {
+        next,
         state,
         coins: standings,
         has_key: has_key(&condition),
@@ -1901,7 +2004,12 @@ mod tests {
 
     const TIP: u32 = 800_000;
     const NOW: u64 = 1_750_000_000;
-    const CLOSE: u64 = 30 * 86_400;
+    /// The threshold of thirty days alone, with no last stretch: the
+    /// tests of the steps say theirs.
+    const CLOSE: Nearness = Nearness {
+        close: 30 * 86_400,
+        imminent: None,
+    };
 
     fn liana() -> String {
         format!("wsh(or_d(pk({A}/0/*),and_v(v:pkh({B}/0/*),older(52560))))")
@@ -1923,7 +2031,7 @@ mod tests {
             coins,
             tip_height: Some(TIP),
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .expect("policy")
     }
@@ -2316,7 +2424,7 @@ mod tests {
             coins: vec![coin("aa:0", Some(790_000), None)],
             tip_height: None,
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .expect("policy");
         assert_eq!(
@@ -2561,6 +2669,101 @@ mod tests {
         assert_eq!(clock(30 * 86_400 - 1), BranchTone::Pending);
     }
 
+    /// The last stretch has a tone of its own, crossed under it as the
+    /// threshold is, on the branch and on each of its coins.
+    #[test]
+    fn a_branch_is_imminent_in_its_last_stretch() {
+        let near = Nearness {
+            close: 30 * 86_400,
+            imminent: Some(7 * 86_400),
+        };
+        let tone = |left: u32| {
+            let confirmed = TIP + 1 + left - 52_560;
+            let snapshot = analyze(PolicyInput {
+                external_descriptor: &liana(),
+                script: ScriptKind::WitnessScript,
+                coins: vec![coin("aa:0", Some(confirmed), None)],
+                tip_height: Some(TIP),
+                moment: Moment::at(NOW),
+                near,
+            })
+            .unwrap();
+            let recovery = &snapshot.branches[1];
+            assert_eq!(recovery.coins[0].tone, recovery.tone);
+            recovery.tone
+        };
+        assert_eq!(tone(4_320), BranchTone::Neutral);
+        assert_eq!(tone(4_319), BranchTone::Pending);
+        // 1,008 blocks are a week.
+        assert_eq!(tone(1_008), BranchTone::Pending);
+        assert_eq!(tone(1_007), BranchTone::Imminent);
+        assert_eq!(tone(1), BranchTone::Imminent);
+    }
+
+    /// The wait of a branch is that of the lock its next coin opens
+    /// with, whatever other lock stands beside it; a fixed height has
+    /// none.
+    #[test]
+    fn the_wait_is_that_of_the_lock_the_next_coin_opens_with() {
+        const MONTH: u32 = 4_320;
+        const YEAR: u32 = 52_560;
+        // Blocks waited by the coin, then the wait of the second path.
+        let wait = |locks: &str, waited: u32| {
+            let descriptor = format!("wsh(or_d(pk({A}/0/*),and_v(v:pkh({B}/0/*),{locks})))");
+            let mined = coin("aa:0", Some(TIP + 1 - waited), None);
+            wsh(&descriptor, vec![mined]).branches[1]
+                .wait
+                .map(|wait| wait.total_seconds / 600)
+        };
+        assert_eq!(wait(&format!("older({YEAR})"), 100), Some(52_560));
+        // Both are needed: the later of the two decides.
+        let both = |height: u32| format!("and_v(v:older({MONTH}),after({height}))");
+        assert_eq!(
+            wait(&both(TIP + 100), 100),
+            Some(4_320),
+            "the coin's own wait ends last"
+        );
+        assert_eq!(wait(&both(TIP + 5_000), 100), None, "the height does");
+        assert_eq!(
+            wait(&both(TIP + 100), MONTH),
+            None,
+            "the coin is done waiting, and the height still holds it"
+        );
+        // Either is enough: the sooner of the two decides.
+        let either = |height: u32| format!("or_i(older({YEAR}),after({height}))");
+        assert_eq!(wait(&either(TIP + 60_000), 100), Some(52_560));
+        assert_eq!(wait(&either(TIP + 100), 100), None);
+        // Nothing left to wait for.
+        assert_eq!(wait(&format!("older({MONTH})"), MONTH), None);
+    }
+
+    /// Moving a coin starts its wait over only if some path can move it
+    /// today.
+    #[test]
+    fn a_wait_starts_over_when_another_path_can_spend_the_coin() {
+        let restartable = |descriptor: &str, waited: u32| {
+            let mined = coin("aa:0", Some(TIP + 1 - waited), None);
+            let snapshot = wsh(descriptor, vec![mined]);
+            snapshot
+                .branches
+                .iter()
+                .filter_map(|branch| branch.wait)
+                .map(|wait| wait.restartable)
+                .collect::<Vec<bool>>()
+        };
+        assert_eq!(restartable(&liana(), 100), [true]);
+        // The only way to spend is the one that waits.
+        let alone = format!("wsh(and_v(v:pk({A}/0/*),older(1000)))");
+        assert_eq!(restartable(&alone, 100), [false]);
+        // Both paths wait; once the first opens for the coin, it can
+        // start the second one over.
+        let two = format!(
+            "wsh(or_i(and_v(v:pkh({A}/0/*),older(1000)),and_v(v:pkh({B}/0/*),older(52560))))"
+        );
+        assert_eq!(restartable(&two, 100), [false, false]);
+        assert_eq!(restartable(&two, 1_000), [true]);
+    }
+
     /// Every state has its tone: confirmed when the branch, or every
     /// coin under it, is open; neutral when nothing says how near it is.
     #[test]
@@ -2619,7 +2822,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: None,
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .unwrap();
         assert_eq!(
@@ -2635,7 +2838,7 @@ mod tests {
             coins: vec![old()],
             tip_height: None,
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .unwrap();
         assert_eq!(unsynced.branches[1].tone, BranchTone::Neutral);
@@ -2650,7 +2853,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(899_999),
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .unwrap();
         let branch = &locked.branches[0];
@@ -2707,7 +2910,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(900_000),
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .unwrap();
         assert_eq!(open.branches[0].state, BranchState::SpendableNow);
@@ -2744,7 +2947,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(TIP),
             moment: Moment::at(unix),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .unwrap();
         assert!(later.branches[0].spendable_now);
@@ -2901,7 +3104,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(TIP),
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         });
         assert!(
             matches!(refused, Err(CoreError::Descriptor(ref detail)) if detail.contains("no one")),
@@ -2927,7 +3130,7 @@ mod tests {
                 coins: Vec::new(),
                 tip_height: Some(TIP),
                 moment: Moment::at(NOW),
-                close_seconds: CLOSE,
+                near: CLOSE,
             })
             .unwrap_err()
             .to_string()
@@ -3166,7 +3369,7 @@ mod tests {
             coins: vec![coin("cc:0", Some(899_999), Some(NOW - 600))],
             tip_height: Some(900_000),
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         })
         .unwrap();
         assert_eq!(open.branches[0].state, BranchState::SpendableNow);
@@ -3303,7 +3506,7 @@ mod tests {
             coins: Vec::new(),
             tip_height: Some(TIP),
             moment: Moment::at(NOW),
-            close_seconds: CLOSE,
+            near: CLOSE,
         });
         assert!(matches!(
             garbage,
@@ -3323,7 +3526,7 @@ mod tests {
                 coins: Vec::new(),
                 tip_height: Some(TIP),
                 moment: Moment::at(NOW),
-                close_seconds: CLOSE,
+                near: CLOSE,
             })
             .is_err()
         );
@@ -3365,7 +3568,7 @@ mod tests {
                 coins,
                 tip_height: None,
                 moment: Moment::at(NOW),
-                close_seconds: CLOSE,
+                near: CLOSE,
             })
             .unwrap()
         };

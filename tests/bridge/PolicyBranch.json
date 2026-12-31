@@ -17,6 +17,7 @@
     "state": {"kind": "spendable_now"},
     "spendable_now": true,
     "tone": "confirmed",
+    "wait": null,
     "coins": []
   },
   "recovery": {
@@ -66,7 +67,8 @@
       }
     },
     "spendable_now": false,
-    "tone": "pending",
+    "tone": "imminent",
+    "wait": {"total_seconds": 2592000, "restartable": true},
     "coins": [
       {
         "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -83,7 +85,7 @@
             "unlocks_at_unix": 1750191400
           }
         },
-        "tone": "pending"
+        "tone": "imminent"
       },
       {
         "outpoint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",

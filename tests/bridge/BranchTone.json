@@ -1,1 +1,6 @@
-{"confirmed": "confirmed", "pending": "pending", "neutral": "neutral"}
+{
+  "confirmed": "confirmed",
+  "pending": "pending",
+  "imminent": "imminent",
+  "neutral": "neutral"
+}
