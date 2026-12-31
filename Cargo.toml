@@ -49,6 +49,8 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 # The sink and stream halves of that WebSocket; arti's bootstrap events
 # use it too.
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Reads the date an HTTP answer carries; the version arti pulls in.
+httpdate = "1"
 # Reads a certificate the way it was written: its fingerprint's
 # subject and expiry for the acceptance dialog, and its public key
 # when the certificate predates X.509 v3 and webpki declines it.

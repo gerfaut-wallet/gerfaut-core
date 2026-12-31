@@ -1731,6 +1731,7 @@ dependencies = [
  "flate2",
  "fs4",
  "futures-util",
+ "httpdate",
  "libc",
  "log",
  "minicbor",

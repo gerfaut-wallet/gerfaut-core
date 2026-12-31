@@ -161,7 +161,7 @@ async fn with_an_onion_backend_the_price_goes_through_tor() {
 /// never the onion.
 #[tokio::test]
 async fn a_source_is_asked_at_its_onion_through_tor_and_nowhere_else() {
-    let site = fake_host(vec![ok(r#"{"time":1,"USD":50000,"AUD":70000}"#)]).await;
+    let site = fake_host(vec![priced(now_secs(), r#""USD":50000,"AUD":70000"#)]).await;
 
     let (proxy, asked) = refusing_tor().await;
     let dir = tempfile::tempdir().unwrap();
@@ -225,9 +225,14 @@ fn ok(body: impl Into<String>) -> Answer {
     Answer::Http("200 OK", "", body.into())
 }
 
+/// The prices of a source that last updated them at `time`.
+fn priced(time: u64, prices: &str) -> Answer {
+    ok(format!(r#"{{"time":{time},{prices}}}"#))
+}
+
 /// What a source answers when asked for its prices.
 fn price() -> Answer {
-    ok(r#"{"time":1,"USD":90000,"EUR":84000.5}"#)
+    priced(now_secs(), r#""USD":90000,"EUR":84000.5"#)
 }
 
 /// What the exchange rates answer, in part.
@@ -350,6 +355,47 @@ async fn the_second_source_gives_the_price_the_first_did_not() {
     }
 }
 
+/// A first source that answers with a price it stopped updating leaves
+/// its turn to the second. The answer's own date tells the age, so a
+/// machine whose clock is years off still gets a price.
+#[tokio::test]
+async fn a_price_its_source_stopped_updating_is_not_shown() {
+    let given_by = async |first: Answer| {
+        let first = fake_host(vec![first]).await;
+        let second = fake_host(vec![price()]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        play(&manager, &first.base, &second.base, &nowhere());
+        match manager.fetch_price().await.unwrap() {
+            PriceReading::Fresh { quote } => quote.source,
+            other => panic!("{other:?}"),
+        }
+    };
+    let euros = r#""EUR":70000"#;
+    assert_eq!(
+        given_by(priced(now_secs() - 24 * 3600, euros)).await,
+        PriceSource::MempoolEmzy
+    );
+    assert_eq!(
+        given_by(priced(now_secs() - 3600, euros)).await,
+        PriceSource::MempoolSpace
+    );
+
+    // Midnight on 1 January 2022, a minute after the price.
+    let dated = |time: u64| {
+        let body = format!(r#"{{"time":{time},{euros}}}"#);
+        Answer::Http("200 OK", "date: Sat, 01 Jan 2022 00:00:00 GMT\r\n", body)
+    };
+    assert_eq!(
+        given_by(dated(1_640_995_140)).await,
+        PriceSource::MempoolSpace
+    );
+    assert_eq!(
+        given_by(dated(1_640_995_200 - 24 * 3600)).await,
+        PriceSource::MempoolEmzy
+    );
+}
+
 /// A first source that takes the connection and never answers leaves its
 /// turn to the second.
 #[tokio::test(start_paused = true)]
@@ -395,7 +441,7 @@ async fn a_converted_currency_is_priced_from_the_dollar() {
     drop(manager);
 
     let reopened = crate::manager::tests::support::manager(dir.path()).await;
-    let dearer = fake_host(vec![ok(r#"{"time":2,"USD":100000,"EUR":90000}"#)]).await;
+    let dearer = fake_host(vec![priced(now_secs(), r#""USD":100000,"EUR":90000"#)]).await;
     play(&reopened, &dearer.base, &nowhere(), &nowhere());
     reopened.fetch_price().await.unwrap();
     reopened.prices.age_by(24 * 3600);

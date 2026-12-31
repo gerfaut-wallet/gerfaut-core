@@ -364,6 +364,17 @@ async fn get_json(
     proxy: Option<&str>,
     max: usize,
 ) -> Result<serde_json::Value, Failure> {
+    Ok(get_dated_json(url, proxy, max).await?.0)
+}
+
+/// The same, with the Unix time the host says it answered at. That is
+/// the clock to hold a time in the answer against: the one of this
+/// machine may be hours off. It stands in when the host gives none.
+async fn get_dated_json(
+    url: &str,
+    proxy: Option<&str>,
+    max: usize,
+) -> Result<(serde_json::Value, u64), Failure> {
     let client = client_through(proxy).map_err(|e| refused(e.to_string()))?;
     let mut response = client.get(url).send().await.map_err(unreachable)?;
     let status = response.status();
@@ -383,6 +394,12 @@ async fn get_json(
             detail: format!("http {status}"),
         });
     }
+    let answered_at = response
+        .headers()
+        .get(reqwest::header::DATE)
+        .and_then(|date| httpdate::parse_http_date(date.to_str().ok()?).ok())
+        .and_then(|date| date.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(now_secs, |since| since.as_secs());
     // Read a chunk at a time, once decompressed: a small gzip of a huge
     // body is cut off, not held whole.
     let mut body = Vec::new();
@@ -392,7 +409,8 @@ async fn get_json(
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|e| refused(e.to_string()))
+    let value = serde_json::from_slice(&body).map_err(|e| refused(e.to_string()))?;
+    Ok((value, answered_at))
 }
 
 /// No answer: no connection, or none in time.
@@ -429,6 +447,10 @@ const HISTORY_MAX: usize = 8 << 20;
 /// Largest answer read for a series of exchange rates, under 100 KiB
 /// late in 2026.
 const RATE_SERIES_MAX: usize = 1 << 20;
+
+/// Past this age, in seconds, a price is one its source stopped
+/// updating. Both sources renew theirs several times an hour.
+const STALE_SECS: u64 = 2 * 60 * 60;
 
 /// Whether a figure can be a price or an exchange rate: whatever a host
 /// answers, two of them multiplied are still a number, and no zero.
@@ -610,7 +632,8 @@ pub(crate) async fn ask(
     }
 }
 
-/// The price `source` gives in `currency`, one it quotes.
+/// The price `source` gives in `currency`, one it quotes. One it
+/// stopped updating is refused, so the next source is asked.
 async fn quote_from(
     source: PriceSource,
     currency: FiatCurrency,
@@ -618,7 +641,13 @@ async fn quote_from(
     endpoints: &Endpoints,
 ) -> Result<PriceQuote, Failure> {
     let base = endpoints.base(source, proxy);
-    let value = get_json(&format!("{base}/prices"), proxy, SPOT_MAX).await?;
+    let (value, answered_at) = get_dated_json(&format!("{base}/prices"), proxy, SPOT_MAX).await?;
+    let age = value["time"]
+        .as_u64()
+        .map_or(0, |time| answered_at.saturating_sub(time));
+    if age > STALE_SECS {
+        return Err(refused(format!("a price {age} s old")));
+    }
     let rate = value[currency.code()].as_f64().ok_or_else(misshapen)?;
     if !plausible(rate) {
         return Err(refused(format!("implausible rate {rate}")));
