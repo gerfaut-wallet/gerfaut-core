@@ -5,6 +5,9 @@
     "announce": null,
     "available": null,
     "is_candidate": false,
+    "notes": [],
+    "notify": true,
+    "notice": null,
     "tor_unavailable": false
   },
   "announce": {
@@ -13,6 +16,12 @@
     "announce": "0.2.0",
     "available": "0.2.0",
     "is_candidate": false,
+    "notes": [
+      "Optional alerts before a timelock opens",
+      "A mark on reused addresses"
+    ],
+    "notify": true,
+    "notice": "0.2.0",
     "tor_unavailable": false
   },
   "closed": {
@@ -21,6 +30,9 @@
     "announce": null,
     "available": "0.2.0",
     "is_candidate": false,
+    "notes": [],
+    "notify": true,
+    "notice": null,
     "tor_unavailable": false
   },
   "candidate": {
@@ -29,6 +41,9 @@
     "announce": "0.2.0-rc.1",
     "available": "0.2.0-rc.1",
     "is_candidate": true,
+    "notes": [],
+    "notify": true,
+    "notice": null,
     "tor_unavailable": false
   },
   "tor_unavailable": {
@@ -37,6 +52,9 @@
     "announce": null,
     "available": null,
     "is_candidate": false,
+    "notes": [],
+    "notify": true,
+    "notice": null,
     "tor_unavailable": true
   },
   "off": {
@@ -45,6 +63,9 @@
     "announce": null,
     "available": null,
     "is_candidate": false,
+    "notes": [],
+    "notify": false,
+    "notice": null,
     "tor_unavailable": false
   }
 }

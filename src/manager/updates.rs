@@ -10,7 +10,9 @@
 //! which goes again on the new one. The check a session makes never
 //! starts Tor for itself: it waits for a Tor that already runs. Whether a
 //! session is open is the app's word: it never says so behind its lock,
-//! nor while it is disguised.
+//! nor while it is disguised. Android also says so once a day from the
+//! background, when the notification of a new version is on: it is the
+//! same check, held to the same once a day.
 
 use std::sync::OnceLock;
 
@@ -195,10 +197,7 @@ impl WalletManager {
     /// it nor any release before it is announced again. A version that
     /// does not read as one is refused.
     pub async fn dismiss_update(&self, version: &str) -> CoreResult<()> {
-        let version = Version::parse(version).ok_or_else(|| CoreError::InvalidInput {
-            kind: "version",
-            detail: "expected a version such as 1.2.3".to_owned(),
-        })?;
+        let version = read_version(version)?;
         self.state.lock().await.commit(|payload| {
             payload.updates.dismiss(&version);
             Ok(())
@@ -224,6 +223,33 @@ impl WalletManager {
         })
     }
 
+    /// Turns the system notification of a new version on or off. It
+    /// changes nothing to what is asked, nor to the window.
+    pub async fn set_update_notify(&self, notify: bool) -> CoreResult<()> {
+        self.state.lock().await.commit(|payload| {
+            payload.updates.notify = Some(notify);
+            Ok(())
+        })
+    }
+
+    /// What the notification of a new version is worth where nobody chose
+    /// yet, said by the app at each session: only the first one counts,
+    /// and a choice of the user is left alone. Until then it is off.
+    pub async fn settle_update_notify(&self, on: bool) {
+        self.note_update(|record| record.settle_notify(on)).await;
+    }
+
+    /// The system notification of `version` is on screen, and is not
+    /// posted again. It closes nothing: the window still opens at the
+    /// next visit. A version that does not read as one is refused.
+    pub async fn update_notified(&self, version: &str) -> CoreResult<()> {
+        let version = read_version(version)?;
+        self.state.lock().await.commit(|payload| {
+            payload.updates.said(&version);
+            Ok(())
+        })
+    }
+
     /// Applies `change` to the update record, and saves it when it
     /// changed anything. A save that fails is logged and left to the
     /// next one: this is what the core noticed, not what the user
@@ -242,6 +268,14 @@ impl WalletManager {
             log::warn!("the update check could not keep what it found: {error}");
         }
     }
+}
+
+/// A version an app hands back, refused when it does not read as one.
+fn read_version(version: &str) -> CoreResult<Version> {
+    Version::parse(version).ok_or_else(|| CoreError::InvalidInput {
+        kind: "version",
+        detail: "expected a version such as 1.2.3".to_owned(),
+    })
 }
 
 #[cfg(test)]
