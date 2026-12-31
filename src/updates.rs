@@ -27,6 +27,10 @@
 //! one. Every app reads it and asks for the same file at the same pace,
 //! so the site cannot tell who wants candidates: the setting only
 //! decides, here, whether one is offered.
+//!
+//! Beside each tag the file may carry a signed list of what is new
+//! ([`notes`]). It is taken when the signature holds and left out when it
+//! does not: a version is announced either way.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -34,6 +38,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+
+pub(crate) mod notes;
 
 /// What the apps say about releases, all of it decided here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,9 +49,9 @@ pub struct UpdateStatus {
     /// Release candidates are offered too. Off unless the user turned
     /// it on.
     pub candidates: bool,
-    /// The version to announce in the desktop's strip or Android's
-    /// card: [`Self::available`], unless the user closed it. `None` when
-    /// there is nothing to say.
+    /// The version to announce, in a window the apps open once on their
+    /// home screen: [`Self::available`], unless the user closed it or
+    /// turned the check off. `None` when there is nothing to say.
     pub announce: Option<String>,
     /// The newer version known, closed or not: what Settings › About
     /// offers to get. A release, or a release candidate when
@@ -55,6 +61,19 @@ pub struct UpdateStatus {
     /// open its own page rather than the download page, which only has
     /// releases.
     pub is_candidate: bool,
+    /// What is new in [`Self::available`], one short line each: the list
+    /// the site gave, signed with the key of the releases. Empty when it
+    /// gave none, or none that could be trusted: the version is then
+    /// announced by its number alone. Plain text, never to be read as a
+    /// link or as markup.
+    pub notes: Vec<String>,
+    /// The system notification of a new version is on.
+    pub notify: bool,
+    /// The version to say in a system notification now:
+    /// [`Self::announce`], when [`Self::notify`] is on and it was not
+    /// said yet. Once it is posted, the app tells
+    /// [`crate::WalletManager::update_notified`].
+    pub notice: Option<String>,
     /// The last check that was to go out did not, because Tor is needed
     /// and could not be had: for the check a session makes, because no
     /// Tor was running, since that one never starts it. The next check
@@ -96,6 +115,13 @@ pub struct UpdateRecord {
     /// taken back stops being offered.
     #[serde(default)]
     pub(crate) candidate: Option<String>,
+    /// What is new in [`Self::latest`], as [`notes::verified`] let it
+    /// through. The vault is sealed, so it is not checked again.
+    #[serde(default)]
+    pub(crate) notes: Vec<String>,
+    /// What is new in [`Self::candidate`].
+    #[serde(default)]
+    pub(crate) candidate_notes: Vec<String>,
     /// The release the notice was last closed on: neither it nor any
     /// release before it is announced again, unless an answer names a
     /// release below it ([`UpdateRecord::answered`]).
@@ -106,6 +132,19 @@ pub struct UpdateRecord {
     /// hear of.
     #[serde(default)]
     pub(crate) dismissed_candidate: Option<String>,
+    /// The system notification of a new version is on. `None` until the
+    /// app or the user settles it ([`UpdateRecord::settle_notify`]), and
+    /// off as long as it is.
+    #[serde(default)]
+    pub(crate) notify: Option<bool>,
+    /// The release the system notification last said. One said is not
+    /// said again.
+    #[serde(default)]
+    pub(crate) notified: Option<String>,
+    /// The same for candidates, apart: turning them off and on again
+    /// does not say one twice.
+    #[serde(default)]
+    pub(crate) notified_candidate: Option<String>,
     /// See [`UpdateStatus::tor_unavailable`].
     #[serde(default)]
     pub(crate) tor_unavailable: bool,
@@ -124,8 +163,13 @@ impl Default for UpdateRecord {
             checked_at: None,
             latest: None,
             candidate: None,
+            notes: Vec::new(),
+            candidate_notes: Vec::new(),
             dismissed: None,
             dismissed_candidate: None,
+            notify: None,
+            notified: None,
+            notified_candidate: None,
             tor_unavailable: false,
         }
     }
@@ -190,32 +234,53 @@ impl UpdateRecord {
     pub(crate) fn status(&self, running: &str) -> UpdateStatus {
         let available = Version::parse(running)
             .and_then(|running| self.offer().filter(|offer| *offer > running));
+        // With the check off, a version found before says no more: it
+        // stays in `available`, for whoever goes and looks.
         let announce = available.as_ref().filter(|offer| {
             let closed = if offer.is_release() {
                 &self.dismissed
             } else {
                 &self.dismissed_candidate
             };
-            read(closed).is_none_or(|closed| **offer > closed)
+            self.automatic && read(closed).is_none_or(|closed| **offer > closed)
         });
+        let notify = self.notify == Some(true);
+        let notice = announce.filter(|offer| {
+            let said = if offer.is_release() {
+                &self.notified
+            } else {
+                &self.notified_candidate
+            };
+            notify && read(said).is_none_or(|said| **offer != said)
+        });
+        let notes: &[String] = match &available {
+            None => &[],
+            Some(offer) if offer.is_release() => self.notes.as_slice(),
+            Some(_) => self.candidate_notes.as_slice(),
+        };
         UpdateStatus {
             automatic: self.automatic,
             candidates: self.candidates,
             announce: announce.map(Version::to_string),
             is_candidate: available.as_ref().is_some_and(Version::is_candidate),
             available: available.as_ref().map(Version::to_string),
+            notes: notes.to_vec(),
+            notify,
+            notice: notice.map(Version::to_string),
             tor_unavailable: self.tor_unavailable,
         }
     }
 
     /// Takes what a check answered: the release and the candidate it
-    /// names, or nothing where it names none.
+    /// names, each with its list, or nothing where it names none.
     pub(crate) fn answered(&mut self, answer: &Answer) {
         self.latest = named(&answer.tag, Version::is_release, &mut self.dismissed);
         self.candidate = answer
             .candidate
             .as_deref()
             .and_then(|tag| named(tag, Version::is_candidate, &mut self.dismissed_candidate));
+        self.notes.clone_from(&answer.notes);
+        self.candidate_notes.clone_from(&answer.candidate_notes);
     }
 
     /// Closes the notice on `version`, and so on every release up to it,
@@ -230,6 +295,22 @@ impl UpdateRecord {
         if read(kept).is_none_or(|closed| *version > closed) {
             *kept = Some(version.to_string());
         }
+    }
+
+    /// Notes that the system notification of `version` was said.
+    pub(crate) fn said(&mut self, version: &Version) {
+        let said = if version.is_release() {
+            &mut self.notified
+        } else {
+            &mut self.notified_candidate
+        };
+        *said = Some(version.to_string());
+    }
+
+    /// Turns the system notification on or off where nobody chose yet,
+    /// and leaves a choice made alone.
+    pub(crate) fn settle_notify(&mut self, on: bool) {
+        self.notify.get_or_insert(on);
     }
 }
 
@@ -421,6 +502,9 @@ pub(crate) fn releases_site() -> std::borrow::Cow<'static, str> {
 /// the field and the two names are read by every version from 0.1.1 on,
 /// and never change. While a release candidate is being tested, the file
 /// names it too, in `candidate_tag_name`, which 0.1.1 does not read.
+/// `notes` and `notes_minisig` carry what is new in the release, and
+/// `candidate_notes` and `candidate_notes_minisig` in the candidate: the
+/// signed text and its signature, which nothing before 0.2.0 reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseFeed {
     /// The desktop app, every system.
@@ -436,6 +520,14 @@ impl ReleaseFeed {
             ReleaseFeed::Android => "android.json",
         }
     }
+
+    /// The name of the app in a signed list ([`notes`]).
+    fn app(self) -> &'static str {
+        match self {
+            ReleaseFeed::Desktop => "desktop",
+            ReleaseFeed::Android => "android",
+        }
+    }
 }
 
 /// What the site's file names, held to what a tag looks like. Whether a
@@ -446,6 +538,10 @@ pub(crate) struct Answer {
     pub(crate) tag: String,
     /// The release candidate being tested, when there is one.
     pub(crate) candidate: Option<String>,
+    /// What is new in the release, once its signature held; else empty.
+    pub(crate) notes: Vec<String>,
+    /// The same for the candidate.
+    pub(crate) candidate_notes: Vec<String>,
 }
 
 /// Asks the site for the file of `feed` and gives back what it names.
@@ -490,7 +586,7 @@ async fn ask_once(site: &str, feed: ReleaseFeed, proxy: Option<&str>) -> CoreRes
     let body = body_of(response).await?;
     let value: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| check_error(e.to_string()))?;
-    read_answer(&value)
+    read_answer(&value, feed)
 }
 
 fn failed(e: reqwest::Error) -> CoreError {
@@ -529,8 +625,9 @@ fn client(proxy: Option<&str>) -> CoreResult<reqwest::Client> {
         .map_err(|e| CoreError::Internal(format!("http client: {e}")))
 }
 
-/// Largest answer read from the site: the file is a few dozen bytes, and
-/// anything near this size is not that file.
+/// Largest answer read from the site: the file is a few dozen bytes, or
+/// under two thousand with its lists, and anything near this size is not
+/// that file.
 const MAX_ANSWER: usize = 16 * 1024;
 
 /// Longest version taken: `v1.2.3` and any suffix a release could carry
@@ -539,8 +636,8 @@ const TAG_MAX: usize = 32;
 
 /// What the answer names. Without the tag of a release it is no answer;
 /// a candidate that does not look like a tag is no candidate, and costs
-/// nobody the release beside it.
-fn read_answer(value: &serde_json::Value) -> CoreResult<Answer> {
+/// nobody the release beside it, and nor does a list that is not ours.
+fn read_answer(value: &serde_json::Value, feed: ReleaseFeed) -> CoreResult<Answer> {
     let tag_in = |field: &str| {
         value[field]
             .as_str()
@@ -549,10 +646,41 @@ fn read_answer(value: &serde_json::Value) -> CoreResult<Answer> {
             })
             .map(str::to_owned)
     };
+    let tag =
+        tag_in("tag_name").ok_or_else(|| check_error("no version tag in response".to_owned()))?;
+    let candidate = tag_in("candidate_tag_name");
     Ok(Answer {
-        tag: tag_in("tag_name")
-            .ok_or_else(|| check_error("no version tag in response".to_owned()))?,
-        candidate: tag_in("candidate_tag_name"),
+        notes: notes_in(value, feed, Some(&tag), "notes", "notes_minisig"),
+        candidate_notes: notes_in(
+            value,
+            feed,
+            candidate.as_deref(),
+            "candidate_notes",
+            "candidate_notes_minisig",
+        ),
+        tag,
+        candidate,
+    })
+}
+
+/// The list of what is new in `tag` that the answer carries in `field`,
+/// signed in `signature`; empty when there is none, or none that holds.
+/// A list that does not hold is a line in the log and nothing on screen:
+/// the user can do nothing about it, and the version is still true.
+fn notes_in(
+    value: &serde_json::Value,
+    feed: ReleaseFeed,
+    tag: Option<&str>,
+    field: &str,
+    signature: &str,
+) -> Vec<String> {
+    let (Some(version), Some(text)) = (tag.and_then(Version::parse), value[field].as_str()) else {
+        return Vec::new();
+    };
+    let signature = value[signature].as_str().unwrap_or_default();
+    notes::verified(text, signature, &notes::key(), feed.app(), &version).unwrap_or_else(|why| {
+        log::warn!("what is new in {version} is left out: {why}");
+        Vec::new()
     })
 }
 
@@ -570,6 +698,11 @@ mod tests {
     const DAY: u64 = CHECK_EVERY;
     const NOW: u64 = 1_800_000_000;
 
+    /// The answer the desktop app reads.
+    fn read_answer(value: &serde_json::Value) -> CoreResult<Answer> {
+        super::read_answer(value, ReleaseFeed::Desktop)
+    }
+
     fn version(text: &str) -> Version {
         Version::parse(text).unwrap_or_else(|| panic!("{text} reads as a version"))
     }
@@ -579,6 +712,8 @@ mod tests {
         Answer {
             tag: tag.to_owned(),
             candidate: None,
+            notes: Vec::new(),
+            candidate_notes: Vec::new(),
         }
     }
 
@@ -645,6 +780,184 @@ mod tests {
             read_answer(&serde_json::json!({ "candidate_tag_name": "v0.2.0-rc.1" })).is_err(),
             "a file that names no release is no answer"
         );
+    }
+
+    /// The file as the site writes it with both lists: each comes with
+    /// its version, and only the one offered is shown.
+    #[test]
+    fn a_signed_list_is_read_beside_its_version() {
+        use notes::tests::{CANDIDATE, CANDIDATE_SIGNATURE, DESKTOP, DESKTOP_SIGNATURE};
+        let answer = read_answer(&serde_json::json!({
+            "tag_name": "v0.2.0",
+            "notes": DESKTOP,
+            "notes_minisig": DESKTOP_SIGNATURE,
+            "candidate_tag_name": "v0.2.0-rc.4",
+            "candidate_notes": CANDIDATE,
+            "candidate_notes_minisig": CANDIDATE_SIGNATURE,
+        }))
+        .unwrap();
+        assert_eq!(answer.notes.len(), 3);
+        assert_eq!(answer.candidate_notes, ["A window tells you what is new"]);
+
+        let mut record = UpdateRecord::default();
+        record.answered(&answer);
+        let status = record.status("0.1.1");
+        assert_eq!(status.announce.as_deref(), Some("0.2.0"));
+        assert_eq!(status.notes, answer.notes);
+        assert!(record.status("0.2.0").notes.is_empty(), "nothing newer");
+
+        // The candidate alone comes after what runs.
+        let earlier = Answer {
+            tag: "v0.1.1".to_owned(),
+            notes: Vec::new(),
+            ..answer
+        };
+        record.candidates = true;
+        record.answered(&earlier);
+        let status = record.status("0.1.1");
+        assert_eq!(status.announce.as_deref(), Some("0.2.0-rc.4"));
+        assert_eq!(status.notes, earlier.candidate_notes);
+        record.candidates = false;
+        assert!(record.status("0.1.1").notes.is_empty());
+    }
+
+    /// Whatever is wrong with the list, the version is announced by its
+    /// number: a list is never a reason to say nothing.
+    #[test]
+    fn a_list_that_does_not_hold_costs_the_list_alone() {
+        use notes::tests::{ANDROID, ANDROID_SIGNATURE, DESKTOP, DESKTOP_SIGNATURE};
+        let nothing = serde_json::Value::Null;
+        for (why, tag, text, signature) in [
+            ("no signature", "v0.2.0", DESKTOP.into(), nothing.clone()),
+            ("no list", "v0.2.0", nothing, DESKTOP_SIGNATURE.into()),
+            ("a list of numbers", "v0.2.0", 3.into(), 4.into()),
+            (
+                "another version",
+                "v0.2.1",
+                DESKTOP.into(),
+                DESKTOP_SIGNATURE.into(),
+            ),
+            (
+                "the other app",
+                "v0.2.0",
+                ANDROID.into(),
+                ANDROID_SIGNATURE.into(),
+            ),
+            (
+                "a changed line",
+                "v0.2.0",
+                DESKTOP.replace("mark", "link").into(),
+                DESKTOP_SIGNATURE.into(),
+            ),
+        ] {
+            let answer = read_answer(&serde_json::json!({
+                "tag_name": tag,
+                "notes": text,
+                "notes_minisig": signature,
+            }))
+            .unwrap();
+            assert_eq!(answer, release(tag), "{why}");
+        }
+        let answer = super::read_answer(
+            &serde_json::json!({
+                "tag_name": "v0.2.0",
+                "notes": ANDROID,
+                "notes_minisig": ANDROID_SIGNATURE,
+            }),
+            ReleaseFeed::Android,
+        );
+        assert_eq!(answer.unwrap().notes.len(), 3);
+    }
+
+    /// A list goes when the answer after it carries none.
+    #[test]
+    fn a_list_does_not_outlive_the_answer_it_came_in() {
+        let mut record = UpdateRecord::default();
+        record.answered(&Answer {
+            notes: vec!["Alerts".to_owned()],
+            ..release("v0.2.0")
+        });
+        record.answered(&release("v0.3.0"));
+        assert!(record.status("0.1.1").notes.is_empty());
+    }
+
+    /// Off until it is settled, and settled once: what the app takes for
+    /// granted never goes over a choice.
+    #[test]
+    fn a_notification_waits_for_a_choice_and_keeps_to_it() {
+        let mut record = knowing("0.2.0");
+        assert!(!record.status("0.1.1").notify);
+        assert_eq!(record.status("0.1.1").notice, None);
+        record.settle_notify(true);
+        assert!(record.status("0.1.1").notify);
+        assert_eq!(record.status("0.1.1").notice.as_deref(), Some("0.2.0"));
+        record.notify = Some(false);
+        record.settle_notify(true);
+        assert!(!record.status("0.1.1").notify);
+        assert_eq!(record.status("0.1.1").notice, None);
+        assert_eq!(
+            record.status("0.1.1").announce.as_deref(),
+            Some("0.2.0"),
+            "the window opens all the same"
+        );
+    }
+
+    /// The switch of the notification is off with the check: a version
+    /// known from before says nothing more on its own.
+    #[test]
+    fn a_version_found_before_is_said_no_more_once_the_check_is_off() {
+        let mut record = knowing("0.2.0");
+        record.settle_notify(true);
+        record.automatic = false;
+        let status = record.status("0.1.1");
+        assert_eq!((status.announce, status.notice), (None, None));
+        assert_eq!(status.available.as_deref(), Some("0.2.0"));
+        assert!(status.notify, "the choice is kept for when it is back on");
+
+        record.automatic = true;
+        let status = record.status("0.1.1");
+        assert_eq!(status.announce.as_deref(), Some("0.2.0"));
+        assert_eq!(status.notice.as_deref(), Some("0.2.0"));
+    }
+
+    /// Whoever turns candidates off and on again does not hear twice of
+    /// the release nor of the candidate.
+    #[test]
+    fn a_release_and_a_candidate_are_each_said_once() {
+        let mut record = knowing("0.2.0");
+        record.candidate = Some("0.3.0-rc.1".to_owned());
+        record.settle_notify(true);
+        for on in [false, true] {
+            record.candidates = on;
+            let said = record.status("0.1.1").notice.expect("not said yet");
+            record.said(&Version::parse(&said).unwrap());
+        }
+        for on in [false, true] {
+            record.candidates = on;
+            assert_eq!(record.status("0.1.1").notice, None);
+        }
+    }
+
+    /// Each version is said once, and one the user closed is not said.
+    #[test]
+    fn a_version_is_notified_once_and_never_after_it_was_closed() {
+        let mut record = knowing("0.2.0");
+        record.notify = Some(true);
+        record.notified = Some("0.2.0".to_owned());
+        assert_eq!(record.status("0.1.1").notice, None);
+        assert_eq!(record.status("0.1.1").announce.as_deref(), Some("0.2.0"));
+
+        record.answered(&release("v0.3.0"));
+        assert_eq!(record.status("0.1.1").notice.as_deref(), Some("0.3.0"));
+        record.dismiss(&version("0.3.0"));
+        assert_eq!(record.status("0.1.1").notice, None);
+
+        // Named by mistake, said, then taken back: the right one is said.
+        let mut record = knowing("99.0.0");
+        record.notify = Some(true);
+        record.notified = Some("99.0.0".to_owned());
+        record.answered(&release("v0.2.0"));
+        assert_eq!(record.status("0.1.1").notice.as_deref(), Some("0.2.0"));
     }
 
     /// Every version from 0.1.1 on reads these two addresses: they never
@@ -1125,6 +1438,9 @@ mod tests {
                 announce: None,
                 available: None,
                 is_candidate: false,
+                notes: Vec::new(),
+                notify: false,
+                notice: None,
                 tor_unavailable: false,
             }
         );

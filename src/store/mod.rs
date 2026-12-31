@@ -2023,6 +2023,8 @@ mod tests {
         payload.updates.answered(&crate::updates::Answer {
             tag: "v0.2.0".to_owned(),
             candidate: None,
+            notes: vec!["Optional alerts".to_owned()],
+            candidate_notes: Vec::new(),
         });
         vault.save(&payload).unwrap();
         drop(vault);

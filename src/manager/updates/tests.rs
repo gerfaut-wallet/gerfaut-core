@@ -758,3 +758,71 @@ async fn the_setting_outlives_the_app() {
     let manager = open(dir.path()).await;
     assert_eq!(manager.update_status("0.1.1").await, status);
 }
+
+/// The file as the site writes it, list and all: the lines come with the
+/// version, outlive the app, and a list changed on the way is left out
+/// while the version is still announced.
+#[tokio::test]
+async fn a_signed_list_reaches_the_app_and_a_changed_one_does_not() {
+    use crate::updates::notes::tests::{DESKTOP, DESKTOP_SIGNATURE};
+    let file = |notes: &str| {
+        Answer::Body(
+            serde_json::json!({
+                "tag_name": "v0.2.0",
+                "notes": notes,
+                "notes_minisig": DESKTOP_SIGNATURE,
+            })
+            .to_string(),
+        )
+    };
+    let releases = Releases::start("v0.1.1").await;
+    releases.serve(file(DESKTOP));
+    let dir = tempfile::tempdir().unwrap();
+    let manager = opened_yesterday(dir.path(), &releases).await;
+    let status = releases.session(&manager, "0.1.1", NOW).await;
+    assert_eq!(status.announce.as_deref(), Some("0.2.0"));
+    assert_eq!(status.notes.len(), 3);
+    drop(manager);
+    let manager = open(dir.path()).await;
+    assert_eq!(manager.update_status("0.1.1").await, status);
+
+    releases.serve(file(&DESKTOP.replace("mark", "link")));
+    let status = releases.session(&manager, "0.1.1", NOW + DAY).await;
+    assert_eq!(status.announce.as_deref(), Some("0.2.0"));
+    assert!(status.notes.is_empty());
+    assert_eq!(releases.visits(), 2, "a list asks for nothing more");
+}
+
+/// The notification is off until the app settles it, is said once, and
+/// closes nothing. Neither the setting nor the notification sends a
+/// request.
+#[tokio::test]
+async fn the_notification_is_said_once_and_leaves_the_window_to_open() {
+    let releases = Releases::start("v0.2.0").await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = opened_yesterday(dir.path(), &releases).await;
+    let status = releases.session(&manager, "0.1.1", NOW).await;
+    assert!(!status.notify);
+    assert_eq!(status.notice, None);
+
+    manager.settle_update_notify(true).await;
+    let status = manager.update_status("0.1.1").await;
+    assert_eq!(status.notice.as_deref(), Some("0.2.0"));
+    manager.update_notified("0.2.0").await.unwrap();
+    drop(manager);
+
+    let manager = open(dir.path()).await;
+    let status = manager.update_status("0.1.1").await;
+    assert!(status.notify);
+    assert_eq!(status.notice, None);
+    assert_eq!(status.announce.as_deref(), Some("0.2.0"));
+
+    manager.set_update_notify(false).await.unwrap();
+    manager.settle_update_notify(true).await;
+    assert!(!manager.update_status("0.1.1").await.notify);
+    assert!(matches!(
+        manager.update_notified("0.2.0 <b>").await,
+        Err(CoreError::InvalidInput { .. })
+    ));
+    assert_eq!(releases.visits(), 1);
+}

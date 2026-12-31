@@ -2860,6 +2860,9 @@ fn settings() -> Vec<Fixture> {
         announce: None,
         available: None,
         is_candidate: false,
+        notes: Vec::new(),
+        notify: true,
+        notice: None,
         tor_unavailable: false,
     };
 
@@ -2951,6 +2954,11 @@ fn settings() -> Vec<Fixture> {
                     UpdateStatus {
                         announce: Some("0.2.0".to_owned()),
                         available: Some("0.2.0".to_owned()),
+                        notes: vec![
+                            "Optional alerts before a timelock opens".to_owned(),
+                            "A mark on reused addresses".to_owned(),
+                        ],
+                        notice: Some("0.2.0".to_owned()),
                         ..status.clone()
                     },
                 ),
@@ -2982,6 +2990,7 @@ fn settings() -> Vec<Fixture> {
                     "off",
                     UpdateStatus {
                         automatic: false,
+                        notify: false,
                         ..status
                     },
                 ),
