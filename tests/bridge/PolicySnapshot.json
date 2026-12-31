@@ -53,6 +53,7 @@
         "state": {"kind": "spendable_now"},
         "spendable_now": true,
         "tone": "confirmed",
+        "wait": null,
         "coins": []
       },
       {
@@ -102,7 +103,8 @@
           }
         },
         "spendable_now": false,
-        "tone": "pending",
+        "tone": "imminent",
+        "wait": {"total_seconds": 2592000, "restartable": true},
         "coins": [
           {
             "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -119,7 +121,7 @@
                 "unlocks_at_unix": 1750191400
               }
             },
-            "tone": "pending"
+            "tone": "imminent"
           },
           {
             "outpoint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
@@ -175,6 +177,7 @@
         },
         "spendable_now": false,
         "tone": "neutral",
+        "wait": {"total_seconds": 15768000, "restartable": true},
         "coins": [
           {
             "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -247,6 +250,7 @@
         },
         "spendable_now": false,
         "tone": "neutral",
+        "wait": {"total_seconds": 31536000, "restartable": true},
         "coins": [
           {
             "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -311,6 +315,7 @@
         "state": {"kind": "spendable_now"},
         "spendable_now": true,
         "tone": "confirmed",
+        "wait": null,
         "coins": []
       },
       {
@@ -360,6 +365,7 @@
         },
         "spendable_now": false,
         "tone": "neutral",
+        "wait": {"total_seconds": 31536000, "restartable": true},
         "coins": [
           {
             "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -419,6 +425,7 @@
         "state": {"kind": "spendable_now"},
         "spendable_now": true,
         "tone": "confirmed",
+        "wait": null,
         "coins": []
       },
       {
@@ -460,6 +467,7 @@
         },
         "spendable_now": false,
         "tone": "confirmed",
+        "wait": null,
         "coins": [
           {
             "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -478,6 +486,123 @@
     "computed_at": 1750000000,
     "time_basis": "wall_clock",
     "coins": 2,
+    "has_timelocks": true
+  },
+  "fixed_block_last": {
+    "kind": "miniscript",
+    "script": "witness_script",
+    "descriptor": "wsh(or_d(pk(xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8/0/*),and_v(v:pkh(xpub68Gmy5EdvgibQVfPdqkBBCHxA5htiqg55crXYuXoQRKfDBFA1WEjWgP6LHhwBZeNK1VTsfTFUHCdrfp1bgwQ9xv5ski8PX9rL2dZXvgGDnw/0/*),and_v(v:older(4320),after(802880)))))",
+    "policy": "or(pk(Key A),and(pk(Key B),older(4320),after(802880)))",
+    "keys": [
+      {
+        "id": "k0",
+        "label": "Key A",
+        "fingerprint": "3442193e",
+        "origin_path": null,
+        "key_short": "xpub661M…GMcet8"
+      },
+      {
+        "id": "k1",
+        "label": "Key B",
+        "fingerprint": "5c1bd648",
+        "origin_path": null,
+        "key_short": "xpub68Gm…vgGDnw"
+      }
+    ],
+    "branches": [
+      {
+        "id": "b0",
+        "role": "primary",
+        "label": "Primary",
+        "summary": "Key A",
+        "condition": {"kind": "key", "key_id": "k0"},
+        "timelocks": [],
+        "state": {"kind": "spendable_now"},
+        "spendable_now": true,
+        "tone": "confirmed",
+        "wait": null,
+        "coins": []
+      },
+      {
+        "id": "b1",
+        "role": "recovery",
+        "label": "Recovery",
+        "summary": "Key B after block 802,880, once a coin has waited 4,320 blocks",
+        "condition": {
+          "kind": "thresh",
+          "k": 3,
+          "n": 3,
+          "items": [
+            {"kind": "key", "key_id": "k1"},
+            {"kind": "older", "lock": {"kind": "blocks", "blocks": 4320}},
+            {"kind": "after", "lock": {"kind": "height", "height": 802880}}
+          ]
+        },
+        "timelocks": [
+          {
+            "lock": {
+              "kind": "relative",
+              "lock": {"kind": "blocks", "blocks": 4320}
+            },
+            "required": true,
+            "state": {
+              "kind": "per_coin",
+              "unlocked": 1,
+              "waiting": 0,
+              "locked": 0,
+              "next": null
+            }
+          },
+          {
+            "lock": {
+              "kind": "absolute",
+              "lock": {"kind": "height", "height": 802880}
+            },
+            "required": true,
+            "state": {
+              "kind": "locked",
+              "until": {
+                "remaining_blocks": 2880,
+                "remaining_seconds": 1728000,
+                "unlocks_at_unix": 1751728000
+              }
+            }
+          }
+        ],
+        "state": {
+          "kind": "per_coin",
+          "unlocked": 0,
+          "waiting": 0,
+          "locked": 1,
+          "next": {
+            "remaining_blocks": 2880,
+            "remaining_seconds": 1728000,
+            "unlocks_at_unix": 1751728000
+          }
+        },
+        "spendable_now": false,
+        "tone": "pending",
+        "wait": null,
+        "coins": [
+          {
+            "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+            "state": {
+              "kind": "locked",
+              "until": {
+                "remaining_blocks": 2880,
+                "remaining_seconds": 1728000,
+                "unlocks_at_unix": 1751728000
+              }
+            },
+            "tone": "pending"
+          }
+        ]
+      }
+    ],
+    "tip_height": 800000,
+    "computed_at": 1750000000,
+    "time_basis": "wall_clock",
+    "coins": 1,
     "has_timelocks": true
   },
   "absolute": {
@@ -519,6 +644,7 @@
         "state": {"kind": "spendable_now"},
         "spendable_now": true,
         "tone": "confirmed",
+        "wait": null,
         "coins": []
       },
       {
@@ -562,6 +688,7 @@
         },
         "spendable_now": false,
         "tone": "pending",
+        "wait": null,
         "coins": [
           {
             "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -618,6 +745,7 @@
         },
         "spendable_now": false,
         "tone": "neutral",
+        "wait": null,
         "coins": [
           {
             "outpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
@@ -688,6 +816,7 @@
         "state": {"kind": "spendable_now"},
         "spendable_now": true,
         "tone": "confirmed",
+        "wait": null,
         "coins": []
       }
     ],
@@ -722,6 +851,7 @@
         "state": {"kind": "spendable_now"},
         "spendable_now": true,
         "tone": "confirmed",
+        "wait": null,
         "coins": []
       }
     ],
@@ -770,6 +900,7 @@
         "state": {"kind": "spendable_now"},
         "spendable_now": true,
         "tone": "confirmed",
+        "wait": null,
         "coins": []
       },
       {
@@ -813,6 +944,7 @@
         },
         "spendable_now": false,
         "tone": "neutral",
+        "wait": null,
         "coins": []
       },
       {
@@ -856,6 +988,7 @@
         },
         "spendable_now": false,
         "tone": "neutral",
+        "wait": null,
         "coins": []
       }
     ],

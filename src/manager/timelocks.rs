@@ -14,7 +14,7 @@ use crate::timelock::{
     WalletTimelockAlerts,
 };
 use crate::wallet::meta::WalletKind;
-use crate::wallet::policy::{self, PolicyInput};
+use crate::wallet::policy::{self, Nearness, PolicyInput};
 use crate::wallet::views;
 
 use super::{ManagerState, WalletManager, ensure_engine, find_record, find_record_mut};
@@ -325,7 +325,10 @@ fn has_recovery(state: &mut ManagerState, id: &str) -> Option<bool> {
         coins: Vec::new(),
         tip_height: Some(views::tip_height(engine)),
         moment: crate::timelock::TimelockMarks::default().moment(now, now),
-        close_seconds: 0,
+        near: Nearness {
+            close: 0,
+            imminent: None,
+        },
     })
     .ok()?;
     Some(timelock::has_recovery(&snapshot))
@@ -366,7 +369,7 @@ fn near(state: &mut ManagerState, id: &str, now: u64) -> Option<(Reading, Rules)
             coins,
             tip_height: Some(views::tip_height(engine)),
             moment: marks.moment(synced, now),
-            close_seconds: rules.threshold(),
+            near: rules.near(),
         })?;
         Ok::<_, CoreError>(timelock::read(&snapshot, &held, &rules, synced))
     };

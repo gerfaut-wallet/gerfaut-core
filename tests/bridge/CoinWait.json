@@ -1,0 +1,4 @@
+{
+  "restartable": {"total_seconds": 2592000, "restartable": true},
+  "only_path": {"total_seconds": 7776000, "restartable": false}
+}

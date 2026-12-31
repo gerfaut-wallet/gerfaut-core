@@ -87,9 +87,9 @@ use crate::wallet::meta::{
     CachedTotals, SyncFailureStamp, SyncStamp, WalletIcon, WalletKind, WalletMeta,
 };
 use crate::wallet::policy::{
-    AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, CoinStanding, CoinState, Condition,
-    LockState, Moment, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot, RelativeLock,
-    Remaining, TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
+    AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, CoinStanding, CoinState, CoinWait,
+    Condition, LockState, Moment, Nearness, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot,
+    RelativeLock, Remaining, TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
 };
 use crate::wallet::snapshot::{
     AddressEntry, AddressList, AddressReuse, AddressRow, BalanceSnapshot, Keychain, NewTx,
@@ -1671,6 +1671,11 @@ fn coin(tag: &str, height: Option<u32>) -> Coin {
     }
 }
 
+/// What the alerts say of near, left at their defaults.
+fn near() -> Nearness {
+    WalletTimelockAlerts::default().near(&TimelockAlerts::default())
+}
+
 fn read_policy(descriptor: &str, script: ScriptKind, coins: Vec<Coin>) -> PolicySnapshot {
     analyze(PolicyInput {
         external_descriptor: descriptor,
@@ -1678,7 +1683,7 @@ fn read_policy(descriptor: &str, script: ScriptKind, coins: Vec<Coin>) -> Policy
         coins,
         tip_height: Some(TIP),
         moment: Moment::at(NOW),
-        close_seconds: 86_400 * 30,
+        near: near(),
     })
     .expect("a test policy")
 }
@@ -1694,7 +1699,7 @@ fn policies() -> Vec<(&'static str, PolicySnapshot)> {
         coins: vec![],
         tip_height: None,
         moment: Moment::at(NOW),
-        close_seconds: 86_400 * 30,
+        near: near(),
     })
     .expect("a test policy");
     vec![
@@ -1732,6 +1737,18 @@ fn policies() -> Vec<(&'static str, PolicySnapshot)> {
                 &format!("wsh(or_d(pk({a}/0/*),and_v(v:pkh({b}/0/*),older(52560))))"),
                 script,
                 vec![coin("aa", Some(700_000)), coin("bb", Some(740_000))],
+            ),
+        ),
+        // A any time, B once a coin has waited 4,320 blocks and not before
+        // block 802,880. The coin has waited, and the block holds it.
+        (
+            "fixed_block_last",
+            read_policy(
+                &format!(
+                    "wsh(or_d(pk({a}/0/*),and_v(v:pkh({b}/0/*),and_v(v:older(4320),after(802880)))))"
+                ),
+                script,
+                vec![coin("aa", Some(790_000))],
             ),
         ),
         // A any time, B after noon UTC on 17 March 2030, C after block
@@ -1984,6 +2001,7 @@ fn policy() -> Vec<Fixture> {
             every!(BranchTone {
                 Confirmed,
                 Pending,
+                Imminent,
                 Neutral,
             }),
         ),
@@ -2020,6 +2038,25 @@ fn policy() -> Vec<Fixture> {
         fixture("BranchState", branch_states),
         fixture("CoinState", coin_states),
         fixture("CoinStanding", standings),
+        fixture(
+            "CoinWait",
+            vec![
+                (
+                    "restartable",
+                    CoinWait {
+                        total_seconds: 2_592_000,
+                        restartable: true,
+                    },
+                ),
+                (
+                    "only_path",
+                    CoinWait {
+                        total_seconds: 7_776_000,
+                        restartable: false,
+                    },
+                ),
+            ],
+        ),
         fixture(
             "PolicyBranch",
             vec![("primary", branch("b0")), ("recovery", with_timelock)],
@@ -2632,6 +2669,7 @@ fn closing_alert() -> TimelockAlert {
                 unlocks_at_unix: Some(NOW + 1_036_800),
             },
         },
+        tone: BranchTone::Pending,
         coins: 1,
         of: 2,
         badge: true,
@@ -2646,6 +2684,7 @@ fn closing_alert() -> TimelockAlert {
 fn open_alert() -> TimelockAlert {
     TimelockAlert {
         standing: TimelockStanding::Open,
+        tone: BranchTone::Confirmed,
         of: 1,
         ..closing_alert()
     }
