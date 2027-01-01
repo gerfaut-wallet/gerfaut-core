@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### Added
 
 - Each `PolicyBranch` carries `coins`, where every coin of the wallet stands on that branch: `unlocked`, `waiting` while a relative lock's count has not started, or `locked` with the `Remaining` figures, each with its tone. The branch's `state` sums up the same reading, so its `next` is the nearest locked coin. A branch held by absolute locks alone lists every coin too, each where the branch stands. The list is empty for a branch with no timelock, one that needs a hash preimage, and a wallet that holds no coin.
