@@ -14,6 +14,7 @@ use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::network::Network;
 use crate::now_secs;
 use crate::store::WholeRead;
+use crate::wallet::canon::Canon;
 use crate::wallet::meta::{CachedTotals, StoredMeta, SyncStamp, WalletKind};
 use crate::wallet::snapshot::SyncReport;
 use crate::wallet::views;
@@ -914,6 +915,7 @@ fn apply_synced(
     if let Some(height) = synced.drop_above {
         drop_blocks_above(state, &meta.id, height)?;
     }
+    let restored_at = find_record(&state.payload, &meta.id)?.caught_up_at;
     let engine = ensure_engine(state, &meta.id)?;
     engine
         .apply_update(synced.update)
@@ -922,9 +924,10 @@ fn apply_synced(
             detail: e.to_string(),
         })?;
 
-    let balance = views::balance(engine);
+    let canon = Canon::of(engine);
+    let balance = views::balance_of(&canon);
     let tip_height = views::tip_height(engine);
-    let tx_count_after = engine.transactions().count() as u32;
+    let tx_count_after = canon.transactions().count() as u32;
     let moves = views::moves(engine, known);
     let read = match reach {
         Reach::Scripts(scripts) => Some(scripts.iter().cloned().collect()),
@@ -933,10 +936,9 @@ fn apply_synced(
     let recheck = views::recheck(engine, &vanishing, read.as_ref());
     let (new_txs, confirmed_txs) = moves.lines();
     let mut news = moves;
-    if let Some(restored_at) = find_record(&state.payload, &meta.id)?.caught_up_at {
-        let engine = ensure_engine(state, &meta.id)?;
+    if let Some(restored_at) = restored_at {
         news.new
-            .retain(|tx| !views::confirmed_by(engine, &tx.txid, restored_at));
+            .retain(|tx| !views::confirmed_by(&canon, &tx.txid, restored_at));
     }
     keep_staged(state, &meta.id)?;
     let now = now_secs();

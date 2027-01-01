@@ -14,6 +14,7 @@ use bdk_wallet::chain::ChainPosition;
 use crate::error::{CoreError, CoreResult};
 use crate::live::news::{Moves, Recheck, Seen};
 use crate::network::Network;
+use crate::wallet::canon::Canon;
 use crate::wallet::policy::Coin;
 use crate::wallet::snapshot::{
     AddressEntry, AddressList, AddressReuse, AddressRow, BalanceSnapshot, Keychain, TxDetail, TxIo,
@@ -55,7 +56,13 @@ fn summary(
 // --- descriptor wallets (BDK engine) -----------------------------------
 
 pub(crate) fn balance(wallet: &bdk_wallet::Wallet) -> BalanceSnapshot {
-    let balance = wallet.balance();
+    balance_of(&Canon::of(wallet))
+}
+
+/// [`balance`], for a caller that reads more from the same `canon`.
+pub(crate) fn balance_of(canon: &Canon<'_>) -> BalanceSnapshot {
+    let wallet = canon.wallet();
+    let balance = canon.balance();
     BalanceSnapshot {
         confirmed: balance.confirmed.to_sat(),
         trusted_pending: balance.trusted_pending.to_sat(),
@@ -63,7 +70,7 @@ pub(crate) fn balance(wallet: &bdk_wallet::Wallet) -> BalanceSnapshot {
         immature: balance.immature.to_sat(),
         total: balance.total().to_sat(),
         pending_net_sats: pending_net(
-            wallet
+            canon
                 .transactions()
                 .filter(|wtx| matches!(wtx.chain_position, ChainPosition::Unconfirmed { .. }))
                 .map(|wtx| net_of(wallet, &wtx.tx_node.tx)),
@@ -100,9 +107,10 @@ fn status_of(position: &ChainPosition<bdk_wallet::chain::ConfirmationBlockTime>)
 }
 
 /// Transaction list, pending first, then newest confirmed first.
-pub(crate) fn tx_summaries(wallet: &bdk_wallet::Wallet) -> Vec<TxSummary> {
+pub(crate) fn tx_summaries(canon: &Canon<'_>) -> Vec<TxSummary> {
+    let wallet = canon.wallet();
     let tip = tip_height(wallet);
-    let mut txs: Vec<TxSummary> = wallet
+    let mut txs: Vec<TxSummary> = canon
         .transactions()
         .map(|wtx| {
             summary(
@@ -158,7 +166,7 @@ pub(crate) fn known(wallet: &bdk_wallet::Wallet) -> Known {
         all: Default::default(),
         pending: Default::default(),
     };
-    for wtx in wallet.transactions() {
+    for wtx in Canon::of(wallet).transactions() {
         known.all.insert(wtx.tx_node.txid);
         if !wtx.chain_position.is_confirmed() {
             known
@@ -205,6 +213,7 @@ pub(crate) fn watch_scripts(
     cap: usize,
 ) -> (Vec<crate::watch::WatchedScript>, u32) {
     let index = wallet.spk_index();
+    let canon = Canon::of(wallet);
     let mut seen = std::collections::HashSet::new();
     let mut listed: Vec<(bdk_wallet::bitcoin::ScriptBuf, bool)> = Vec::new();
     // True once the list is full.
@@ -233,7 +242,7 @@ pub(crate) fn watch_scripts(
             .map(|(_, script)| script)
     };
     let cut = 'full: {
-        for coin in wallet.list_unspent() {
+        for coin in canon.unspent() {
             if push(coin.txout.script_pubkey, false) {
                 break 'full true;
             }
@@ -292,8 +301,8 @@ pub(crate) fn watch_scripts(
     };
     let scripts: Vec<bdk_wallet::bitcoin::ScriptBuf> =
         listed.iter().map(|(script, _)| script.clone()).collect();
-    let histories = electrum_histories(wallet, &scripts, orders);
-    let facts = script_facts(wallet, &scripts);
+    let histories = histories_of(&canon, &scripts, orders);
+    let facts = facts_of(&canon, &scripts);
     let listed = listed
         .into_iter()
         .zip(histories)
@@ -315,7 +324,7 @@ pub(crate) fn watch_scripts(
 /// Whether the wallet holds a coin, confirmed or not: what puts it
 /// ahead of an empty wallet when the live watch shares out its scripts.
 pub(crate) fn holds_coins(wallet: &bdk_wallet::Wallet) -> bool {
-    wallet.list_unspent().next().is_some()
+    Canon::of(wallet).unspent().next().is_some()
 }
 
 /// The order an Electrum server listed the history of each script in,
@@ -385,19 +394,29 @@ pub(crate) fn electrum_histories(
     scripts: &[bdk_wallet::bitcoin::ScriptBuf],
     orders: &HistoryOrders,
 ) -> Vec<Vec<(Txid, i32)>> {
-    let graph = wallet.tx_graph();
+    histories_of(&Canon::of(wallet), scripts, orders)
+}
+
+/// [`electrum_histories`], for a caller that reads more from the same
+/// `canon`.
+fn histories_of(
+    canon: &Canon<'_>,
+    scripts: &[bdk_wallet::bitcoin::ScriptBuf],
+    orders: &HistoryOrders,
+) -> Vec<Vec<(Txid, i32)>> {
+    let graph = canon.wallet().tx_graph();
     let position: std::collections::HashMap<&Script, usize> = scripts
         .iter()
         .enumerate()
         .map(|(index, script)| (script.as_script(), index))
         .collect();
-    let unconfirmed: std::collections::HashSet<Txid> = wallet
+    let unconfirmed: std::collections::HashSet<Txid> = canon
         .transactions()
         .filter(|wtx| !wtx.chain_position.is_confirmed())
         .map(|wtx| wtx.tx_node.txid)
         .collect();
     let mut histories: Vec<Vec<(Txid, i32)>> = vec![Vec::new(); scripts.len()];
-    for wtx in wallet.transactions() {
+    for wtx in canon.transactions() {
         let tx = &wtx.tx_node.tx;
         let height = match wtx.chain_position {
             ChainPosition::Confirmed { anchor, .. } => {
@@ -486,7 +505,7 @@ pub(crate) fn held(
         .map(|out| out.value.to_sat())
         .chain(graph.floating_txouts().map(|(_, out)| out.value.to_sat()))
         .fold(0, u64::saturating_add);
-    for wtx in wallet.transactions() {
+    for wtx in Canon::of(wallet).transactions() {
         if let ChainPosition::Confirmed {
             anchor,
             transitively: None,
@@ -510,7 +529,15 @@ pub(crate) fn script_facts(
     wallet: &bdk_wallet::Wallet,
     scripts: &[bdk_wallet::bitcoin::ScriptBuf],
 ) -> Vec<crate::chain::ScriptFacts> {
-    let graph = wallet.tx_graph();
+    facts_of(&Canon::of(wallet), scripts)
+}
+
+/// [`script_facts`], for a caller that reads more from the same `canon`.
+fn facts_of(
+    canon: &Canon<'_>,
+    scripts: &[bdk_wallet::bitcoin::ScriptBuf],
+) -> Vec<crate::chain::ScriptFacts> {
+    let graph = canon.wallet().tx_graph();
     let position: std::collections::HashMap<&Script, usize> = scripts
         .iter()
         .enumerate()
@@ -518,7 +545,7 @@ pub(crate) fn script_facts(
         .collect();
     let mut facts = vec![crate::chain::ScriptFacts::default(); scripts.len()];
     let mut spent = std::collections::HashSet::new();
-    for wtx in wallet.transactions() {
+    for wtx in canon.transactions() {
         let txid = wtx.tx_node.txid;
         let confirmed = wtx.chain_position.is_confirmed();
         // What the transaction does to each script it touches: coins
@@ -570,7 +597,7 @@ pub(crate) fn script_facts(
 /// A block that confirms them moves these and no other.
 pub(crate) fn pending_scripts(wallet: &bdk_wallet::Wallet) -> Vec<bdk_wallet::bitcoin::ScriptBuf> {
     let mut scripts = std::collections::BTreeSet::new();
-    for wtx in wallet
+    for wtx in Canon::of(wallet)
         .transactions()
         .filter(|wtx| !wtx.chain_position.is_confirmed())
     {
@@ -607,7 +634,7 @@ pub(crate) fn recheck(
     read: Option<&std::collections::HashSet<bdk_wallet::bitcoin::ScriptBuf>>,
 ) -> Recheck {
     let looked_for: std::collections::HashSet<&str> = txids.iter().map(String::as_str).collect();
-    let held: std::collections::HashSet<String> = wallet
+    let held: std::collections::HashSet<String> = Canon::of(wallet)
         .transactions()
         .map(|wtx| wtx.tx_node.txid.to_string())
         .filter(|txid| looked_for.contains(txid.as_str()))
@@ -673,7 +700,7 @@ fn mempool_page_full(watch: &AddressWatchState) -> bool {
 /// Whether the wallet holds a transaction still waiting for a block, one
 /// a server still has.
 pub(crate) fn has_pending(wallet: &bdk_wallet::Wallet) -> bool {
-    wallet
+    Canon::of(wallet)
         .transactions()
         .any(|wtx| !wtx.chain_position.is_confirmed())
 }
@@ -688,7 +715,7 @@ pub(crate) fn moves(wallet: &bdk_wallet::Wallet, known: &Known) -> Moves {
         ..Moves::default()
     };
     let mut held = std::collections::HashSet::new();
-    for wtx in wallet.transactions() {
+    for wtx in Canon::of(wallet).transactions() {
         let txid = wtx.tx_node.txid;
         held.insert(txid);
         let confirmed = wtx.chain_position.is_confirmed();
@@ -708,10 +735,10 @@ pub(crate) fn moves(wallet: &bdk_wallet::Wallet, known: &Known) -> Moves {
 }
 
 /// Whether the wallet holds `txid` in a block no higher than `height`.
-pub(crate) fn confirmed_by(wallet: &bdk_wallet::Wallet, txid: &str, height: u32) -> bool {
+pub(crate) fn confirmed_by(canon: &Canon<'_>, txid: &str, height: u32) -> bool {
     txid.parse()
         .ok()
-        .and_then(|txid| wallet.get_tx(txid))
+        .and_then(|txid| canon.get(txid))
         .is_some_and(|tx| {
             matches!(
                 status_of(&tx.chain_position),
@@ -814,8 +841,9 @@ pub(crate) fn tx_detail(
         kind: "txid",
         detail: format!("not a transaction id: {txid}"),
     })?;
-    let wtx = wallet
-        .get_tx(txid)
+    let canon = Canon::of(wallet);
+    let wtx = canon
+        .get(txid)
         .ok_or_else(|| CoreError::WalletNotFound(format!("transaction {txid} not in wallet")))?;
     let tx = wtx.tx_node.tx.clone();
     let status = status_of(&wtx.chain_position);
@@ -857,7 +885,7 @@ pub(crate) fn tx_detail(
         })
         .collect();
 
-    let reused = reused(wallet);
+    let reused = reused(&canon);
     let reused_addresses: BTreeSet<String> = touched(wallet, &tx)
         .filter(|script| {
             wallet
@@ -898,10 +926,10 @@ pub(crate) fn tx_detail(
 /// and index. Only those the wallet counts: one replaced, dropped from
 /// the mempool or left behind by a reorganisation is not among its
 /// outputs. Several outputs of one transaction count once.
-fn payments(wallet: &bdk_wallet::Wallet) -> HashMap<(KeychainKind, u32), u32> {
+fn payments(canon: &Canon<'_>) -> HashMap<(KeychainKind, u32), u32> {
     let mut seen = HashSet::new();
     let mut payments = HashMap::new();
-    for output in wallet.list_output() {
+    for output in canon.outputs() {
         let address = (output.keychain, output.derivation_index);
         if seen.insert((address, output.outpoint.txid)) {
             *payments.entry(address).or_default() += 1;
@@ -922,11 +950,11 @@ fn has_one_address(wallet: &bdk_wallet::Wallet) -> bool {
 
 /// The addresses at least two transactions paid ([`payments`]); none in
 /// a wallet that has no other to give.
-fn reused(wallet: &bdk_wallet::Wallet) -> BTreeSet<(KeychainKind, u32)> {
-    if has_one_address(wallet) {
+fn reused(canon: &Canon<'_>) -> BTreeSet<(KeychainKind, u32)> {
+    if has_one_address(canon.wallet()) {
         return BTreeSet::new();
     }
-    payments(wallet)
+    payments(canon)
         .into_iter()
         .filter(|(_, count)| *count >= REUSED_FROM)
         .map(|(address, _)| address)
@@ -935,9 +963,10 @@ fn reused(wallet: &bdk_wallet::Wallet) -> BTreeSet<(KeychainKind, u32)> {
 
 pub(crate) fn utxos(wallet: &bdk_wallet::Wallet, network: Network) -> Vec<UtxoInfo> {
     let tip = tip_height(wallet);
-    let reused = reused(wallet);
-    let mut utxos: Vec<UtxoInfo> = wallet
-        .list_unspent()
+    let canon = Canon::of(wallet);
+    let reused = reused(&canon);
+    let mut utxos: Vec<UtxoInfo> = canon
+        .unspent()
         .map(|output| {
             let status = status_of(&output.chain_position);
             UtxoInfo {
@@ -962,28 +991,25 @@ pub(crate) fn utxos(wallet: &bdk_wallet::Wallet, network: Network) -> Vec<UtxoIn
 
 /// The unspent outputs reduced to what the policy analysis counts
 /// relative locks from: where and when each one confirmed.
-pub(crate) fn coins(wallet: &bdk_wallet::Wallet) -> Vec<Coin> {
-    wallet.list_unspent().map(coin).collect()
+pub(crate) fn coins(canon: &Canon<'_>) -> Vec<Coin> {
+    canon.unspent().map(coin).collect()
 }
 
 /// The coins in a block that a transaction still out of one spends. The
 /// wallet counts them as gone; until that transaction is in a block,
 /// whoever can spend them can still replace it.
-pub(crate) fn coins_leaving(wallet: &bdk_wallet::Wallet) -> Vec<Coin> {
-    let leaving: HashSet<OutPoint> = wallet
+pub(crate) fn coins_leaving(canon: &Canon<'_>) -> Vec<Coin> {
+    let leaving: HashSet<OutPoint> = canon
         .transactions()
         .filter(|wtx| matches!(wtx.chain_position, ChainPosition::Unconfirmed { .. }))
-        .flat_map(|wtx| {
-            let tx = wtx.tx_node.tx;
-            let spent: Vec<OutPoint> = tx.input.iter().map(|input| input.previous_output).collect();
-            spent
-        })
+        .flat_map(|wtx| &wtx.tx_node.tx.input)
+        .map(|input| input.previous_output)
         .collect();
     if leaving.is_empty() {
         return Vec::new();
     }
-    wallet
-        .list_output()
+    canon
+        .outputs()
         .filter(|output| leaving.contains(&output.outpoint))
         .map(coin)
         .filter(|coin| coin.height.is_some())
@@ -1018,12 +1044,13 @@ pub(crate) const ADDRESS_LIST_CAP: usize = 200;
 pub(crate) fn address_list(wallet: &bdk_wallet::Wallet) -> AddressList {
     let mut balances: std::collections::HashMap<(KeychainKind, u32), u64> =
         std::collections::HashMap::new();
-    for output in wallet.list_unspent() {
+    let canon = Canon::of(wallet);
+    for output in canon.unspent() {
         *balances
             .entry((output.keychain, output.derivation_index))
             .or_default() += output.txout.value.to_sat();
     }
-    let reused = reused(wallet);
+    let reused = reused(&canon);
     let row = |keychain: KeychainKind, index: u32| AddressRow {
         index,
         address: wallet.peek_address(keychain, index).address.to_string(),
@@ -1061,7 +1088,7 @@ pub(crate) fn address_list(wallet: &bdk_wallet::Wallet) -> AddressList {
     }
     let reuse = if has_one_address(wallet) {
         AddressReuse::OneAddress {
-            payments: payments(wallet)
+            payments: payments(&canon)
                 .get(&(KeychainKind::External, 0))
                 .copied()
                 .unwrap_or(0),
