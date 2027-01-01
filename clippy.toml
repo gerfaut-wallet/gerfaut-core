@@ -1,0 +1,13 @@
+# These walk the wallet's chain down from its tip for each transaction:
+# they cost the square of the history. `wallet::canon::Canon` gives the
+# same answers from one pass.
+disallowed-methods = [
+    { path = "bdk_wallet::Wallet::balance", reason = "use `Canon::balance`" },
+    { path = "bdk_wallet::Wallet::transactions", reason = "use `Canon::transactions`" },
+    { path = "bdk_wallet::Wallet::transactions_sort_by", reason = "use `Canon::transactions`" },
+    { path = "bdk_wallet::Wallet::tx_details", reason = "use `Canon::get`" },
+    { path = "bdk_wallet::Wallet::get_tx", reason = "use `Canon::get`" },
+    { path = "bdk_wallet::Wallet::get_utxo", reason = "use `Canon::unspent`" },
+    { path = "bdk_wallet::Wallet::list_output", reason = "use `Canon::outputs`" },
+    { path = "bdk_wallet::Wallet::list_unspent", reason = "use `Canon::unspent`" },
+]

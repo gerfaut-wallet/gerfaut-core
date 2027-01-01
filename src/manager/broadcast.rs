@@ -2,12 +2,10 @@
 //! leaves the device, sending it, the last ones sent, and where each
 //! stands.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use bdk_wallet::bitcoin::{Address, Amount, OutPoint, Transaction, TxOut, Txid};
-use bdk_wallet::chain::CanonicalizationParams;
 
 use crate::broadcast::{
     self, BroadcastReport, BroadcastStatus, InputFacts, OutputFacts, RecentBroadcast, Satisfaction,
@@ -18,6 +16,7 @@ use crate::chain::{self, Failure, Purpose};
 use crate::error::{CoreError, CoreResult};
 use crate::network::Network;
 use crate::now_secs;
+use crate::wallet::canon::Canon;
 use crate::wallet::meta::WalletKind;
 use crate::wallet::views;
 
@@ -625,43 +624,22 @@ fn wallet_coins(
         .iter()
         .map(|outpoint| graph.outspends(*outpoint).iter().copied().collect())
         .collect();
-    let wanted: HashSet<Txid> = outpoints
-        .iter()
-        .map(|outpoint| outpoint.txid)
-        .chain(spends.iter().flatten().copied())
-        .collect();
-    let chain = engine.local_chain();
-    // Each wanted transaction the wallet holds as canonical, with whether
-    // it is in a block.
-    let canonical: HashMap<Txid, (Arc<Transaction>, bool)> = graph
-        .list_canonical_txs(
-            chain,
-            chain.tip().block_id(),
-            CanonicalizationParams::default(),
-        )
-        .filter(|ctx| wanted.contains(&ctx.tx_node.txid))
-        .map(|ctx| {
-            (
-                ctx.tx_node.txid,
-                (ctx.tx_node.tx.clone(), ctx.chain_position.is_confirmed()),
-            )
-        })
-        .collect();
+    let canon = Canon::of(engine);
     outpoints
         .iter()
         .zip(&spends)
         .map(|(outpoint, spenders)| {
-            let (funding, _) = canonical.get(&outpoint.txid)?;
-            let txout = funding.output.get(outpoint.vout as usize)?;
+            let funding = canon.get(outpoint.txid)?;
+            let txout = funding.tx_node.tx.output.get(outpoint.vout as usize)?;
             if !engine.is_mine(txout.script_pubkey.clone()) {
                 return None;
             }
             // At most one spend is canonical. The wallet holds it, so it
             // is seen spending the coin.
             let spender = spenders.iter().find_map(|txid| {
-                canonical.get(txid).map(|&(_, confirmed)| SpentBy {
+                canon.get(*txid).map(|spend| SpentBy {
                     txid: *txid,
-                    place: if confirmed {
+                    place: if spend.chain_position.is_confirmed() {
                         SpentIn::Block
                     } else {
                         SpentIn::Mempool

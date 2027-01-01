@@ -13,6 +13,7 @@ use crate::input::{ParsedInput, ParsedPayload};
 use crate::network::Network;
 use crate::now_secs;
 use crate::store::{WalletRecord, WholeRead};
+use crate::wallet::canon::Canon;
 use crate::wallet::meta::{WalletIcon, WalletKind, WalletMeta};
 use crate::wallet::policy::{self, Moment, PolicySnapshot};
 use crate::wallet::snapshot::{
@@ -226,9 +227,10 @@ impl WalletManager {
         match &record.meta.kind {
             WalletKind::Descriptors { .. } => {
                 let engine = ensure_engine(&mut state, id)?;
+                let canon = Canon::of(engine);
                 Ok(WalletSnapshot {
-                    balance: views::balance(engine),
-                    txs: views::tx_summaries(engine),
+                    balance: views::balance_of(&canon),
+                    txs: views::tx_summaries(&canon),
                     tip_height: views::tip_height(engine),
                     truncated: false,
                     meta: record.meta.presented(gap_limit),
@@ -382,7 +384,7 @@ impl WalletManager {
                 policy::analyze(policy::PolicyInput {
                     external_descriptor: external,
                     script: *script,
-                    coins: views::coins(engine),
+                    coins: views::coins(&Canon::of(engine)),
                     tip_height: synced.then(|| views::tip_height(engine)),
                     moment,
                     near,

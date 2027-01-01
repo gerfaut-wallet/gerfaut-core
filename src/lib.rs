@@ -8,6 +8,14 @@
 //! seeds, or sign transactions, and there never will be. Inputs containing
 //! private key material are rejected at the parsing boundary.
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "the tests read the engine itself, on histories of a few transactions"
+    )
+)]
+
 pub mod backup;
 #[cfg(test)]
 mod bridge_contract;

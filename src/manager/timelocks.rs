@@ -13,6 +13,7 @@ use crate::timelock::{
     self, Due, Held, Reading, Rules, TimelockAlert, TimelockAlerts, TimelockAlertsChange,
     WalletTimelockAlerts,
 };
+use crate::wallet::canon::Canon;
 use crate::wallet::meta::WalletKind;
 use crate::wallet::policy::{self, Nearness, PolicyInput};
 use crate::wallet::views;
@@ -352,8 +353,9 @@ fn near(state: &mut ManagerState, id: &str, now: u64) -> Option<(Reading, Rules)
         return None;
     };
     let read = |engine: &bdk_wallet::Wallet| {
-        let mut coins = views::coins(engine);
-        let leaving = views::coins_leaving(engine);
+        let canon = Canon::of(engine);
+        let mut coins = views::coins(&canon);
+        let leaving = views::coins_leaving(&canon);
         let held = Held {
             unspent: coins
                 .iter()

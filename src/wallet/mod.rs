@@ -1,6 +1,7 @@
 //! Wallet model: metadata, serializable snapshots, and the lightweight
 //! state of single-address wallets.
 
+pub(crate) mod canon;
 pub mod meta;
 pub mod policy;
 pub mod snapshot;

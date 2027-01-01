@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Reading a descriptor wallet takes a time that grows with its history, no longer with its square. The balance, the lists of transactions, coins and addresses, a transaction's details, the policy page and the total of the wallets give the same answers, sooner the longer the history is. A sync reads what the wallet holds the same way.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

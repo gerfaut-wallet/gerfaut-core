@@ -10,6 +10,7 @@ use bdk_wallet::chain::ChainPosition;
 
 use crate::store::WholeRead;
 use crate::wallet::AddressWatchState;
+use crate::wallet::canon::Canon;
 use crate::wallet::snapshot::{PendingTotal, TxIo};
 
 /// The wallets to read together, each as of the last sync that read it
@@ -211,12 +212,13 @@ impl<'a> Known<'a> {
     }
 
     fn read_engine(&mut self, index: usize, wallet: &bdk_wallet::Wallet) {
-        for output in wallet.list_unspent() {
+        let canon = Canon::of(wallet);
+        for output in canon.unspent() {
             self.own(output.outpoint, output.txout.value.to_sat(), index)
                 .held_by
                 .push(index);
         }
-        for wtx in wallet.transactions() {
+        for wtx in canon.transactions() {
             let (txid, tx) = (wtx.tx_node.txid, &wtx.tx_node.tx);
             let (height, seen) = match &wtx.chain_position {
                 ChainPosition::Confirmed { anchor, .. } => (Some(anchor.block_id.height), None),
