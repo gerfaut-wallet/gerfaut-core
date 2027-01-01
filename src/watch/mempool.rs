@@ -405,6 +405,7 @@ mod tests {
             pinned: false,
             holds_coins: false,
             unlisted: 0,
+            waiting: Default::default(),
         };
         let watched = super::super::Watched::new(vec![wallet], WatchLimits::OWN_NODE);
         let wanted = head(&watched, FIRST_ASK);
