@@ -22,6 +22,15 @@ struct Cut {
 
 impl Cut {
     async fn start(server: &FakeElectrum, dir: &std::path::Path, own_node: bool) -> Cut {
+        Cut::start_paced(server, dir, own_node, timings()).await
+    }
+
+    async fn start_paced(
+        server: &FakeElectrum,
+        dir: &std::path::Path,
+        own_node: bool,
+        pace: crate::watch::Timings,
+    ) -> Cut {
         let (manager, wallet) = never_synced(dir, server).await;
         let BackendConfig::CustomElectrum { url, .. } = server.backend() else {
             panic!("an Electrum server");
@@ -49,7 +58,7 @@ impl Cut {
             })
             .collect();
         manager.sync_wallet(&wallet).await.unwrap();
-        let mut events = manager.live_start_with(Some(timings())).await.unwrap();
+        let mut events = manager.live_start_with(Some(pace)).await.unwrap();
         if own_node {
             quiet_start(&mut events).await;
         } else {
@@ -347,6 +356,43 @@ async fn a_session_lost_after_a_block_reads_what_waited_only() {
     assert_eq!(cut.announced(2).await, both);
     let read = histories_since(&server, mark.0);
     assert!(read <= 4, "{read} scripts read");
+    cut.manager.live_stop().await;
+}
+
+/// The connection is lost right after the header of a block, and the watch
+/// is not to come back for an hour: the confirmation is announced all the
+/// same, for one script read, and said once.
+#[tokio::test]
+async fn a_confirmation_does_not_wait_for_the_next_session() {
+    let server = FakeElectrum::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let pace = crate::watch::Timings {
+        backoff_first: Duration::from_secs(3600),
+        backoff_cap: Duration::from_secs(3600),
+        ..timings()
+    };
+    let mut cut = Cut::start_paced(&server, dir.path(), false, pace).await;
+    let paid = cut.paid_heard(&server, 0, 60_000).await;
+
+    let mark = server_mark(&server);
+    server.set_history(&cut.coins[0].0, &cut.history(0, &[(paid, 101)]));
+    let header = {
+        let mut state = server.state.lock().unwrap();
+        state.height = 101;
+        state.header(101)
+    };
+    server.push(
+        serde_json::json!({
+            "jsonrpc": "2.0", "method": "blockchain.headers.subscribe",
+            "params": [{ "height": 101, "hex": header }],
+        })
+        .to_string(),
+    );
+    server.hang_up();
+    assert_eq!(cut.announced(1).await, [confirmed(paid)]);
+    assert_eq!(histories_since(&server, mark.0), 1);
+    let (_, connections) = asked_since(&server, mark);
+    assert_eq!(connections, 1, "the sync's own");
     cut.manager.live_stop().await;
 }
 

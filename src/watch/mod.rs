@@ -962,6 +962,7 @@ impl LiveWatch {
             status: status_tx,
             debounce: Debouncer::default(),
             tip: None,
+            block_at: None,
             tip_moved: false,
             caught_up: false,
             interrupted: false,
@@ -1648,6 +1649,9 @@ pub(crate) struct Hub {
     first_pass: watch::Sender<FirstPass>,
     debounce: Debouncer,
     tip: Option<u32>,
+    /// When an Electrum session last told of a block, until one is
+    /// lost: see [`Hub::lost_at_block`].
+    block_at: Option<Instant>,
     /// See [`LiveWatch::set_proven_tip`].
     proven_tip: watch::Receiver<Option<ProvenTip>>,
     /// The watch moved to another server since the last tip it read:
@@ -1880,6 +1884,7 @@ impl Hub {
         self.tip = Some(height);
         let _ = self.events.try_send(WatchEvent::NewBlock { height });
         if !sync_pending {
+            self.block_at = Some(Instant::now());
             for (id, waiting) in self.unheard_waiting() {
                 self.mark_waiting(&id, &waiting.scripts);
             }
@@ -1974,6 +1979,29 @@ impl Hub {
         for script in scripts {
             self.debounce
                 .mark(id, ChangeReason::NewBlock, false, Some(script), now);
+        }
+    }
+
+    /// An Electrum session was lost. Right after a block, what that block
+    /// moved may not have been told, and the next session only tells it
+    /// once the backoff has passed: a wallet the watch hears in part
+    /// reads now all it waits on, over the connection of a sync. Once
+    /// for a block, however many sessions are lost after it. A wallet
+    /// heard whole waits for the next session.
+    fn lost_at_block(&mut self) {
+        let lately = |at: Instant| at.elapsed() < self.timings.pong;
+        if !self.block_at.take().is_some_and(lately) {
+            return;
+        }
+        for id in self.watched.capped(self.heard_refusals()) {
+            let Some(owner) = self.watched.wallets.iter().position(|(own, _)| *own == id) else {
+                continue;
+            };
+            let scripts = self.watched.waiting[owner].scripts.clone();
+            // None named: nothing waits, or the block had it read whole.
+            if !scripts.is_empty() {
+                self.mark_waiting(&id, &scripts);
+            }
         }
     }
 
@@ -2159,6 +2187,7 @@ impl Hub {
 
     fn forget_baselines(&mut self) {
         self.tip = None;
+        self.block_at = None;
         self.tip_moved = false;
         self.caught_up = false;
         self.interrupted = false;
@@ -2532,6 +2561,9 @@ async fn run_once(hub: &mut Hub, endpoints: &[Endpoint], no_push: &mut Option<In
                 let exit = electrum::run(hub, endpoint, &target).await;
                 // Whatever the session heard holds no longer.
                 hub.announced.close();
+                if matches!(exit, Exit::Lost(_)) {
+                    hub.lost_at_block();
+                }
                 match exit {
                     // The next candidate may do.
                     Exit::Unreachable(detail) => {

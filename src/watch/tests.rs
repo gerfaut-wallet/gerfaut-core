@@ -1233,6 +1233,55 @@ async fn a_list_from_before_the_latest_block_catches_up_on_it() {
     no_event(&mut events, Duration::from_millis(300)).await;
 }
 
+/// A session lost right after a block names what a wallet heard in part
+/// waits on, once for that block. A wallet heard whole is left to the next
+/// session, and so is a session lost long after the block.
+#[tokio::test]
+async fn a_session_lost_at_a_block_names_what_waits_once() {
+    let server = FakeElectrum::start().await;
+    let list = |unlisted: u32| {
+        let wallet = WatchedWallet {
+            unlisted,
+            ..wallet("a", &[1, 2], &[], true)
+        };
+        vec![waits_on(wallet, &[1, 2], 100)]
+    };
+    let pace = Timings {
+        pong: Duration::from_secs(1),
+        ..timings()
+    };
+    let (watch, mut events) = LiveWatch::start_with(config(server.backend()), list(5), Some(pace));
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::Started, false)
+    );
+    let told = async |height: u32, events: &mut WatchEvents| {
+        until(&watch, "connected", |s| s.state == WatchState::Connected).await;
+        block(&server, height);
+        assert_eq!(next_event(events).await, WatchEvent::NewBlock { height });
+        no_event(events, Duration::from_millis(300)).await;
+    };
+    told(101, &mut events).await;
+    server.hang_up();
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("a", ChangeReason::NewBlock, false, &[1, 2])
+    );
+    until(&watch, "back", |s| s.state == WatchState::Connected).await;
+    server.hang_up();
+    no_event(&mut events, Duration::from_millis(300)).await;
+
+    told(102, &mut events).await;
+    no_event(&mut events, pace.pong).await;
+    server.hang_up();
+    no_event(&mut events, Duration::from_millis(300)).await;
+
+    watch.set_wallets(list(0));
+    told(103, &mut events).await;
+    server.hang_up();
+    no_event(&mut events, Duration::from_millis(300)).await;
+}
+
 /// The server told of a change on a script heard, and the sync that
 /// followed did not bring it: a server behind the same name that lags,
 /// or an older list. It is not told again, so the next block reads that
