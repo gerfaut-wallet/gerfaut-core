@@ -99,6 +99,7 @@ fn wallet(id: &str, scripts: &[u8], lookahead: &[u8], has_pending: bool) -> Watc
         pinned: false,
         holds_coins: false,
         unlisted: 0,
+        waiting: Default::default(),
     }
 }
 
@@ -1089,6 +1090,272 @@ async fn a_block_syncs_a_waiting_wallet_the_watch_does_not_hear_whole() {
         changed("a", ChangeReason::NewBlock, false)
     );
     no_event(&mut events, Duration::from_millis(300)).await;
+}
+
+/// `wallet`, whose transactions waiting for a block are on `waiting`,
+/// last read at `tip`.
+fn waits_on(wallet: WatchedWallet, waiting: &[u8], tip: u32) -> WatchedWallet {
+    WatchedWallet {
+        has_pending: true,
+        waiting: Waiting {
+            scripts: waiting.iter().map(|n| script(*n)).collect(),
+            tip: Some(tip),
+        },
+        ..wallet
+    }
+}
+
+/// When the scripts a wallet waits on are known, a block names those the
+/// server does not hear, refused here past its limit, and leaves the
+/// rest to what it pushes.
+#[tokio::test]
+async fn a_block_names_the_scripts_waiting_the_server_refused() {
+    let server = FakeElectrum::start().await;
+    server.state.lock().unwrap().subscription_limit =
+        Some((2, "subscription limit reached (2 max per client)"));
+    let list = |waiting: &[u8]| {
+        vec![waits_on(
+            wallet("a", &[1, 2, 3, 4], &[], true),
+            waiting,
+            100,
+        )]
+    };
+    let (watch, mut events) =
+        LiveWatch::start_with(config(server.backend()), list(&[1, 2, 4]), Some(timings()));
+    let refused: BTreeSet<String> = [3, 4].into_iter().map(script).collect();
+    assert_eq!(left_to_the_syncs(&mut events, 2).await, refused);
+    block(&server, 101);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 101 }
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("a", ChangeReason::NewBlock, false, &[4])
+    );
+
+    // All it waits on is heard: a block asks for nothing.
+    watch.set_wallets(list(&[1, 2]));
+    no_event(&mut events, Duration::from_millis(300)).await;
+    block(&server, 102);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 102 }
+    );
+    no_event(&mut events, Duration::from_millis(300)).await;
+
+    // The list turns round: 3 and 4 now come first, where the limit
+    // would have them heard, but this connection was refused both.
+    watch.set_wallets(vec![waits_on(
+        wallet("a", &[4, 3, 1, 2], &[], true),
+        &[1, 4],
+        102,
+    )]);
+    no_event(&mut events, Duration::from_millis(300)).await;
+    block(&server, 103);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 103 }
+    );
+    let WatchEvent::WalletChanged { scripts, .. } = next_event(&mut events).await else {
+        panic!("the wallet waits on a script refused");
+    };
+    assert!(scripts.contains(&script(4)), "{scripts:?}");
+}
+
+/// A script heard for one wallet and past what the watch takes of
+/// another, which waits on it: the server tells the first only, so a
+/// block names it for the second.
+#[tokio::test]
+async fn a_script_heard_for_another_wallet_is_named() {
+    let server = FakeElectrum::start().await;
+    let long = numbered("long", 1_000, MAX_SCRIPTS_PER_WALLET as u32);
+    let long = WatchedWallet {
+        unlisted: 1,
+        ..waits_on(long, &[7], 100)
+    };
+    let (_watch, mut events) = LiveWatch::start_with(
+        config(server.backend()),
+        vec![wallet("other", &[7], &[], false), long],
+        Some(timings()),
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("long", ChangeReason::Started, false)
+    );
+    block(&server, 101);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 101 }
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("long", ChangeReason::NewBlock, false, &[7])
+    );
+}
+
+/// A block comes while a sync that read the chain before it is still
+/// out. The list that sync leaves waits on a script nobody hears: it is
+/// named then, once, without waiting for the next block. A list read at
+/// that block already names nothing.
+#[tokio::test]
+async fn a_list_from_before_the_latest_block_catches_up_on_it() {
+    let server = FakeElectrum::start().await;
+    let list = |waiting: &[u8], tip: u32| {
+        let wallet = WatchedWallet {
+            unlisted: 5,
+            ..wallet("a", &[1, 2], &[], true)
+        };
+        vec![waits_on(wallet, waiting, tip)]
+    };
+    let (watch, mut events) =
+        LiveWatch::start_with(config(server.backend()), list(&[1], 100), Some(timings()));
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::Started, false)
+    );
+    block(&server, 101);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 101 }
+    );
+    no_event(&mut events, Duration::from_millis(300)).await;
+
+    watch.set_wallets(list(&[1, 8], 100));
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("a", ChangeReason::NewBlock, false, &[8])
+    );
+    // The same script again, or another found at that block.
+    watch.set_wallets(list(&[2, 8], 100));
+    no_event(&mut events, Duration::from_millis(300)).await;
+    watch.set_wallets(list(&[2, 8, 9], 101));
+    no_event(&mut events, Duration::from_millis(300)).await;
+}
+
+/// A session lost right after a block names what a wallet heard in part
+/// waits on, once for that block. A wallet heard whole is left to the next
+/// session, and so is a session lost long after the block.
+#[tokio::test]
+async fn a_session_lost_at_a_block_names_what_waits_once() {
+    let server = FakeElectrum::start().await;
+    let list = |unlisted: u32| {
+        let wallet = WatchedWallet {
+            unlisted,
+            ..wallet("a", &[1, 2], &[], true)
+        };
+        vec![waits_on(wallet, &[1, 2], 100)]
+    };
+    let pace = Timings {
+        pong: Duration::from_secs(1),
+        ..timings()
+    };
+    let (watch, mut events) = LiveWatch::start_with(config(server.backend()), list(5), Some(pace));
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::Started, false)
+    );
+    let told = async |height: u32, events: &mut WatchEvents| {
+        until(&watch, "connected", |s| s.state == WatchState::Connected).await;
+        block(&server, height);
+        assert_eq!(next_event(events).await, WatchEvent::NewBlock { height });
+        no_event(events, Duration::from_millis(300)).await;
+    };
+    told(101, &mut events).await;
+    server.hang_up();
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("a", ChangeReason::NewBlock, false, &[1, 2])
+    );
+    until(&watch, "back", |s| s.state == WatchState::Connected).await;
+    server.hang_up();
+    no_event(&mut events, Duration::from_millis(300)).await;
+
+    told(102, &mut events).await;
+    no_event(&mut events, pace.pong).await;
+    server.hang_up();
+    no_event(&mut events, Duration::from_millis(300)).await;
+
+    watch.set_wallets(list(0));
+    told(103, &mut events).await;
+    server.hang_up();
+    no_event(&mut events, Duration::from_millis(300)).await;
+}
+
+/// The server told of a change on a script heard, and the sync that
+/// followed did not bring it: a server behind the same name that lags,
+/// or an older list. It is not told again, so the next block reads that
+/// script, until the wallet holds what was told.
+#[tokio::test]
+async fn a_block_reads_a_script_whose_change_did_not_reach_the_wallet() {
+    let server = FakeElectrum::start().await;
+    let list = |status: Option<String>, tip: u32| {
+        let mut wallet = WatchedWallet {
+            unlisted: 5,
+            ..wallet("a", &[1, 2], &[], true)
+        };
+        wallet.scripts[0].status = status;
+        vec![waits_on(wallet, &[1, 2], tip)]
+    };
+    let (watch, mut events) =
+        LiveWatch::start_with(config(server.backend()), list(None, 100), Some(timings()));
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::Started, false)
+    );
+    server.set_status(&script(1), "told");
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("a", ChangeReason::Activity, false, &[1])
+    );
+    // The sync is over, and the wallet holds nothing new.
+    watch.set_wallets(list(None, 101));
+    no_event(&mut events, Duration::from_millis(300)).await;
+    block(&server, 102);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 102 }
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("a", ChangeReason::NewBlock, false, &[1])
+    );
+
+    watch.set_wallets(list(Some("told".to_owned()), 102));
+    no_event(&mut events, Duration::from_millis(300)).await;
+    block(&server, 103);
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 103 }
+    );
+    no_event(&mut events, Duration::from_millis(300)).await;
+}
+
+/// A backend that is polled says nothing of a confirmation: a block asks
+/// for all a wallet waits on, known or not, listed or not, as the wallet
+/// holds it when the sync runs.
+#[tokio::test]
+async fn a_block_on_a_polled_backend_asks_for_all_that_waits() {
+    let server = FakeMempool::start(false, 0).await;
+    let (watch, mut events) = LiveWatch::start_with(
+        config(server.backend()),
+        vec![waits_on(wallet("a", &[1, 2], &[], true), &[1, 2], 500)],
+        Some(timings()),
+    );
+    until(&watch, "polling", |s| s.state == WatchState::Polling).await;
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::Started, false)
+    );
+    server.state.lock().unwrap().tip += 1;
+    assert!(matches!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { .. }
+    ));
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::NewBlock, false)
+    );
 }
 
 /// A server that says it takes no more subscriptions is at its limit,
@@ -2354,6 +2621,7 @@ pub(super) fn numbered(id: &str, first: u32, count: u32) -> WatchedWallet {
         pinned: false,
         holds_coins: false,
         unlisted: 0,
+        waiting: Default::default(),
     }
 }
 
@@ -3253,6 +3521,7 @@ async fn the_manager_announces_a_payment_twice_and_no_more() {
             pinned: false,
             holds_coins: false,
             unlisted: 0,
+            waiting: Default::default(),
         }]
     );
     manager.sync_wallet(&wallet).await.unwrap();
@@ -3575,6 +3844,7 @@ async fn live_the_three_transports_see_signet_move() {
         pinned: false,
         holds_coins: false,
         unlisted: 0,
+        waiting: Default::default(),
     }];
     // The Electrum server may sign its own certificate: accepted here
     // the way the settings screen does it, by its fingerprint.
@@ -3774,6 +4044,31 @@ async fn a_proof_the_server_never_sends_is_given_up_on() {
     );
     assert!(server.was_asked("blockchain.transaction.get_merkle"));
     assert!(asked.elapsed() >= SILENCE / 2, "{:?}", asked.elapsed());
+}
+
+/// A script leaves the list, newer coins taking its place, while the
+/// confirmation told of it is being proven: the wallet, which still
+/// waits on it, reads it at once rather than at the next block.
+#[tokio::test]
+async fn a_proof_dropped_with_its_script_is_read_instead() {
+    let server = FakeElectrum::start().await;
+    server.state.lock().unwrap().unanswered = Some("blockchain.transaction.get_merkle");
+    let txid = Txid::from_byte_array([5; 32]);
+    let (watch, mut events) = foretold(&server, txid, timings()).await;
+    within("the proof asked for", WAIT, || {
+        server.was_asked("blockchain.transaction.get_merkle")
+    })
+    .await;
+    let list = WatchedWallet {
+        unlisted: 1,
+        ..waits_on(wallet("a", &[2], &[], true), &[1], 101)
+    };
+    watch.set_wallets(vec![list]);
+    assert_eq!(
+        next_event(&mut events).await,
+        moved("a", ChangeReason::NewBlock, false, &[1])
+    );
+    no_event(&mut events, Duration::from_millis(300)).await;
 }
 
 /// A confirmation proven alone in its burst goes out as such. With a

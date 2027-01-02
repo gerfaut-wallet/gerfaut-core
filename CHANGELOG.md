@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Over Electrum, a block no longer makes the live watch read a wallet it follows in part all over again. It reads the scripts of the transactions still waiting that the server does not push, and nothing when it pushes them all: a confirmation the watch heard costs the proof of that one transaction. When the connection is lost right after the block, it reads everything still waiting, without waiting to be connected again. A payment to an address the watch does not follow used to show up by accident at the next confirmation of another one. It now shows up at the next sync, the daily complete one at the latest.
+- The live watch keeps 20 of its 200 places in a wallet for receive addresses, after its first 50 coins: the one the receive page shows, and the newest ones. In a wallet of 200 coins or more it followed none, and a payment to a new address waited for a sync. The limit itself has not changed: in such a wallet, 20 coins fewer are followed.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

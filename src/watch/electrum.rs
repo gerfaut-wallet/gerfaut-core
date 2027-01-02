@@ -518,8 +518,9 @@ impl Session {
         for scripthash in gone {
             self.subscribed.remove(&scripthash);
             self.opening.remove(&scripthash);
-            if self.provings.remove(&scripthash).is_some() {
+            if let Some(proving) = self.provings.remove(&scripthash) {
                 self.drop_unawaited_proofs();
+                hub.mark_left(&proving.hex);
             }
             self.queue.retain(|queued| *queued != scripthash);
             hub.statuses.remove(&scripthash);

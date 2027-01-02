@@ -169,6 +169,15 @@ pub(crate) fn known(wallet: &bdk_wallet::Wallet) -> Known {
     known
 }
 
+/// Coins listed before the receive addresses that have a place in any
+/// list, [`RECEIVE_PLACES`] of them.
+const COINS_FIRST: usize = 50;
+/// Places of a list kept for receive addresses, whatever coins the wallet
+/// holds: the one the receive page shows, and the newest ones handed out
+/// or about to be. A wallet of as many coins as a watch takes would
+/// otherwise have no address to be paid at heard.
+const RECEIVE_PLACES: usize = 20;
+
 /// The scripts worth watching live for a descriptor wallet, the ones
 /// most likely to move first, since a transport may only cover the
 /// head of the list: the scripts holding coins, where a spend shows and
@@ -176,10 +185,13 @@ pub(crate) fn known(wallet: &bdk_wallet::Wallet) -> Known {
 /// revealed and has not seen used, up to the gap limit, the ones a
 /// payer was last handed, and the gap limit past the last revealed one;
 /// the change addresses the same way; and then the rest, newest first,
-/// older unused addresses and used, empty ones. A merchant's wallet
+/// older unused addresses and used, empty ones. Past the first
+/// [`COINS_FIRST`] coins, [`RECEIVE_PLACES`] receive addresses come
+/// before the other coins: the first of those, and the one the receive
+/// page shows, the oldest revealed and not seen used. A merchant's wallet
 /// reveals an address per invoice, and many are never paid: the oldest
-/// of them never come before its coins. A script past the revealed
-/// range is marked as such. Each comes with the Electrum
+/// of them, that one aside, never come before its coins. A script past
+/// the revealed range is marked as such. Each comes with the Electrum
 /// status of the history the wallet holds for it, in the order
 /// [`electrum_histories`] gives, that history itself while a transaction
 /// of it waits for a block, and the counters an Esplora server would
@@ -232,9 +244,34 @@ pub(crate) fn watch_scripts(
             .take(gap_limit as usize)
             .map(|(_, script)| script)
     };
+    let mut kept: Vec<(bdk_wallet::bitcoin::ScriptBuf, bool)> =
+        newest_unused(KeychainKind::External)
+            .map(|script| (script, false))
+            .chain(ahead(KeychainKind::External).map(|script| (script, true)))
+            .take(RECEIVE_PLACES - 1)
+            .collect();
+    // The one `receive_addresses` shows; with none revealed and unused,
+    // the next one, first of those ahead.
+    kept.extend(
+        index
+            .unused_keychain_spks(KeychainKind::External)
+            .next()
+            .map(|(_, script)| (script, false)),
+    );
     let cut = 'full: {
-        for coin in wallet.list_unspent() {
-            if push(coin.txout.script_pubkey, false) {
+        let mut coins = wallet.list_unspent().map(|coin| coin.txout.script_pubkey);
+        for script in coins.by_ref().take(COINS_FIRST) {
+            if push(script, false) {
+                break 'full true;
+            }
+        }
+        for (script, lookahead) in kept {
+            if push(script, lookahead) {
+                break 'full true;
+            }
+        }
+        for script in coins {
+            if push(script, false) {
                 break 'full true;
             }
         }
@@ -1947,7 +1984,8 @@ mod tests {
         assert_eq!(unlisted, 1_001 + 20 + 20 - 200);
         let (whole, unlisted) = watch_scripts(&wallet, 20, &HistoryOrders::new(), 5_000);
         assert_eq!((whole.len(), unlisted), (1_041, 0));
-        // The newest first, the oldest left out.
+        // The newest first, the oldest left out, but the very first: the
+        // one the receive page shows.
         let derived = |index| {
             wallet
                 .peek_address(KeychainKind::External, index)
@@ -1955,10 +1993,57 @@ mod tests {
                 .to_hex_string()
         };
         assert_eq!(scripts[0].script, derived(1_000));
-        assert!(!scripts.iter().any(|script| script.script == derived(0)));
+        assert!(scripts.iter().any(|script| script.script == derived(0)));
+        assert!(!scripts.iter().any(|script| script.script == derived(1)));
         // A gap limit past the last revealed address of each keychain.
         let ahead = scripts.iter().filter(|script| script.lookahead).count();
         assert_eq!(ahead, 40);
+    }
+
+    /// A wallet of more coins than a watch takes of one wallet keeps
+    /// places for the receive addresses, past its first coins: the one
+    /// the receive page shows, however old, and the newest ones handed
+    /// out. The rest goes to the coins.
+    #[test]
+    fn a_wallet_of_many_coins_keeps_places_to_be_paid_at() {
+        let cap = crate::watch::MAX_SCRIPTS_PER_WALLET;
+        let mut wallet = new_wallet();
+        let _ = wallet
+            .reveal_addresses_to(KeychainKind::External, 299)
+            .count();
+        let derived = |index: u32| {
+            wallet
+                .peek_address(KeychainKind::External, index)
+                .script_pubkey()
+                .to_hex_string()
+        };
+        // Every address paid but the third, and the last twenty-five.
+        let paid: Vec<String> = (0..275).filter(|at| *at != 2).map(derived).collect();
+        let (offered, newest, next) = (derived(2), derived(299), derived(298));
+        let outputs: Vec<(&str, u64)> = paid.iter().map(|s| (s.as_str(), 1_000)).collect();
+        let funding = crate::testkit::transaction(&[crate::testkit::nowhere(1, 0)], &outputs);
+        wallet.apply_unconfirmed_txs([(funding, 1_700_000_000)]);
+        let on_offer = receive_addresses(&mut wallet, 0)[0].index;
+        assert_eq!(on_offer, 2);
+
+        let (scripts, unlisted) = watch_scripts(&wallet, 20, &HistoryOrders::new(), cap);
+        let listed: Vec<&str> = scripts.iter().map(|s| s.script.as_str()).collect();
+        assert_eq!(listed.len(), cap);
+        assert!(unlisted > 0);
+        for script in [&offered, &newest, &next] {
+            let rank = listed.iter().position(|listed| listed == script);
+            let rank = rank.expect("an address to be paid at is listed");
+            assert!((COINS_FIRST..COINS_FIRST + RECEIVE_PLACES).contains(&rank));
+        }
+        let coins = listed
+            .iter()
+            .filter(|script| paid.iter().any(|paid| paid == *script));
+        assert_eq!(coins.count(), cap - RECEIVE_PLACES);
+        assert!(
+            listed[..COINS_FIRST]
+                .iter()
+                .all(|script| paid.iter().any(|paid| paid == script))
+        );
     }
 
     /// The scripts read from the index are the ones a derivation gives,

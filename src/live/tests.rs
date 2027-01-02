@@ -11,6 +11,8 @@ use crate::testkit::{
     watching,
 };
 
+mod cut;
+
 fn key() -> VaultKey {
     VaultKey::Raw([7; 32])
 }

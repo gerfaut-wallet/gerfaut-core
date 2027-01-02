@@ -280,6 +280,20 @@ pub struct WatchedWallet {
     /// ([`WalletCoverage`]).
     #[serde(default)]
     pub unlisted: u32,
+    /// What the wallet waits on, for a block to read the part of it the
+    /// watch does not hear.
+    #[serde(skip)]
+    pub(crate) waiting: Waiting,
+}
+
+/// What a wallet waits for a block on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Waiting {
+    /// The scripts of its transactions still waiting, in hex, listed or
+    /// not. Empty when none waits, or when they are unknown.
+    pub scripts: Vec<String>,
+    /// The tip of the last sync that read the wallet.
+    pub tip: Option<u32>,
 }
 
 /// Why a wallet is reported. Reasons heard together are kept as the
@@ -308,9 +322,10 @@ pub enum ChangeReason {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WatchEvent {
     /// Sync this wallet now. `scripts` are the scripts that moved, in
-    /// hex, when the transport can say which; empty, the whole wallet.
-    /// `rescan` says one of them lies past the addresses the wallet has
-    /// revealed.
+    /// hex, when the transport can say which, or for a block, those the
+    /// wallet waits on and the server does not push; empty, the whole
+    /// wallet. `rescan` says one of them lies past the addresses the
+    /// wallet has revealed.
     WalletChanged {
         wallet_id: String,
         reason: ChangeReason,
@@ -947,6 +962,7 @@ impl LiveWatch {
             status: status_tx,
             debounce: Debouncer::default(),
             tip: None,
+            block_at: None,
             tip_moved: false,
             caught_up: false,
             interrupted: false,
@@ -1174,6 +1190,8 @@ pub(crate) struct Watched {
     /// Scripts worth watching of each wallet, listed or not, in the
     /// order of the wallets.
     worth: Vec<u32>,
+    /// What each wallet waits on, in the same order.
+    waiting: Vec<Waiting>,
     by_hex: HashMap<String, usize>,
     by_scripthash: HashMap<String, usize>,
 }
@@ -1272,6 +1290,10 @@ impl Watched {
                         .collect();
                     count(listed.len()).saturating_add(wallet.unlisted)
                 })
+                .collect(),
+            waiting: wallets
+                .iter()
+                .map(|wallet| wallet.waiting.clone())
                 .collect(),
             ..Watched::default()
         };
@@ -1627,6 +1649,9 @@ pub(crate) struct Hub {
     first_pass: watch::Sender<FirstPass>,
     debounce: Debouncer,
     tip: Option<u32>,
+    /// When an Electrum session last told of a block, until one is
+    /// lost: see [`Hub::lost_at_block`].
+    block_at: Option<Instant>,
     /// See [`LiveWatch::set_proven_tip`].
     proven_tip: watch::Receiver<Option<ProvenTip>>,
     /// The watch moved to another server since the last tip it read:
@@ -1822,19 +1847,18 @@ impl Hub {
     /// that is a block, and `sync_pending` says whether wallets waiting
     /// for a confirmation are worth a sync on this transport. One that
     /// pushes every change it hears says no, and a block then syncs only
-    /// the wallets waiting whose list the watch does not hear whole: the
-    /// scripts of their transaction may be among those it does not. A
-    /// lower one is a server that lags, or one of several behind an
-    /// address. One far lower says the height kept was never real, a
-    /// server's invention or a slip: it becomes the baseline again,
-    /// silently, so that one height of four billion does not hide every
-    /// block after it. So does the first one no higher from a server the
-    /// watch moved to: the height kept was another server's word, and one
-    /// that set it a few blocks too high silenced the blocks of every
-    /// server after it for a day. A height no chain can have reached
-    /// ([`chain::height_limit`]) is not read at all, nor, on mainnet, one
-    /// past what the chain can have grown since the tip a sync proved
-    /// ([`chain::height_limit_from`]).
+    /// the scripts of the transactions waiting that it does not hear
+    /// ([`Self::unheard_waiting`]). A lower one is a server that lags, or
+    /// one of several behind an address. One far lower says the height
+    /// kept was never real, a server's invention or a slip: it becomes the
+    /// baseline again, silently, so that one height of four billion does
+    /// not hide every block after it. So does the first one no higher from
+    /// a server the watch moved to: the height kept was another server's
+    /// word, and one that set it a few blocks too high silenced the blocks
+    /// of every server after it for a day. A height no chain can have
+    /// reached ([`chain::height_limit`]) is not read at all, nor, on
+    /// mainnet, one past what the chain can have grown since the tip a
+    /// sync proved ([`chain::height_limit_from`]).
     pub fn new_tip(&mut self, height: u32, sync_pending: bool) {
         let network = self.config.network;
         let now = crate::now_secs();
@@ -1859,21 +1883,155 @@ impl Hub {
         }
         self.tip = Some(height);
         let _ = self.events.try_send(WatchEvent::NewBlock { height });
-        let unheard: HashSet<String> = if sync_pending {
-            HashSet::new()
-        } else {
-            self.watched
-                .capped(self.heard_refusals())
-                .into_iter()
-                .collect()
-        };
+        if !sync_pending {
+            self.block_at = Some(Instant::now());
+            for (id, waiting) in self.unheard_waiting() {
+                self.mark_waiting(&id, &waiting.scripts);
+            }
+            return;
+        }
         let now = Instant::now();
         for (id, has_pending) in &self.watched.wallets {
-            if *has_pending && (sync_pending || unheard.contains(id)) {
+            if *has_pending {
                 self.debounce
                     .mark(id, ChangeReason::NewBlock, false, None, now);
             }
         }
+    }
+
+    /// The scripts of the transactions waiting for a block that an
+    /// Electrum session does not hear for the wallet they belong to: a
+    /// block may move them and nothing will say so. By wallet, those with
+    /// none left out. Every other script waiting is pushed, and reading
+    /// it at each block would only ask again for what is told. One whose
+    /// last status is not that of what the wallet holds counts as not
+    /// heard: what was told of it did not reach the wallet, a sync having
+    /// read a server that lags for instance, and will not be told again.
+    /// A wallet heard in part whose scripts waiting are unknown comes
+    /// with no script, to be read whole.
+    fn unheard_waiting(&self) -> HashMap<String, Waiting> {
+        let refusals = self.heard_refusals();
+        let cut: HashSet<String> = self.watched.capped(refusals).into_iter().collect();
+        let heard: HashSet<&str> = self
+            .watched
+            .heard(refusals)
+            .map(|entry| entry.hex.as_str())
+            .collect();
+        let told = |script: &str, owner: usize| {
+            let Some(entry) = self.watched.by_hex(script) else {
+                return false;
+            };
+            // Listed for another wallet alone, a script is pushed for that
+            // one.
+            let Some(at) = entry.owners.iter().position(|listed| *listed == owner) else {
+                return false;
+            };
+            match self.announced.last(&entry.scripthash) {
+                Some(status) => entry.statuses.get(at) == Some(&status),
+                // A server answers for every script it is asked, or refuses
+                // it, which reports it. One that refused some may hold a
+                // script the list still counts as taken, the list having
+                // changed since.
+                None => refusals.is_none(),
+            }
+        };
+        let mut unheard = HashMap::new();
+        for (owner, (id, has_pending)) in self.watched.wallets.iter().enumerate() {
+            if !has_pending || !cut.contains(id) {
+                continue;
+            }
+            let mut waiting = self.watched.waiting[owner].clone();
+            let unknown = waiting.scripts.is_empty();
+            waiting
+                .scripts
+                .retain(|script| !(heard.contains(script.as_str()) && told(script, owner)));
+            if unknown || !waiting.scripts.is_empty() {
+                unheard.insert(id.clone(), waiting);
+            }
+        }
+        unheard
+    }
+
+    /// A script left the list while the confirmation the server told of
+    /// it was being proven: the wallets still waiting on it read it.
+    fn mark_left(&mut self, script: &str) {
+        let left: Vec<String> = self
+            .watched
+            .wallets
+            .iter()
+            .zip(&self.watched.waiting)
+            .filter(|(_, waiting)| waiting.scripts.iter().any(|waits| waits == script))
+            .map(|((id, _), _)| id.clone())
+            .collect();
+        for id in left {
+            self.mark_waiting(&id, &[script.to_owned()]);
+        }
+    }
+
+    /// A block may have moved `scripts` of a wallet: they are read, or
+    /// with none named, the whole wallet.
+    fn mark_waiting(&mut self, id: &str, scripts: &[String]) {
+        let now = Instant::now();
+        if scripts.is_empty() {
+            self.debounce
+                .mark(id, ChangeReason::NewBlock, false, None, now);
+        }
+        for script in scripts {
+            self.debounce
+                .mark(id, ChangeReason::NewBlock, false, Some(script), now);
+        }
+    }
+
+    /// An Electrum session was lost. Right after a block, what that block
+    /// moved may not have been told, and the next session only tells it
+    /// once the backoff has passed: a wallet the watch hears in part
+    /// reads now all it waits on, over the connection of a sync. Once
+    /// for a block, however many sessions are lost after it. A wallet
+    /// heard whole waits for the next session.
+    fn lost_at_block(&mut self) {
+        let lately = |at: Instant| at.elapsed() < self.timings.pong;
+        if !self.block_at.take().is_some_and(lately) {
+            return;
+        }
+        for id in self.watched.capped(self.heard_refusals()) {
+            let Some(owner) = self.watched.wallets.iter().position(|(own, _)| *own == id) else {
+                continue;
+            };
+            let scripts = self.watched.waiting[owner].scripts.clone();
+            // None named: nothing waits, or the block had it read whole.
+            if !scripts.is_empty() {
+                self.mark_waiting(&id, &scripts);
+            }
+        }
+    }
+
+    /// A new list came. A block that arrived while the sync behind it
+    /// ran, after that sync read the chain, was not looked at for the
+    /// scripts it found waiting: those not heard, and not in `before`,
+    /// what was not heard under the list before, are read now.
+    fn catch_up_waiting(&mut self, before: &HashMap<String, Waiting>) {
+        let Some(tip) = self.tip else {
+            return;
+        };
+        for (id, mut waiting) in self.unheard_waiting() {
+            if waiting.tip.is_none_or(|read_at| read_at >= tip) {
+                continue;
+            }
+            if let Some(looked_at) = before.get(&id) {
+                waiting
+                    .scripts
+                    .retain(|script| !looked_at.scripts.contains(script));
+            }
+            if !waiting.scripts.is_empty() {
+                self.mark_waiting(&id, &waiting.scripts);
+            }
+        }
+    }
+
+    /// Whether the last session to open was with an Electrum server,
+    /// which pushes every change of what it hears.
+    fn on_electrum(&self) -> bool {
+        matches!(self.heard_by, Some(Endpoint::Electrum(_)))
     }
 
     /// A session is up and has read every script it covers once. When
@@ -1957,6 +2115,7 @@ impl Hub {
                     let had_none = self.watched.entries.is_empty();
                     let before: Vec<String> =
                         self.watched.wallets.iter().map(|(id, _)| id.clone()).collect();
+                    let unheard = self.on_electrum().then(|| self.unheard_waiting());
                     self.watched = Watched::new(wallets, WatchLimits::of(&self.config.backend));
                     // A watch that had nothing to follow opened no session:
                     // its first one starts now, at once even in a backoff,
@@ -1985,6 +2144,9 @@ impl Hub {
                     self.debounce.reported.retain(|id, _| kept.contains(id));
                     let wallet_left = before.iter().any(|id| !kept.contains(id));
                     self.forget_unlisted(wallet_left);
+                    if let Some(unheard) = unheard {
+                        self.catch_up_waiting(&unheard);
+                    }
                     self.set_status(|_| {});
                     Wake::Wallets
                 }
@@ -2025,6 +2187,7 @@ impl Hub {
 
     fn forget_baselines(&mut self) {
         self.tip = None;
+        self.block_at = None;
         self.tip_moved = false;
         self.caught_up = false;
         self.interrupted = false;
@@ -2398,6 +2561,9 @@ async fn run_once(hub: &mut Hub, endpoints: &[Endpoint], no_push: &mut Option<In
                 let exit = electrum::run(hub, endpoint, &target).await;
                 // Whatever the session heard holds no longer.
                 hub.announced.close();
+                if matches!(exit, Exit::Lost(_)) {
+                    hub.lost_at_block();
+                }
                 match exit {
                     // The next candidate may do.
                     Exit::Unreachable(detail) => {

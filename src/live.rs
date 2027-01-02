@@ -88,8 +88,8 @@ use crate::wallet::meta::WalletKind;
 use crate::wallet::snapshot::SyncReport;
 use crate::wallet::views;
 use crate::watch::{
-    ChangeReason, LiveWatch, Proven, ProvenTip, Timings, WatchConfig, WatchEvent, WatchEvents,
-    WatchLimits, WatchStatus, WatchedScript, WatchedWallet,
+    ChangeReason, LiveWatch, Proven, ProvenTip, Timings, Waiting, WatchConfig, WatchEvent,
+    WatchEvents, WatchLimits, WatchStatus, WatchedScript, WatchedWallet,
 };
 
 pub(crate) mod news;
@@ -478,7 +478,8 @@ fn watched_wallet(
 ) -> Option<WatchedWallet> {
     let record = find_record(&state.payload, id).ok()?;
     let pinned = record.meta.live_pinned;
-    let (scripts, has_pending, holds_coins) = match &record.meta.kind {
+    let tip = record.meta.last_sync.as_ref().map(|stamp| stamp.tip_height);
+    let (scripts, waiting, has_pending, holds_coins) = match &record.meta.kind {
         WalletKind::SingleAddress { address } => {
             let script = Address::from_str(address)
                 .ok()?
@@ -512,14 +513,22 @@ fn watched_wallet(
                 }],
                 0,
             );
-            (scripts, has_pending, holds_coins)
+            let waiting = vec![script.to_hex_string()];
+            (scripts, waiting, has_pending, holds_coins)
         }
         WalletKind::Descriptors { .. } => {
             let orders = std::mem::take(&mut state.orders);
             let listed = ensure_engine(state, id).ok().map(|engine| {
+                let has_pending = views::has_pending(engine);
+                let waiting = if has_pending {
+                    views::pending_scripts(engine)
+                } else {
+                    Vec::new()
+                };
                 (
                     views::watch_scripts(engine, gap_limit, &orders, per_wallet),
-                    views::has_pending(engine),
+                    waiting.iter().map(|s| s.to_hex_string()).collect(),
+                    has_pending,
                     views::holds_coins(engine),
                 )
             });
@@ -554,6 +563,16 @@ fn watched_wallet(
         pinned,
         holds_coins,
         unlisted,
+        // Nothing of it while nothing waits: the list is then the same
+        // from one block to the next, and is not handed over again.
+        waiting: if has_pending {
+            Waiting {
+                scripts: waiting,
+                tip,
+            }
+        } else {
+            Waiting::default()
+        },
     })
 }
 

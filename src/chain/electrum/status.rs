@@ -264,6 +264,12 @@ impl Announced {
         self.heard().statuses.insert(scripthash.to_owned(), status);
     }
 
+    /// The status the server of the open session last gave the script
+    /// hash, as [`Self::status_of`]: `None` when it gave none.
+    pub(crate) fn last(&self, scripthash: &str) -> Option<Option<String>> {
+        self.heard().statuses.get(scripthash).cloned()
+    }
+
     /// The script hash left the list: its status is no longer heard.
     pub(crate) fn forget(&self, scripthash: &str) {
         self.heard().statuses.remove(scripthash);
