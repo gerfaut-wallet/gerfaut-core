@@ -1661,6 +1661,48 @@ mod tests {
         assert_eq!(heard, (0..51).collect::<Vec<_>>());
     }
 
+    /// Every answer of a sync counts as progress, and a "not found", which
+    /// a server gives for nothing, does not.
+    #[tokio::test]
+    async fn an_answer_counts_as_progress_and_not_found_does_not() {
+        use crate::testkit::{FakeMempool, walk_plan, walked_spks};
+        let server = FakeMempool::start(false, 0).await;
+        let client =
+            super::super::client_for_run(&format!("http://{}/api", server.address), None).unwrap();
+        let plan = walk_plan(walked_spks(), None, 20);
+        run(&client, plan).await.unwrap();
+        let asked = server.state.lock().unwrap().paths.len() as u64;
+        assert!(asked > 20, "{asked}");
+        assert_eq!(client.progress().count(), asked);
+        let txid = crate::testkit::signed_tx(1).compute_txid();
+        assert_eq!(client.tx(&txid).await.unwrap(), None);
+        assert!(!client.knows_tx(&txid).await.unwrap());
+        assert_eq!(client.progress().count(), asked);
+    }
+
+    /// A sync that may go on for an hour keeps no more than before: past
+    /// the cap on what it holds, it fails.
+    #[tokio::test]
+    async fn a_walk_keeps_so_much_and_no_more() {
+        use crate::testkit::{FakeMempool, walk_plan, walked, walked_spks};
+        let server = FakeMempool::start(false, 0).await;
+        let paid = (1..=3u8)
+            .map(|n| crate::testkit::esplora_payment_to(&walked(0), n, n + 10, 1_000, false))
+            .collect();
+        let key = FakeMempool::rest_key(&walked(0));
+        server.state.lock().unwrap().scripts.insert(key, paid);
+        let url = format!("http://{}/api", server.address);
+        let mut client = super::super::client_for_run(&url, None).unwrap();
+        let synced = run(&client, walk_plan(walked_spks(), None, 20)).await;
+        assert_eq!(synced.unwrap().update.tx_update.txs.len(), 3);
+        client.kept = crate::chain::Kept::up_to(200);
+        let refused = run(&client, walk_plan(walked_spks(), None, 20)).await;
+        assert_eq!(
+            refused.err().as_ref().map(Fault::detail),
+            Some("the server sent more than 0 MiB of transactions for one sync")
+        );
+    }
+
     /// A walk counts an address used only once a transaction pays it: a
     /// server that lists, for each of the first 200 addresses of a fresh
     /// keychain, a transaction of someone else's that pays none of them

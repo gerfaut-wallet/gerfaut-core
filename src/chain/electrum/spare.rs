@@ -51,7 +51,7 @@ struct Way {
 enum State {
     #[default]
     Empty,
-    Waiting(Way, Connection),
+    Waiting(Way, Box<Connection>),
 }
 
 #[derive(Default)]
@@ -109,7 +109,7 @@ impl Spare {
                 return Ok(Loan {
                     way,
                     since,
-                    connection,
+                    connection: *connection,
                     announced,
                 });
             }
@@ -130,7 +130,7 @@ impl Spare {
         let mut held = self.held();
         if held.closed == loan.since && connection.owed() == 0 && connection.asked() < REQUESTS_MAX
         {
-            held.state = State::Waiting(loan.way, connection);
+            held.state = State::Waiting(loan.way, Box::new(connection));
         }
     }
 

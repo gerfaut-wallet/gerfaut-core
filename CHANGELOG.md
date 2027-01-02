@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- The first sync of a wallet with thousands of transactions could never finish on a slow line: it was given up after 10 minutes (20 through Tor), and the next one started over. A sync now goes on past that time for as long as the server keeps answering, up to an hour (two through Tor). A server that has stopped answering by then, or answers only now and then, is still left at that point.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

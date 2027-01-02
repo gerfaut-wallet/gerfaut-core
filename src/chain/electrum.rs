@@ -9,6 +9,7 @@
 //! certificate for the settings screen ([`inspect`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
@@ -19,6 +20,7 @@ use serde_json::json;
 use self::reads::Entry;
 use self::rpc::{CallError, Connection};
 use self::spare::Spare;
+use super::patience::{Patience, Progress};
 use super::tls::{self, Verdict};
 use super::{Failure, Fault, Plan, SpendProofs, within};
 use crate::broadcast::{SpentBy, SpentIn};
@@ -229,22 +231,25 @@ pub(crate) async fn inspect(target: &Target) -> Result<Inspection, String> {
     }
 }
 
-/// Runs a sync plan on one connection, within `deadline`. What is
-/// asked for, and what is not, is written in the `sync` module.
+/// Runs a sync plan on one connection, for as long as `patience` gives
+/// it. What is asked for, and what is not, is written in the `sync`
+/// module.
 pub(crate) async fn sync(
     target: &Target,
     plan: Plan,
     proxy: Option<&str>,
-    deadline: Duration,
+    patience: impl Into<Patience>,
     spare: &Spare,
 ) -> Result<super::Synced, Fault> {
-    within(deadline, async {
+    let progress = Arc::new(Progress::default());
+    let synced = async {
         let mut loan = spare.borrow(plan.network, target, proxy).await?;
+        loan.connection.counts_in(progress.clone());
         let synced = sync::run(&mut loan.connection, loan.announced, plan).await?;
         spare.give_back(loan);
         Ok(synced)
-    })
-    .await
+    };
+    patience.into().hold(&progress, synced).await
 }
 
 // --- a server out of memory for its answers --------------------------------
@@ -1134,6 +1139,27 @@ mod tests {
         );
         assert!(started.elapsed() >= deadline && started.elapsed() < TIMEOUT);
         until("the connection closed", || server.closed() == 1).await;
+    }
+
+    /// Every answer of a sync counts as progress, and a refusal, which a
+    /// server gives for nothing, does not.
+    #[tokio::test]
+    async fn an_answer_counts_as_progress_and_a_refusal_does_not() {
+        const HISTORY: &str = "blockchain.scripthash.get_history";
+        let server = crate::testkit::FakeElectrum::start().await;
+        let target = Target::new(format!("tcp://{}", server.address), None);
+        let mut connection = Connection::open(&target, None).await.unwrap();
+        let progress = Arc::new(Progress::default());
+        connection.counts_in(progress.clone());
+        let script = json!([crate::testkit::scripthash(&crate::testkit::script(1))]);
+        let listed: Vec<Entry> = connection.call(HISTORY, script.clone()).await.unwrap();
+        assert!(listed.is_empty());
+        assert_eq!(progress.count(), 1);
+        let refusal = "history too large".to_owned();
+        server.state.lock().unwrap().refuse.insert(HISTORY, refusal);
+        let refused = connection.call::<Vec<Entry>>(HISTORY, script).await;
+        assert!(matches!(refused, Err(CallError::Refused { .. })));
+        assert_eq!(progress.count(), 1);
     }
 
     /// Nothing of a call is left behind by a runtime that shuts down: it

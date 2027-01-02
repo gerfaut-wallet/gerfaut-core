@@ -14,6 +14,7 @@ pub(crate) mod esplora;
 mod fault;
 pub(crate) mod net;
 pub(crate) mod ours;
+mod patience;
 pub(crate) mod proof;
 pub mod public;
 pub(crate) mod tls;
@@ -38,6 +39,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::network::Network;
 use crate::wallet::AddressWatchState;
 use address::AddressRead;
+use patience::Patience;
 
 /// Where a wallet's chain data comes from.
 ///
@@ -878,11 +880,12 @@ pub(crate) fn onion_operator(endpoint: &Endpoint) -> Option<&'static str> {
     host_of(endpoint.url()).and_then(|host| public::onion_operator(&host))
 }
 
-/// How long a whole sync attempt against one endpoint may take, every
-/// request together. Each request has a timeout of its own; this bounds
-/// their sum, which a server answering just fast enough to stay under
-/// every one of them would otherwise make endless. Past it the attempt
-/// is abandoned and the next endpoint tried.
+/// How long a whole scan of one endpoint may take, every request
+/// together. Each request has a timeout of its own; this bounds their
+/// sum, which a server answering just fast enough to stay under every one
+/// of them would otherwise make endless. Past it the attempt is abandoned
+/// and the next endpoint tried; the sync of a descriptor wallet goes on
+/// for as long as it advances ([`patience`]).
 const SCAN_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// Through Tor, where everything is slower.
 const TOR_SCAN_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -1112,12 +1115,12 @@ pub(crate) fn check_amounts(update: &bdk_wallet::Update, held_sats: u64) -> Resu
     Ok(())
 }
 
-/// Runs one sync attempt against one endpoint, within the deadline of
-/// a scan, and refuses an answer whose amounts no chain can carry (see
-/// [`check_amounts`]). The error is the server's failure, its words and
-/// their kind ([`Fault`]): the caller owns retry logic and error
-/// wrapping. Dropping the future abandons the
-/// attempt, an Electrum connection included.
+/// Runs one sync attempt against one endpoint, for as long as
+/// [`patience`] gives it, and refuses an answer whose amounts no chain
+/// can carry (see [`check_amounts`]). The error is the server's failure,
+/// its words and their kind ([`Fault`]): the caller owns retry logic and
+/// error wrapping. Dropping the future abandons the attempt, an Electrum
+/// connection included.
 ///
 /// `proxy`, here and below, is the Tor SOCKS proxy the caller resolved
 /// for this operation; `None` when no endpoint of the list is an onion.
@@ -1127,14 +1130,16 @@ pub(crate) async fn sync_engine(
     proxy: Option<&str>,
     spare: &Spare,
 ) -> Result<Synced, Fault> {
-    let deadline = scan_deadline(endpoint);
+    let patience = Patience::with(endpoint);
     let held_sats = plan.held.sats;
     let synced = match endpoint {
         Endpoint::Esplora(url) => {
             let client = esplora::client_for_run(url, proxy)?;
-            within(deadline, esplora::sync::run(&client, plan)).await
+            patience
+                .hold(client.progress(), esplora::sync::run(&client, plan))
+                .await
         }
-        Endpoint::Electrum(target) => electrum::sync(target, plan, proxy, deadline, spare).await,
+        Endpoint::Electrum(target) => electrum::sync(target, plan, proxy, patience, spare).await,
     }?;
     check_amounts(&synced.update, held_sats)?;
     Ok(synced)

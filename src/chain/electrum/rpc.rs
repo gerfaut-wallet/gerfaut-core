@@ -16,6 +16,7 @@
 //! drips.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -28,6 +29,7 @@ use super::{
     CLIENT_NAME, MAX_LINE, MAX_READ, PROTOCOL, TIMEOUT, TOR_TIMEOUT, Target, parse, too_long,
 };
 use crate::chain::net::{self, BoxStream, LineReader, LineTooLong};
+use crate::chain::patience::Progress;
 use crate::chain::{Fault, server_words};
 
 /// Requests awaiting their answer at any time. ElectrumX, from 1.18 on,
@@ -187,6 +189,9 @@ pub(crate) struct Connection {
     /// The waits left to this connection for a server out of memory:
     /// see [`super::PAUSES`].
     pauses: u32,
+    /// What the server answered so far to the sync that runs on it: see
+    /// [`crate::chain::patience`].
+    progress: Arc<Progress>,
 }
 
 impl Connection {
@@ -218,7 +223,13 @@ impl Connection {
             read: 0,
             read_max: MAX_READ,
             pauses: super::PAUSES,
+            progress: Arc::default(),
         }
+    }
+
+    /// Counts the answers from here on in `progress`.
+    pub(super) fn counts_in(&mut self, progress: Arc<Progress>) {
+        self.progress = progress;
     }
 
     /// Readies a connection that served one sync for the next, which may
@@ -412,6 +423,10 @@ impl Connection {
             let text = envelope.result.map_or("null", RawValue::get);
             let result = serde_json::from_str::<T>(text)
                 .map_err(|_| CallError::Failed(Fault::other("unexpected response")));
+            if result.is_ok() {
+                self.progress.answered();
+                self.progress.weighed(line.len());
+            }
             return Ok((id, result));
         }
         Err(CallError::Failed(Fault::other(

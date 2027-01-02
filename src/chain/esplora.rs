@@ -15,6 +15,7 @@ use page::PageTx;
 
 use crate::broadcast::{SpentBy, SpentIn};
 use crate::chain::address::{AddressRead, ListTop, spent_unseen};
+use crate::chain::patience::Progress;
 use crate::chain::{Failure, Fault, IoOutage, PrevoutFacts, SpendProofs};
 use crate::network::Network;
 use crate::wallet::snapshot::TxIo;
@@ -97,6 +98,8 @@ pub(crate) struct Client {
     /// What a sync kept so far of the transactions it read, and how
     /// much it may.
     kept: crate::chain::Kept,
+    /// What the server answered so far: see [`crate::chain::patience`].
+    progress: Progress,
     /// The longest wait the server asked for since it was last read:
     /// see [`Client::take_rate_limit`].
     rate_limit: std::sync::Mutex<Option<Duration>>,
@@ -160,10 +163,12 @@ impl Client {
     /// The body of `path`, decompressed and held to `max`; `None` when
     /// the server has nothing there.
     async fn fetch(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, Fault> {
-        match self.open(path).await? {
-            Some(response) => self.body(response, max).await.map(Some),
-            None => Ok(None),
-        }
+        let Some(response) = self.open(path).await? else {
+            return Ok(None);
+        };
+        let body = self.body(response, max).await?;
+        self.progress.answered();
+        Ok(Some(body))
     }
 
     /// The JSON answer to `path`, parsed as it arrives and decompresses,
@@ -212,9 +217,9 @@ impl Client {
             .await
             .map_err(|_| Fault::other("unexpected response"))?;
         pumped?;
-        parsed
-            .map(Some)
-            .map_err(|_| Fault::other("unexpected response"))
+        let answer = parsed.map_err(|_| Fault::other("unexpected response"))?;
+        self.progress.answered();
+        Ok(Some(answer))
     }
 
     /// Notes that the server asked for `pause` before the next request.
@@ -239,7 +244,14 @@ impl Client {
 
     /// Counts `bytes` of transactions against what one sync may keep.
     pub(crate) fn keep(&self, bytes: usize) -> Result<(), Fault> {
-        Ok(self.kept.add(bytes)?)
+        self.kept.add(bytes)?;
+        self.progress.weighed(bytes);
+        Ok(())
+    }
+
+    /// What the server answered since this client was made.
+    pub(crate) fn progress(&self) -> &Progress {
+        &self.progress
     }
 
     /// The body of an answer, read a chunk at a time, decompressed, and
@@ -521,6 +533,7 @@ fn build(url: &str, proxy: Option<&str>, budget: Budget) -> Result<Client, Fault
         base: url.trim_end_matches('/').to_owned(),
         budget,
         kept: crate::chain::Kept::up_to(usize::MAX),
+        progress: Progress::default(),
         rate_limit: std::sync::Mutex::new(None),
     })
 }
